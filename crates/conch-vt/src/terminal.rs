@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
@@ -77,6 +79,10 @@ pub struct Terminal {
     /// than a `Box` because libghostty-vt keeps a copy of the pointer: its address must stay
     /// valid when the `Terminal` moves, and a `Box` would claim unique access to it.
     replies: NonNull<Vec<u8>>,
+    /// `true` while this terminal's render state exists. Shared with that render state, which
+    /// resets it when dropped; `Arc` identity also tells a render state which terminal it
+    /// belongs to.
+    render_state_out: Arc<AtomicBool>,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
@@ -110,7 +116,11 @@ impl Terminal {
         let raw = NonNull::new(handle).expect("libghostty-vt reported success with a NULL handle");
         let replies = NonNull::from(Box::leak(Box::new(Vec::new())));
         // From here on `Drop` cleans up both allocations, including on the error path below.
-        let mut terminal = Self { raw, replies };
+        let mut terminal = Self {
+            raw,
+            replies,
+            render_state_out: Arc::new(AtomicBool::new(false)),
+        };
         terminal.install_reply_callback()?;
         Ok(terminal)
     }
@@ -231,6 +241,33 @@ impl Terminal {
         // SAFETY: SCROLLBACK_ROWS is documented with output type `size_t *`; Rust's `usize` has
         // the same size and alignment as `size_t` on every target we build for.
         unsafe { self.get::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS) }
+    }
+
+    /// Hands out this terminal's render state: the snapshot a renderer reads to draw a frame
+    /// (see [`RenderState`](crate::RenderState)). Returns `None` while a render state from this
+    /// terminal still exists; once it's dropped, a new one can be taken (its first update is
+    /// [`Dirty::Full`](crate::Dirty::Full)).
+    ///
+    /// There can only be one at a time: each update *consumes* the terminal's dirty state, so a
+    /// second render state would miss changes and show stale content.
+    ///
+    /// # Panics
+    ///
+    /// If libghostty-vt can't allocate the render state (out of memory), like any Rust
+    /// allocation failure. The terminal can still hand one out later.
+    pub fn take_render_state(&mut self) -> Option<crate::RenderState> {
+        if self.render_state_out.load(Ordering::Acquire) {
+            return None;
+        }
+        // Allocate first, mark as taken only on success.
+        let state = crate::RenderState::new(Arc::clone(&self.render_state_out));
+        self.render_state_out.store(true, Ordering::Release);
+        Some(state)
+    }
+
+    /// The flag shared with this terminal's render state: identifies the pair.
+    pub(crate) fn render_state_token(&self) -> &Arc<AtomicBool> {
+        &self.render_state_out
     }
 
     /// The raw libghostty-vt handle, for other modules of this crate (e.g. the formatter).

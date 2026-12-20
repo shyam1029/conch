@@ -1,0 +1,13 @@
+---
+source: crates/conch-vt/src/render.rs
+expression: dump(&mut state)
+---
+(0,0) "世" [U+4E16] Wide
+(1,0) "" [] SpacerTail
+(2,0) "界" [U+754C] Wide
+(3,0) "" [] SpacerTail
+(5,0) "👩\u{200d}" [U+1F469 U+200D] Wide
+(6,0) "" [] SpacerTail
+(7,0) "💻" [U+1F4BB] Wide
+(8,0) "" [] SpacerTail
+(10,0) "e\u{301}" [U+0065 U+0301]
