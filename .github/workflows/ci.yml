@@ -31,6 +31,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # SPIKE S4 (M1 T0, temporary — spike branch only, never merged): probe the runner's GPU and fonts.
+      - name: SPIKE S4 probe
+        run: swift scripts/spike-probe.swift 2>/dev/null
+
       - name: Install Rust (version from rust-toolchain.toml)
         run: |
           rustup toolchain install

@@ -9,6 +9,8 @@
 
 mod error;
 mod screen_text;
+#[cfg(test)]
+mod spike_render;
 mod terminal;
 
 pub use error::Error;
