@@ -67,5 +67,10 @@ jobs:
       - name: Test
         run: cargo nextest run --workspace --locked
 
+      # nextest doesn't run doc tests (code examples in /// comments), so run them separately.
+      # conch-vt-sys is excluded: its generated docs contain C examples, not Rust ones.
+      - name: Doc tests
+        run: cargo test --workspace --doc --exclude conch-vt-sys --locked
+
       - name: Dependency policy
         run: cargo deny check
