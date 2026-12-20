@@ -8,6 +8,7 @@
 //! and reading basic state. Rendering, input encoding, search and selection come later.
 
 mod error;
+mod screen_text;
 mod terminal;
 
 pub use error::Error;

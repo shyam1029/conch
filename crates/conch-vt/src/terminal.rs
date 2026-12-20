@@ -164,6 +164,21 @@ impl Terminal {
         CursorPosition { x, y }
     }
 
+    /// How many rows have scrolled off the top of the screen and are kept in scrollback.
+    pub fn scrollback_rows(&self) -> usize {
+        // SAFETY: SCROLLBACK_ROWS is documented with output type `size_t *`; Rust's `usize` has
+        // the same size and alignment as `size_t` on every target we build for.
+        unsafe { self.get::<usize>(sys::GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS) }
+    }
+
+    /// The raw libghostty-vt handle, for other modules of this crate (e.g. the formatter).
+    ///
+    /// Calling into it is still `unsafe`: callers must uphold the same rules as `Terminal`'s own
+    /// methods (no use after drop, no concurrent calls, `&mut` access for anything that mutates).
+    pub(crate) fn raw(&self) -> sys::GhosttyTerminal {
+        self.raw.as_ptr()
+    }
+
     /// Reads one value from the terminal with `ghostty_terminal_get`.
     ///
     /// Panics if the library rejects the query. For a live handle and a key documented in this

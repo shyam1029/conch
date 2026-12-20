@@ -1,0 +1,8 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(12, 4, b\"\\x1b[3;5Hmiddle\\x1b[1;1Htop-left\\x1b[4;9Hend\")"
+---
+top-left
+
+    middle
+        end

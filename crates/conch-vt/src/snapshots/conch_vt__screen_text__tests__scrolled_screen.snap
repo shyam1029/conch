@@ -1,0 +1,7 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "terminal.screen_text().expect(\"text\")"
+---
+line 3
+line 4
+line 5

@@ -1,0 +1,5 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(30, 3,\nb\"\\x1b[1;31mbold red\\x1b[0m plain \\x1b[4;38;2;0;128;255munderlined rgb\\x1b[0m\")"
+---
+bold red plain underlined rgb

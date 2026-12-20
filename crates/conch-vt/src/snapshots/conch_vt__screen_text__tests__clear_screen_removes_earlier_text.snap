@@ -1,0 +1,5 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(20, 4, b\"old text\\r\\nmore old\\x1b[2J\\x1b[Hnew text\")"
+---
+new text
