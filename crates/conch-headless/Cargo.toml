@@ -1,0 +1,15 @@
+[package]
+name = "conch-headless"
+description = "Run a shell or command in a Conch terminal session and print the screen as text."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+conch-core = { path = "../conch-core" }
+conch-vt = { path = "../conch-vt" }
