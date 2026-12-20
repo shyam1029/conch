@@ -74,3 +74,50 @@ jobs:
 
       - name: Dependency policy
         run: cargo deny check
+
+  # Throughput benchmarks (ADR-0007). Report only: shared CI machines are too noisy to fail a PR
+  # on, so this job never blocks merging (it's not a required check, and errors don't fail the
+  # workflow). The numbers appear in the run's summary page.
+  bench:
+    name: bench (report only)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Rust build output
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bench
+
+      - name: Cache libghostty-vt
+        id: libghostty-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/libghostty-vt
+          key: libghostty-vt-${{ hashFiles('scripts/fetch-libghostty.sh') }}
+
+      - name: Install minisign
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
+        run: brew install minisign
+
+      - name: Fetch libghostty-vt
+        run: scripts/fetch-libghostty.sh
+
+      - name: Benchmark Terminal::write throughput
+        run: |
+          set -o pipefail
+          cargo bench --locked -p conch-vt --bench write_throughput | tee bench.txt
+          {
+            echo "### Terminal::write throughput (report only, noisy CI machine)"
+            echo '```'
+            grep -E '^write/|thrpt:' bench.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
