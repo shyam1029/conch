@@ -14,8 +14,8 @@ mod terminal;
 
 pub use error::Error;
 pub use render::{
-    Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, RenderState, Rgb, Row,
-    Rows, Style, Underline, UpdatingRenderState,
+    Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
+    RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
 pub use terminal::{CursorPosition, GridSize, Terminal};
 

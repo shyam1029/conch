@@ -3,7 +3,8 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
@@ -78,14 +79,11 @@ pub struct Terminal {
     /// than a `Box` because libghostty-vt keeps a copy of the pointer: its address must stay
     /// valid when the `Terminal` moves, and a `Box` would claim unique access to it.
     replies: NonNull<Vec<u8>>,
-    /// Unique per terminal, so a render state can check it's updated from its own terminal.
-    id: u64,
-    /// Whether [`Terminal::take_render_state`] has handed out this terminal's render state.
-    render_state_taken: bool,
+    /// `true` while this terminal's render state exists. Shared with that render state, which
+    /// resets it when dropped; `Arc` identity also tells a render state which terminal it
+    /// belongs to.
+    render_state_out: Arc<AtomicBool>,
 }
-
-/// Source of [`Terminal`] ids.
-static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
 // no threads, keeps no thread-local state, and runs callbacks on the calling thread. So a handle
@@ -118,12 +116,10 @@ impl Terminal {
         let raw = NonNull::new(handle).expect("libghostty-vt reported success with a NULL handle");
         let replies = NonNull::from(Box::leak(Box::new(Vec::new())));
         // From here on `Drop` cleans up both allocations, including on the error path below.
-        let id = NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed);
         let mut terminal = Self {
             raw,
             replies,
-            id,
-            render_state_taken: false,
+            render_state_out: Arc::new(AtomicBool::new(false)),
         };
         terminal.install_reply_callback()?;
         Ok(terminal)
@@ -248,26 +244,30 @@ impl Terminal {
     }
 
     /// Hands out this terminal's render state: the snapshot a renderer reads to draw a frame
-    /// (see [`RenderState`](crate::RenderState)). Returns `Some` exactly once per terminal.
+    /// (see [`RenderState`](crate::RenderState)). Returns `None` while a render state from this
+    /// terminal still exists; once it's dropped, a new one can be taken (its first update is
+    /// [`Dirty::Full`](crate::Dirty::Full)).
     ///
-    /// There can only ever be one: each update *consumes* the terminal's dirty state, so a second
-    /// render state would miss changes and show stale content.
+    /// There can only be one at a time: each update *consumes* the terminal's dirty state, so a
+    /// second render state would miss changes and show stale content.
     ///
     /// # Panics
     ///
     /// If libghostty-vt can't allocate the render state (out of memory), like any Rust
-    /// allocation failure.
+    /// allocation failure. The terminal can still hand one out later.
     pub fn take_render_state(&mut self) -> Option<crate::RenderState> {
-        if self.render_state_taken {
+        if self.render_state_out.load(Ordering::Acquire) {
             return None;
         }
-        self.render_state_taken = true;
-        Some(crate::RenderState::new(self.id))
+        // Allocate first, mark as taken only on success.
+        let state = crate::RenderState::new(Arc::clone(&self.render_state_out));
+        self.render_state_out.store(true, Ordering::Release);
+        Some(state)
     }
 
-    /// This terminal's unique id.
-    pub(crate) fn id(&self) -> u64 {
-        self.id
+    /// The flag shared with this terminal's render state: identifies the pair.
+    pub(crate) fn render_state_token(&self) -> &Arc<AtomicBool> {
+        &self.render_state_out
     }
 
     /// The raw libghostty-vt handle, for other modules of this crate (e.g. the formatter).

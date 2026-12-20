@@ -12,7 +12,7 @@
 //! let state = terminal.take_render_state().expect("first and only render state");
 //!
 //! // First half on the thread that owns the terminal, second half anywhere.
-//! let updating = state.begin_update(&mut terminal).map_err(|(_, err)| err)?;
+//! let updating = state.begin_update(&mut terminal).map_err(|err| err.error())?;
 //! let mut state = updating.end_update();
 //! assert_eq!(state.dirty(), Dirty::Full);
 //!
@@ -40,8 +40,11 @@
 //! ```
 
 use std::ffi::c_void;
+use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
@@ -58,6 +61,10 @@ const STYLE_STRIKETHROUGH: u16 = 1 << 6;
 const STYLE_OVERLINE: u16 = 1 << 7;
 const STYLE_UNDERLINE_SHIFT: u16 = 8;
 const STYLE_UNDERLINE_MASK: u16 = 0x7 << STYLE_UNDERLINE_SHIFT;
+
+/// Upper bound for [`Cell::codepoints`]. libghostty-vt keeps far fewer per cell (65 in testing,
+/// even for hostile input); this only guards against a library bug requesting a huge buffer.
+pub const MAX_CELL_CODEPOINTS: usize = 1024;
 
 /// An RGB colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -228,6 +235,9 @@ pub struct Colors {
 /// the terminal; [`end_update`](UpdatingRenderState::end_update) and all reading can run on
 /// another thread while the terminal keeps working.
 ///
+/// The getters panic only if libghostty-vt breaks its documented contract (a library bug); no
+/// terminal input can cause that.
+///
 /// `Send` but not `Sync`, like [`Terminal`]: one thread at a time. This doesn't compile:
 ///
 /// ```compile_fail,E0277
@@ -241,8 +251,10 @@ pub struct RenderState {
     rows: NonNull<sys::GhosttyRenderStateRowIteratorImpl>,
     /// Reused for every [`Row::cells`]; owned by this value.
     cells: NonNull<sys::GhosttyRenderStateRowCellsImpl>,
-    /// The terminal this state belongs to (see [`RenderState::begin_update`]).
-    terminal_id: u64,
+    /// Shared with the terminal that created this state: `true` while this state exists (reset
+    /// in `Drop`), and its identity tells [`RenderState::begin_update`] which terminal it belongs
+    /// to.
+    token: Arc<AtomicBool>,
     /// The terminal's effective default colours, read in [`RenderState::begin_update`].
     /// Workaround: in libghostty-vt 1.1.0 the render state's own default colours stay at
     /// white-on-black even after an OSC 10/11/12 override or a configured default, while the
@@ -290,9 +302,42 @@ impl TerminalColors {
 unsafe impl Send for RenderState {}
 
 /// A render state between the two halves of an update. It has no readers: call
-/// [`end_update`](Self::end_update) first (on any thread).
+/// [`end_update`](Self::end_update) first (on any thread). The default colours were already
+/// captured from the terminal in `begin_update`.
 #[derive(Debug)]
 pub struct UpdatingRenderState(RenderState);
+
+/// A failed [`RenderState::begin_update`]. Holds the render state, so it isn't lost:
+/// [`into_state`](Self::into_state) gives it back to try again later.
+#[derive(Debug)]
+pub struct UpdateError {
+    state: RenderState,
+    error: Error,
+}
+
+impl UpdateError {
+    /// What went wrong.
+    pub fn error(&self) -> Error {
+        self.error
+    }
+
+    /// The render state, unchanged by the failed update.
+    pub fn into_state(self) -> RenderState {
+        self.state
+    }
+}
+
+impl fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "render state update failed: {}", self.error)
+    }
+}
+
+impl std::error::Error for UpdateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
 
 impl RenderState {
     /// Allocates the render state and its reusable iterators.
@@ -300,7 +345,7 @@ impl RenderState {
     /// # Panics
     ///
     /// If libghostty-vt can't allocate them (out of memory).
-    pub(crate) fn new(terminal_id: u64) -> Self {
+    pub(crate) fn new(token: Arc<AtomicBool>) -> Self {
         let mut raw: sys::GhosttyRenderState = ptr::null_mut();
         let mut rows: sys::GhosttyRenderStateRowIterator = ptr::null_mut();
         let mut cells: sys::GhosttyRenderStateRowCells = ptr::null_mut();
@@ -323,7 +368,7 @@ impl RenderState {
                 raw,
                 rows,
                 cells,
-                terminal_id,
+                token,
                 terminal_colors: TerminalColors::default(),
             };
         }
@@ -339,25 +384,23 @@ impl RenderState {
 
     /// First half of an update: captures what changed in `terminal` since the last update.
     ///
-    /// This consumes the terminal's dirty state, which is why a terminal has exactly one render
-    /// state. On failure the render state is handed back with the error.
+    /// This consumes the terminal's dirty state, which is why a terminal has only one render
+    /// state at a time. On failure the render state is handed back inside the error.
     ///
     /// # Errors
     ///
+    /// [`Error::InvalidValue`] if `terminal` isn't the terminal this render state came from;
     /// [`Error::OutOfMemory`] if the update needs memory and allocation fails.
-    ///
-    /// # Panics
-    ///
-    /// If `terminal` isn't the terminal this render state came from (a bug in the caller).
     pub fn begin_update(
         mut self,
         terminal: &mut Terminal,
-    ) -> Result<UpdatingRenderState, (RenderState, Error)> {
-        assert_eq!(
-            self.terminal_id,
-            terminal.id(),
-            "render state updated from a different terminal than the one that created it"
-        );
+    ) -> Result<UpdatingRenderState, UpdateError> {
+        if !Arc::ptr_eq(&self.token, terminal.render_state_token()) {
+            return Err(UpdateError {
+                state: self,
+                error: Error::InvalidValue,
+            });
+        }
         // SAFETY: both handles are live. `self` is owned, so nothing else uses the render state;
         // `&mut Terminal` guarantees no other call on the terminal is running. The terminal is
         // only read during this call.
@@ -368,7 +411,7 @@ impl RenderState {
                 self.terminal_colors = TerminalColors::read(terminal);
                 Ok(UpdatingRenderState(self))
             }
-            Err(err) => Err((self, err)),
+            Err(error) => Err(UpdateError { state: self, error }),
         }
     }
 
@@ -377,11 +420,7 @@ impl RenderState {
     /// # Errors
     ///
     /// As [`begin_update`](Self::begin_update).
-    ///
-    /// # Panics
-    ///
-    /// As [`begin_update`](Self::begin_update).
-    pub fn update(self, terminal: &mut Terminal) -> Result<RenderState, (RenderState, Error)> {
+    pub fn update(self, terminal: &mut Terminal) -> Result<RenderState, UpdateError> {
         self.begin_update(terminal)
             .map(UpdatingRenderState::end_update)
     }
@@ -535,6 +574,8 @@ impl Drop for RenderState {
             sys::ghostty_render_state_row_iterator_free(self.rows.as_ptr());
             sys::ghostty_render_state_free(self.raw.as_ptr());
         }
+        // The terminal may hand out a new render state now.
+        self.token.store(false, Ordering::Release);
     }
 }
 
@@ -544,14 +585,15 @@ impl UpdatingRenderState {
     ///
     /// # Panics
     ///
-    /// Only if libghostty-vt breaks its documented contract (a library bug).
+    /// If libghostty-vt reports a failure. Its documentation names only a NULL handle (impossible
+    /// here), but the phase does deferred work on the render state's own memory, so running out
+    /// of memory is conceivable; like any Rust allocation failure, that's a panic.
     pub fn end_update(self) -> RenderState {
         let state = self.0;
         // SAFETY: the handle is live and owned by `state`; this phase "exclusively reads and
         // writes memory owned by the render state" (render.h), so the terminal isn't involved.
         let code = unsafe { sys::ghostty_render_state_end_update(state.raw.as_ptr()) };
         if let Err(err) = Error::check(code) {
-            // The only documented failure is a NULL handle, which can't happen here.
             panic!("libghostty-vt rejected end of render state update: {err}");
         }
         state
@@ -559,6 +601,19 @@ impl UpdatingRenderState {
 }
 
 /// The rows of a render state. A lending iterator: each [`Row`] must be dropped before the next.
+/// [`next`](Self::next) and [`next_dirty`](Self::next_dirty) share one position.
+///
+/// Two rows can't be held at once (they share one libghostty-vt iterator). This doesn't compile:
+///
+/// ```compile_fail,E0499
+/// # let mut terminal = conch_vt::Terminal::new(20, 3).unwrap();
+/// # let state = terminal.take_render_state().unwrap();
+/// let mut state = state.update(&mut terminal).unwrap();
+/// let mut rows = state.rows();
+/// let first = rows.next();
+/// let second = rows.next(); // `rows` is still borrowed by `first`
+/// drop(first);
+/// ```
 #[derive(Debug)]
 pub struct Rows<'a> {
     iter: NonNull<sys::GhosttyRenderStateRowIteratorImpl>,
@@ -619,6 +674,7 @@ impl Row<'_> {
             );
         }
         // Without overscan (not used) rows are always 0..rows.
+        debug_assert!(y >= 0, "negative viewport row {y} without overscan");
         u16::try_from(y).unwrap_or(0)
     }
 
@@ -666,6 +722,21 @@ impl Row<'_> {
 }
 
 /// The cells of a row. A lending iterator: each [`Cell`] must be dropped before the next.
+///
+/// Read a row's [`y`](Row::y) and [`dirty`](Row::dirty) before calling [`Row::cells`]: the cells
+/// borrow the row. Two cells can't be held at once. This doesn't compile:
+///
+/// ```compile_fail,E0499
+/// # let mut terminal = conch_vt::Terminal::new(20, 3).unwrap();
+/// # let state = terminal.take_render_state().unwrap();
+/// let mut state = state.update(&mut terminal).unwrap();
+/// let mut rows = state.rows();
+/// let mut row = rows.next().unwrap();
+/// let mut cells = row.cells();
+/// let first = cells.next();
+/// let second = cells.next(); // `cells` is still borrowed by `first`
+/// drop(first);
+/// ```
 #[derive(Debug)]
 pub struct Cells<'a> {
     cells: NonNull<sys::GhosttyRenderStateRowCellsImpl>,
@@ -700,35 +771,47 @@ impl Cell<'_> {
     /// Replaces `out` with the cell's codepoints: the base character first, then any combining
     /// marks or joined characters. Empty for a cell without text. Reuse `out` across cells to
     /// avoid allocating.
+    ///
+    /// At most [`MAX_CELL_CODEPOINTS`] are returned (libghostty-vt itself keeps far fewer).
+    ///
+    /// # Panics
+    ///
+    /// Only if libghostty-vt breaks its documented contract (a library bug).
     pub fn codepoints(&self, out: &mut Vec<u32>) {
         out.clear();
-        let mut len: u32 = 0;
-        // SAFETY: GRAPHEMES_LEN is documented with output type `uint32_t`.
-        unsafe {
-            self.get(
-                sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
-                (&raw mut len).cast(),
-            );
+        let mut cap = out.capacity().clamp(8, MAX_CELL_CODEPOINTS);
+        // Usually one call; a second one only if the first buffer was too small.
+        for _ in 0..2 {
+            out.resize(cap, 0);
+            let mut buf = sys::GhosttyCodepointBuffer {
+                ptr: out.as_mut_ptr(),
+                cap,
+                len: 0,
+            };
+            // SAFETY: GRAPHEMES_BUF is documented with output type `GhosttyCodepointBuffer`;
+            // `buf.ptr` is valid for `buf.cap` writes (the `Vec` has exactly that length) and
+            // outlives the call. The library writes at most `cap` codepoints.
+            let code = unsafe {
+                sys::ghostty_render_state_row_cells_get(
+                    self.cells.as_ptr(),
+                    sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
+                    (&raw mut buf).cast(),
+                )
+            };
+            match Error::check(code) {
+                Ok(()) => {
+                    out.truncate(buf.len.min(cap));
+                    return;
+                }
+                // `buf.len` is the total needed; retry once with room for all of it (capped).
+                Err(Error::OutOfSpace) if buf.len > cap && cap < MAX_CELL_CODEPOINTS => {
+                    cap = buf.len.min(MAX_CELL_CODEPOINTS);
+                }
+                // The first `cap` codepoints were written; keep those.
+                Err(Error::OutOfSpace) => return,
+                Err(err) => panic!("libghostty-vt rejected grapheme query: {err}"),
+            }
         }
-        if len == 0 {
-            return;
-        }
-        out.resize(len as usize, 0);
-        let mut buf = sys::GhosttyCodepointBuffer {
-            ptr: out.as_mut_ptr(),
-            cap: out.len(),
-            len: 0,
-        };
-        // SAFETY: GRAPHEMES_BUF is documented with output type `GhosttyCodepointBuffer`; `buf.ptr`
-        // is valid for `buf.cap` writes (the `Vec` was resized to that length) and outlives the
-        // call.
-        unsafe {
-            self.get(
-                sys::GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF,
-                (&raw mut buf).cast(),
-            );
-        }
-        out.truncate(buf.len.min(out.len()));
     }
 
     /// How this cell relates to wide characters. Unknown kinds are reported as `Narrow`.
@@ -935,8 +1018,12 @@ mod tests {
     #[test]
     fn only_one_render_state_per_terminal() {
         let mut terminal = Terminal::new(10, 3).expect("terminal");
-        assert!(terminal.take_render_state().is_some());
-        assert!(terminal.take_render_state().is_none());
+        let first = terminal.take_render_state();
+        assert!(first.is_some());
+        assert!(
+            terminal.take_render_state().is_none(),
+            "second while the first exists"
+        );
     }
 
     #[test]
@@ -1005,7 +1092,7 @@ mod tests {
         let (_t, mut state) = updated(
             40,
             3,
-            b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[2mF\x1b[0m\x1b[7mV\x1b[0m\x1b[9mS\x1b[0m\x1b[4mU\x1b[0m\x1b[4:2mD\x1b[0m\x1b[4:3mC\x1b[0m\x1b[8mH\x1b[0m",
+            b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[2mF\x1b[0m\x1b[7mV\x1b[0m\x1b[9mS\x1b[0m\x1b[4mU\x1b[0m\x1b[4:2mD\x1b[0m\x1b[4:3mC\x1b[0m\x1b[4:4mO\x1b[0m\x1b[4:5mA\x1b[0m\x1b[8mH\x1b[0m",
         );
         assert_snapshot!(dump(&mut state));
     }
@@ -1087,6 +1174,7 @@ mod tests {
         );
     }
 
+    // Shows the hand-off works; it can only catch unsound sharing when run under ThreadSanitizer.
     #[test]
     fn end_update_and_reading_can_happen_on_another_thread() {
         let mut terminal = Terminal::new(40, 8).expect("terminal");
@@ -1106,12 +1194,138 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "different terminal")]
-    fn updating_from_another_terminal_panics() {
+    fn updating_from_another_terminal_is_an_error_that_returns_the_state() {
         let mut first = Terminal::new(10, 3).expect("terminal");
         let mut second = Terminal::new(10, 3).expect("terminal");
         let state = first.take_render_state().expect("render state");
-        let _ = state.begin_update(&mut second);
+        let err = state.begin_update(&mut second).expect_err("wrong terminal");
+        assert_eq!(err.error(), Error::InvalidValue);
+        // The state isn't lost: it still works with its own terminal.
+        let state = err.into_state().update(&mut first).expect("own terminal");
+        assert_eq!(state.dirty(), Dirty::Full);
+    }
+
+    #[test]
+    fn update_error_is_a_std_error() {
+        fn assert_error<E: std::error::Error>() {}
+        assert_error::<UpdateError>();
+    }
+
+    #[test]
+    fn a_dropped_render_state_can_be_taken_again() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let state = terminal.take_render_state().expect("first");
+        assert!(terminal.take_render_state().is_none());
+        drop(state);
+        let state = terminal.take_render_state().expect("again after drop");
+        assert_eq!(
+            state.update(&mut terminal).expect("update").dirty(),
+            Dirty::Full
+        );
+    }
+
+    #[test]
+    fn render_state_outlives_its_terminal() {
+        // The render state is a self-contained copy: reading it doesn't need the terminal.
+        let (terminal, mut state) = updated(20, 3, b"\x1b[1;31mstill here\x1b[0m");
+        drop(terminal);
+        assert_eq!(screen(&mut state), ["still here"]);
+        assert_snapshot!(dump(&mut state));
+    }
+
+    #[test]
+    fn row_dirty_flags_match_next_dirty() {
+        let (mut terminal, mut state) = updated(20, 4, b"");
+        state.mark_clean();
+        terminal.write(b"\x1b[3;1Hx");
+        let mut state = state.update(&mut terminal).expect("update");
+        let mut flags = Vec::new();
+        let mut rows = state.rows();
+        while let Some(row) = rows.next() {
+            flags.push(row.dirty());
+        }
+        assert_eq!(flags, [true, false, true, false]);
+    }
+
+    #[test]
+    fn alternate_screen_switch_is_full() {
+        let (mut terminal, mut state) = updated(20, 4, b"main");
+        state.mark_clean();
+        terminal.write(b"\x1b[?1049h");
+        let mut state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.dirty(), Dirty::Full);
+        assert_eq!(screen(&mut state), [] as [String; 0]);
+    }
+
+    #[test]
+    fn cursor_on_the_tail_of_a_wide_character() {
+        // "世" fills columns 0-1; CHA 2 puts the cursor on column 1 (1-based 2): the tail.
+        let (_t, state) = updated(20, 3, "世\x1b[2G".as_bytes());
+        assert_eq!(
+            state.cursor().position,
+            Some(CursorCell {
+                x: 1,
+                y: 0,
+                wide_tail: true
+            })
+        );
+    }
+
+    #[test]
+    fn osc_10_sets_and_osc_110_resets_the_foreground() {
+        let (mut terminal, state) = updated(20, 3, b"\x1b]10;#102030\x07");
+        assert_eq!(
+            state.colors().foreground,
+            Rgb {
+                r: 0x10,
+                g: 0x20,
+                b: 0x30
+            }
+        );
+        terminal.write(b"\x1b]110\x07");
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(
+            state.colors().foreground,
+            Rgb {
+                r: 255,
+                g: 255,
+                b: 255
+            }
+        );
+    }
+
+    #[test]
+    fn configured_default_background_is_reported() {
+        let mut terminal = Terminal::new(20, 3).expect("terminal");
+        let default = sys::GhosttyColorRgb { r: 1, g: 2, b: 3 };
+        // SAFETY: COLOR_BACKGROUND takes a `GhosttyColorRgb*`, copied during the call.
+        let code = unsafe {
+            sys::ghostty_terminal_set(
+                terminal.raw(),
+                sys::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                (&raw const default).cast(),
+            )
+        };
+        assert_eq!(code, sys::GHOSTTY_SUCCESS);
+        let state = terminal.take_render_state().expect("render state");
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.colors().background, Rgb { r: 1, g: 2, b: 3 });
+    }
+
+    #[test]
+    fn long_grapheme_is_read_completely() {
+        // Far more combining marks than the initial buffer: forces the retry path.
+        let mut input = String::from("e");
+        input.extend(std::iter::repeat_n('\u{301}', 40));
+        let (_t, mut state) = updated(10, 2, input.as_bytes());
+        let mut rows = state.rows();
+        let mut row = rows.next().expect("row");
+        let mut cells = row.cells();
+        let cell = cells.next().expect("cell");
+        let mut buf = Vec::new();
+        cell.codepoints(&mut buf);
+        assert_eq!(buf.len(), 41);
+        assert_eq!(buf[0], u32::from('e'));
     }
 
     #[test]

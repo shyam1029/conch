@@ -1,0 +1,14 @@
+---
+source: crates/conch-vt/src/render.rs
+expression: dump(&mut state)
+---
+(0,0) "s" [U+0073] fg=#cc6666 bold
+(1,0) "t" [U+0074] fg=#cc6666 bold
+(2,0) "i" [U+0069] fg=#cc6666 bold
+(3,0) "l" [U+006C] fg=#cc6666 bold
+(4,0) "l" [U+006C] fg=#cc6666 bold
+(5,0) " " [U+0020] fg=#cc6666 bold
+(6,0) "h" [U+0068] fg=#cc6666 bold
+(7,0) "e" [U+0065] fg=#cc6666 bold
+(8,0) "r" [U+0072] fg=#cc6666 bold
+(9,0) "e" [U+0065] fg=#cc6666 bold
