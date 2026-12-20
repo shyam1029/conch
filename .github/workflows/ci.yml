@@ -75,6 +75,24 @@ jobs:
       - name: Dependency policy
         run: cargo deny check
 
+      # The Swift bindings in app/ are generated from crates/conch-ffi and committed. Regenerate
+      # them and fail if anything changed: someone changed the Rust API without regenerating.
+      - name: Swift bindings are up to date
+        run: |
+          scripts/gen-swift-bindings.sh
+          if [ -n "$(git status --porcelain -- app)" ]; then
+            echo "::error::Swift bindings are out of date: run scripts/gen-swift-bindings.sh and commit"
+            git status --short -- app
+            git diff --stat -- app
+            exit 1
+          fi
+
+      - name: Build macOS app
+        run: xcodebuild -project app/Conch.xcodeproj -target Conch -configuration Debug build
+
+      - name: Smoke-test macOS app
+        run: scripts/smoke-test-app.sh app/build/Debug/Conch.app
+
   # Throughput benchmarks (ADR-0007). Report only: shared CI machines are too noisy to fail a PR
   # on, so this job never blocks merging (it's not a required check, and errors don't fail the
   # workflow). The numbers appear in the run's summary page.
