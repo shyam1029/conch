@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+# Rust
+/target/
+# Xcode
+xcuserdata/
+DerivedData/
+*.xcuserstate
+build/
+# Downloaded native libraries (fetched + verified, never committed)
+/vendor/
