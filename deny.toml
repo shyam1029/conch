@@ -24,7 +24,20 @@ allow = [
     "CC0-1.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+# UniFFI (the Swift <-> Rust bridge, ADR-0007) is MPL-2.0: file-level copyleft. Using it
+# unmodified in an MIT app adds no obligations; only changes to UniFFI's own files would have to
+# be published. Allowed for exactly these crates, not as a general licence.
+exceptions = [
+    { crate = "uniffi", allow = ["MPL-2.0"] },
+    { crate = "uniffi_bindgen", allow = ["MPL-2.0"] },
+    { crate = "uniffi_core", allow = ["MPL-2.0"] },
+    { crate = "uniffi_internal_macros", allow = ["MPL-2.0"] },
+    { crate = "uniffi_macros", allow = ["MPL-2.0"] },
+    { crate = "uniffi_meta", allow = ["MPL-2.0"] },
+    { crate = "uniffi_parse_rs", allow = ["MPL-2.0"] },
+    { crate = "uniffi_pipeline", allow = ["MPL-2.0"] },
+    { crate = "uniffi_udl", allow = ["MPL-2.0"] },
+]
 # Allowed licences that no dependency uses yet are not a problem.
 unused-allowed-license = "allow"
 
