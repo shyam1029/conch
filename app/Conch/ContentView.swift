@@ -2,9 +2,10 @@ import SwiftUI
 
 /// The M0 window: the app name and the versions the Rust core reports.
 struct ContentView: View {
-    // Both calls go through the UniFFI bridge into Rust (crates/conch-ffi).
-    private let conch = conchVersion()
-    private let libghostty = libghosttyVtVersion()
+    // Both calls go through swift-bridge into Rust (crates/conch-ffi). They return a `RustString`
+    // (a string owned by Rust); `toString()` copies it into a Swift `String`.
+    private let conch = conchVersion().toString()
+    private let libghostty = libghosttyVtVersion().toString()
 
     var body: some View {
         VStack(spacing: 8) {

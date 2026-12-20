@@ -1,4 +1,0 @@
-# Clippy configuration: https://doc.rust-lang.org/clippy/configuration.html
-
-# Words that may appear in doc comments without backticks (`..` keeps clippy's defaults).
-doc-valid-idents = ["UniFFI", ".."]
