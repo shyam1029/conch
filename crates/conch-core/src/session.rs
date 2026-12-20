@@ -1,13 +1,16 @@
 //! A terminal session: a program in a pseudo-terminal, connected to a libghostty-vt terminal.
 
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, ExitStatus};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use conch_pty::{Pty, WindowSize};
-use conch_vt::{GridSize, Terminal};
+use conch_vt::{GridSize, RenderState, Terminal, UpdatingRenderState};
 
 use crate::SessionError;
 
@@ -18,6 +21,46 @@ const CELL_HEIGHT_PX: u32 = 16;
 
 /// Bytes read from the pseudo-terminal at most per read.
 const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Longest a synchronized-output hold (mode 2026) can keep the screen without a new frame,
+/// measured from the later of the hold's start and the last frame. Programs end a hold within
+/// milliseconds; one that crashed mid-update, or one that never stops holding, would otherwise
+/// freeze the screen. So a program that is always mid-update gets at most one frame per timeout.
+const RENDER_HOLD_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Wait before retrying a failed render-state update (it can only fail by running out of memory).
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Receives frames from a session: called **on the session's IO thread** with the render state
+/// half-way through an update. Do as little as possible here — typically send it to the render
+/// thread, which calls [`UpdatingRenderState::end_update`], reads what it needs and hands the
+/// state back with [`RenderStateReturn::give_back`].
+///
+/// It **must not block** (send into an unbounded channel, for example): while it runs the session
+/// handles no output, input or shutdown. If it panics, that's reported as an [`Event::Error`] and
+/// no further frames are published; the session itself keeps working. If the renderer drops a
+/// state instead of giving it back, the session takes a new one at the next change.
+pub type FrameSink = Box<dyn FnMut(UpdatingRenderState) + Send>;
+
+/// Hands a render state back to its session's IO thread, so the next frame can be prepared.
+/// Cheap to clone; giving a state back after the session has stopped does nothing.
+#[derive(Clone)]
+pub struct RenderStateReturn(Sender<Message>);
+
+impl RenderStateReturn {
+    /// Gives the render state back. Do it as soon as the frame's data is copied out (before any
+    /// GPU work): while the renderer holds it, no new frame can be prepared.
+    pub fn give_back(&self, state: RenderState) {
+        // Fails only if the session is gone; then nobody needs the state.
+        let _ = self.0.send(Message::RenderStateReturned(state));
+    }
+}
+
+impl fmt::Debug for RenderStateReturn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderStateReturn").finish_non_exhaustive()
+    }
+}
 
 /// Something that happened in a session. Read them from [`Session::events`].
 #[derive(Debug)]
@@ -47,6 +90,8 @@ enum Message {
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
     ScreenText(Sender<Result<String, conch_vt::Error>>),
+    /// The renderer is done with the render state (from a [`RenderStateReturn`]).
+    RenderStateReturned(RenderState),
     /// Stop the IO thread (sent when the `Session` is dropped).
     Shutdown,
 }
@@ -80,7 +125,37 @@ impl Session {
     /// [`SessionError::Vt`] if the terminal can't be created (for example, a zero size);
     /// [`SessionError::Io`] if the pseudo-terminal or program can't be started.
     pub fn spawn(command: Command, size: GridSize) -> Result<Self, SessionError> {
-        let terminal = Terminal::new(size.cols, size.rows)?;
+        Self::start(command, size, None)
+    }
+
+    /// Like [`spawn`](Self::spawn), and also prepares frames for a renderer.
+    ///
+    /// Whenever the screen changed, the renderer has handed the render state back, and the
+    /// program isn't in the middle of a synchronized update (mode 2026, at most
+    /// one second), the IO thread starts an update and passes the state to `sink`. Output that
+    /// arrives while the renderer holds the state is collected into the next frame, so frames
+    /// never queue up and nothing happens while the screen doesn't change.
+    ///
+    /// # Errors
+    ///
+    /// As [`spawn`](Self::spawn).
+    pub fn spawn_with_renderer(
+        command: Command,
+        size: GridSize,
+        sink: FrameSink,
+    ) -> Result<(Self, RenderStateReturn), SessionError> {
+        let session = Self::start(command, size, Some(sink))?;
+        let give_back = RenderStateReturn(session.messages.clone());
+        Ok((session, give_back))
+    }
+
+    fn start(
+        command: Command,
+        size: GridSize,
+        sink: Option<FrameSink>,
+    ) -> Result<Self, SessionError> {
+        let mut terminal = Terminal::new(size.cols, size.rows)?;
+        let renderer = sink.map(|sink| Renderer::new(sink, &mut terminal));
         let pty = Pty::spawn(command, window_size(size))?;
         let reader = pty.reader()?;
 
@@ -97,7 +172,7 @@ impl Session {
 
         let io_thread = thread::Builder::new()
             .name("conch-io".into())
-            .spawn(move || io_loop(terminal, pty, &inbox, &event_sender))?;
+            .spawn(move || io_loop(terminal, pty, renderer, &inbox, &event_sender))?;
 
         Ok(Self {
             messages,
@@ -205,20 +280,179 @@ fn send_replies(terminal: &mut Terminal, pty: &mut Pty, events: &Sender<Event>) 
     }
 }
 
+/// The IO thread's side of the render-state hand-off (see [`Session::spawn_with_renderer`]).
+struct Renderer {
+    sink: FrameSink,
+    /// `Some` while the IO thread holds the render state; `None` while the renderer has it.
+    state: Option<RenderState>,
+    /// The screen changed since the last frame was published.
+    needs_update: bool,
+    /// When a render hold was first seen active, since the last time none was.
+    hold_since: Option<Instant>,
+    /// When the last frame was handed to the sink.
+    last_published: Option<Instant>,
+    /// After a failed update, don't retry before this.
+    retry_at: Option<Instant>,
+    /// The sink panicked; it isn't called again.
+    sink_failed: bool,
+}
+
+impl Renderer {
+    fn new(sink: FrameSink, terminal: &mut Terminal) -> Self {
+        Self {
+            sink,
+            state: terminal.take_render_state(),
+            // The first frame is published as soon as the IO thread starts.
+            needs_update: true,
+            hold_since: None,
+            last_published: None,
+            retry_at: None,
+            sink_failed: false,
+        }
+    }
+
+    /// The screen changed: publish a frame if possible.
+    fn changed(&mut self, terminal: &mut Terminal, events: &Sender<Event>) {
+        self.needs_update = true;
+        self.publish_if_due(terminal, events);
+    }
+
+    /// Starts an update and hands the state to the sink if the screen changed, the state is
+    /// available, no render hold is active (or it has timed out), and no retry is pending.
+    fn publish_if_due(&mut self, terminal: &mut Terminal, events: &Sender<Event>) {
+        self.track_hold(terminal);
+        if self.state.is_none() {
+            // Normally the renderer still has it and this returns `None`. If the renderer dropped
+            // it instead of giving it back, the terminal hands out a new one. (That allocation
+            // panics only on out-of-memory, like any allocation.)
+            self.state = terminal.take_render_state();
+        }
+        let retry_pending = self.retry_at.is_some_and(|at| Instant::now() < at);
+        if self.sink_failed || !self.needs_update || self.held_back() || retry_pending {
+            return;
+        }
+        let Some(state) = self.state.take() else {
+            return; // the renderer has it; publishing resumes when it comes back
+        };
+        match state.begin_update(terminal) {
+            Ok(updating) => {
+                self.needs_update = false;
+                self.retry_at = None;
+                self.last_published = Some(Instant::now());
+                let sink = &mut self.sink;
+                // A panicking sink must not take the IO thread (and the session) down with it.
+                if panic::catch_unwind(AssertUnwindSafe(|| sink(updating))).is_err() {
+                    self.sink_failed = true;
+                    let _ = events.send(Event::Error(io::Error::other(
+                        "the frame sink panicked; no more frames are published",
+                    )));
+                }
+            }
+            Err(err) => {
+                self.retry_at = Some(Instant::now() + RETRY_DELAY);
+                let _ = events.send(Event::Error(io::Error::other(err.error())));
+                self.state = Some(err.into_state());
+            }
+        }
+    }
+
+    /// The renderer gave a render state back.
+    fn returned(&mut self, state: RenderState, terminal: &mut Terminal, events: &Sender<Event>) {
+        if !state.is_from(terminal) {
+            // Only possible by misusing `RenderStateReturn` across sessions; installing it would
+            // make every update fail.
+            let _ = events.send(Event::Error(io::Error::other(
+                "a render state from another session was given back; ignored",
+            )));
+            return;
+        }
+        self.state = Some(state);
+        self.publish_if_due(terminal, events);
+    }
+
+    /// Updates `hold_since` from the terminal.
+    fn track_hold(&mut self, terminal: &Terminal) {
+        if terminal.render_hold() {
+            self.hold_since.get_or_insert_with(Instant::now);
+        } else {
+            self.hold_since = None;
+        }
+    }
+
+    /// When the current hold stops delaying frames: one timeout after the later of its start and
+    /// the last frame. So a hold is honoured in full after an idle screen, yet no program can keep
+    /// the screen without a frame for longer than the timeout.
+    fn hold_end(&self) -> Option<Instant> {
+        self.hold_since.map(|since| {
+            let from = self.last_published.map_or(since, |last| since.max(last));
+            from + RENDER_HOLD_TIMEOUT
+        })
+    }
+
+    /// A render hold is active and hasn't timed out yet.
+    fn held_back(&self) -> bool {
+        self.hold_end().is_some_and(|end| Instant::now() < end)
+    }
+
+    /// When a frame that's waiting only for time (a render hold to time out, a retry) is due.
+    fn deadline(&self) -> Option<Instant> {
+        if self.sink_failed || !self.needs_update || self.state.is_none() {
+            return None;
+        }
+        match (self.hold_end(), self.retry_at) {
+            (Some(hold_end), Some(retry_at)) => Some(hold_end.max(retry_at)),
+            (hold_end, retry_at) => hold_end.or(retry_at),
+        }
+    }
+}
+
+/// Marks the screen as changed for the renderer, if there is one.
+fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Sender<Event>) {
+    if let Some(renderer) = renderer {
+        renderer.changed(terminal, events);
+    }
+}
+
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
 fn io_loop(
     mut terminal: Terminal,
     mut pty: Pty,
+    mut renderer: Option<Renderer>,
     inbox: &Receiver<Message>,
     events: &Sender<Event>,
 ) {
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
-    while let Ok(message) = inbox.recv() {
+    if let Some(renderer) = renderer.as_mut() {
+        renderer.publish_if_due(&mut terminal, events); // the first frame
+    }
+    loop {
+        // Normally wait for the next message; while a frame waits only for time (a render hold to
+        // time out, a retry), wake up then.
+        let deadline = renderer.as_ref().and_then(Renderer::deadline);
+        let message = match deadline {
+            Some(deadline) => {
+                match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(renderer) = renderer.as_mut() {
+                            renderer.publish_if_due(&mut terminal, events);
+                        }
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match inbox.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+        };
         match message {
             Message::Output(bytes) => {
                 terminal.write(&bytes);
                 send_replies(&mut terminal, &mut pty, events);
+                changed(&mut renderer, &mut terminal, events);
                 let _ = events.send(Event::Output);
             }
             Message::OutputClosed => {
@@ -246,16 +480,23 @@ fn io_loop(
                 if let Err(err) = pty.resize(window_size(size)) {
                     let _ = events.send(Event::Error(err));
                 }
+                changed(&mut renderer, &mut terminal, events);
             }
             Message::ScreenText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
                 let _ = reply.send(terminal.screen_text());
             }
+            Message::RenderStateReturned(state) => {
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.returned(state, &mut terminal, events);
+                }
+            }
             Message::Shutdown => break,
         }
     }
     // Dropping `pty` here kills the program if it's still running and reaps it; dropping
-    // `terminal` frees the libghostty-vt terminal.
+    // `terminal` frees the libghostty-vt terminal. A render state still held by the renderer
+    // stays valid on its own (it's a copy).
 }
 
 #[cfg(test)]
@@ -403,5 +644,389 @@ echo "got:${reply#?}""#;
         let session = Session::spawn(sh(script), SIZE).expect("spawn");
         assert!(wait_for_exit(&session).success());
         assert_eq!(session.screen_text().expect("text"), "got:[1;1R");
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use std::process::Command;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::{Duration, Instant};
+
+    use conch_vt::{Dirty, GridSize, RenderState, UpdatingRenderState};
+
+    use super::{Event, RenderStateReturn, Session};
+
+    const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// A session whose frames arrive on a channel, like a render thread would get them.
+    fn session_with_renderer(
+        command: Command,
+    ) -> (Session, RenderStateReturn, Receiver<UpdatingRenderState>) {
+        let (frames_tx, frames) = mpsc::channel();
+        let (session, give_back) = Session::spawn_with_renderer(
+            command,
+            SIZE,
+            Box::new(move |updating| {
+                let _ = frames_tx.send(updating);
+            }),
+        )
+        .expect("spawn");
+        (session, give_back, frames)
+    }
+
+    /// Finishes an update and returns the state plus its visible text (rows joined by `\n`).
+    fn finish(updating: UpdatingRenderState) -> (RenderState, String) {
+        let mut state = updating.end_update();
+        let mut text = String::new();
+        let mut buf = Vec::new();
+        let mut rows = state.rows();
+        while let Some(mut row) = rows.next() {
+            let mut cells = row.cells();
+            while let Some(cell) = cells.next() {
+                cell.codepoints(&mut buf);
+                text.extend(buf.iter().filter_map(|&cp| char::from_u32(cp)));
+            }
+            text.push('\n');
+        }
+        (state, text)
+    }
+
+    fn wait_for_exit(session: &Session) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match session
+                .events()
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Event::Exited(_)) => return,
+                Ok(_) => {}
+                Err(err) => panic!("no exit: {err}"),
+            }
+        }
+    }
+
+    /// Acts as a renderer: takes frames, hands each back at once, until `done` says stop.
+    fn render_until(
+        frames: &Receiver<UpdatingRenderState>,
+        give_back: &RenderStateReturn,
+        mut done: impl FnMut(&str) -> bool,
+    ) -> Vec<String> {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let updating = frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("a frame before the deadline");
+            let (state, text) = finish(updating);
+            give_back.give_back(state);
+            let stop = done(&text);
+            seen.push(text);
+            if stop {
+                return seen;
+            }
+        }
+    }
+
+    #[test]
+    fn program_output_arrives_as_frames() {
+        let (_session, give_back, frames) = session_with_renderer(sh("echo hello"));
+        render_until(&frames, &give_back, |text| text.contains("hello"));
+    }
+
+    #[test]
+    fn no_frames_while_nothing_changes() {
+        let (_session, give_back, frames) = session_with_renderer(sh("echo ready; read x"));
+        render_until(&frames, &give_back, |text| text.contains("ready"));
+        // Idle: the shell waits for input, so no new frame (and no busy loop).
+        assert!(matches!(
+            frames.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn output_while_the_renderer_holds_the_state_coalesces_into_one_frame() {
+        let script = "i=1; while [ $i -le 2000 ]; do echo line $i; i=$((i+1)); done";
+        let (session, give_back, frames) = session_with_renderer(sh(script));
+        // Take the first frame but don't give it back until all output has been processed.
+        let first = frames.recv_timeout(WAIT).expect("first frame");
+        wait_for_exit(&session);
+        let (state, _) = finish(first);
+        give_back.give_back(state);
+        // Exactly one more frame, already showing the end.
+        let (state, text) = finish(frames.recv_timeout(WAIT).expect("catch-up frame"));
+        assert!(text.contains("line 2000"), "{text}");
+        give_back.give_back(state);
+        assert!(matches!(
+            frames.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn synchronized_output_hides_half_drawn_frames() {
+        let script = r"printf '\033[?2026h'; printf hidden; sleep 0.3; printf ' shown'; printf '\033[?2026l'";
+        let (_session, give_back, frames) = session_with_renderer(sh(script));
+        let seen = render_until(&frames, &give_back, |text| text.contains("shown"));
+        for text in &seen {
+            assert!(
+                !text.contains("hidden") || text.contains("shown"),
+                "a frame showed the half-drawn update: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_that_never_ends_times_out() {
+        let script = r"printf '\033[?2026h'; printf stuck; sleep 5";
+        let (_session, give_back, frames) = session_with_renderer(sh(script));
+        let start = Instant::now();
+        render_until(&frames, &give_back, |text| text.contains("stuck"));
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_millis(800),
+            "hold not respected: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(4),
+            "hold timeout too slow: {waited:?}"
+        );
+    }
+
+    #[test]
+    fn resize_publishes_a_full_frame_at_the_new_size() {
+        let (session, give_back, frames) = session_with_renderer(sh("echo ready; read x"));
+        render_until(&frames, &give_back, |text| text.contains("ready"));
+        let bigger = GridSize {
+            cols: 100,
+            rows: 30,
+        };
+        session.resize(bigger).expect("resize");
+        let state = frames
+            .recv_timeout(WAIT)
+            .expect("frame after resize")
+            .end_update();
+        assert_eq!(state.dirty(), Dirty::Full);
+        assert_eq!(state.size(), bigger);
+    }
+
+    #[test]
+    fn a_silent_program_still_gets_a_first_frame() {
+        let (_session, _give_back, frames) = session_with_renderer(sh("read x"));
+        let state = frames.recv_timeout(WAIT).expect("first frame").end_update();
+        assert_eq!(state.dirty(), Dirty::Full);
+    }
+
+    #[test]
+    fn a_resize_ends_a_hold_at_once() {
+        // One printf: the hold and the text arrive together, so the hold is surely active.
+        let script = r"printf '\033[?2026hheld'; sleep 5";
+        let (session, give_back, frames) = session_with_renderer(sh(script));
+        // Wait until the output (and so the hold) has been processed.
+        while !matches!(
+            session.events().recv_timeout(WAIT).expect("output"),
+            Event::Output
+        ) {}
+        let start = Instant::now();
+        session
+            .resize(GridSize {
+                cols: 100,
+                rows: 30,
+            })
+            .expect("resize");
+        render_until(&frames, &give_back, |text| text.contains("held"));
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "resize didn't end the hold: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn dropping_the_session_while_the_renderer_holds_the_state_is_fine() {
+        let (session, give_back, frames) = session_with_renderer(sh("echo hi; sleep 30"));
+        let held = frames.recv_timeout(WAIT).expect("first frame");
+        let start = Instant::now();
+        drop(session);
+        assert!(start.elapsed() < Duration::from_secs(5));
+        // Giving the state back after the session is gone is harmless.
+        let (state, _) = finish(held);
+        give_back.give_back(state);
+    }
+}
+
+#[cfg(test)]
+mod renderer_tests {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use conch_vt::{GridSize, Terminal};
+
+    use super::{Event, FrameSink, RENDER_HOLD_TIMEOUT, RETRY_DELAY, Renderer, Session};
+
+    /// A sink that counts frames and drops each state (like a renderer that has gone away).
+    fn dropping_sink() -> (FrameSink, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        let sink: FrameSink = Box::new(move |updating| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            drop(updating);
+        });
+        (sink, count)
+    }
+
+    fn long_ago() -> Instant {
+        Instant::now()
+            .checked_sub(RENDER_HOLD_TIMEOUT * 2)
+            .expect("clock far enough from its start")
+    }
+
+    #[test]
+    fn a_failed_update_backs_off_instead_of_spinning() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let mut other = Terminal::new(10, 3).expect("terminal");
+        let (sink, frames) = dropping_sink();
+        // A render state from another terminal: every update fails.
+        let mut renderer = Renderer::new(sink, &mut other);
+        let (events, received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events);
+        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+        renderer.publish_if_due(&mut terminal, &events);
+        assert!(received.try_recv().is_err(), "retried at once");
+        let wake = renderer.deadline().expect("wakes up later to retry");
+        assert!(wake > Instant::now() + RETRY_DELAY / 2);
+        assert_eq!(frames.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_hold_after_an_idle_screen_is_honoured_up_to_the_timeout() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let (sink, frames) = dropping_sink();
+        let mut renderer = Renderer::new(sink, &mut terminal);
+        let (events, _received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events); // first frame
+        renderer.last_published = Some(long_ago()); // then the screen was idle for a while
+
+        terminal.write(b"\x1b[?2026hA");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(frames.load(Ordering::SeqCst), 1, "a fresh hold is honoured");
+
+        renderer.hold_since = Some(long_ago()); // the hold has now lasted too long
+        terminal.write(b"B");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(frames.load(Ordering::SeqCst), 2, "a hold times out");
+    }
+
+    #[test]
+    fn endless_holds_can_not_freeze_the_screen() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let (sink, frames) = dropping_sink();
+        let mut renderer = Renderer::new(sink, &mut terminal);
+        let (events, _received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events); // first frame
+        terminal.write(b"\x1b[?2026hA");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(frames.load(Ordering::SeqCst), 1);
+
+        // A program that ends and restarts its hold inside every chunk is never seen unheld.
+        // Once the timeout has passed since the last frame, a frame is shown anyway...
+        renderer.last_published = Some(long_ago());
+        renderer.hold_since = Some(long_ago());
+        terminal.write(b"\x1b[?2026l\x1b[?2026hB");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(
+            frames.load(Ordering::SeqCst),
+            2,
+            "the screen must not freeze"
+        );
+
+        // ...but then it's held again for another timeout: at most one torn frame per second.
+        terminal.write(b"\x1b[?2026l\x1b[?2026hC");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(frames.load(Ordering::SeqCst), 2);
+        assert!(renderer.deadline().is_some_and(|at| at > Instant::now()));
+    }
+
+    #[test]
+    fn a_render_state_from_another_session_is_rejected() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let mut other = Terminal::new(10, 3).expect("terminal");
+        let (sink, _frames) = dropping_sink();
+        let mut renderer = Renderer::new(sink, &mut terminal);
+        let (events, received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events); // our state is now out (and dropped)
+        let foreign = other.take_render_state().expect("other state");
+        renderer.returned(foreign, &mut terminal, &events);
+        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+        assert!(renderer.state.is_none(), "foreign state not installed");
+    }
+
+    #[test]
+    fn a_dropped_render_state_is_replaced() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let (sink, frames) = dropping_sink();
+        let mut renderer = Renderer::new(sink, &mut terminal);
+        let (events, _received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events);
+        terminal.write(b"x");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(
+            frames.load(Ordering::SeqCst),
+            2,
+            "frames continue after a dropped state"
+        );
+    }
+
+    #[test]
+    fn a_panicking_sink_is_reported_and_not_called_again() {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let sink: FrameSink = Box::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            panic!("renderer bug");
+        });
+        let mut renderer = Renderer::new(sink, &mut terminal);
+        let (events, received) = mpsc::channel();
+        renderer.publish_if_due(&mut terminal, &events);
+        assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
+        terminal.write(b"x");
+        renderer.changed(&mut terminal, &events);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_panicking_sink_leaves_the_session_working() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo still here; read x"]);
+        let (session, _give_back) = Session::spawn_with_renderer(
+            command,
+            GridSize { cols: 80, rows: 24 },
+            Box::new(|_| panic!("renderer bug")),
+        )
+        .expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if session
+                .screen_text()
+                .expect("session alive")
+                .contains("still here")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

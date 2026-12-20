@@ -74,11 +74,12 @@ pub struct CursorPosition {
 pub struct Terminal {
     /// The libghostty-vt handle. Never NULL; owned by this value and freed in `Drop`.
     raw: NonNull<sys::GhosttyTerminalImpl>,
-    /// Query replies collected by [`on_write_pty`]. A heap allocation owned by this value (made
-    /// with `Box::leak` in `new`, freed in `Drop` after the terminal). It's a raw pointer rather
-    /// than a `Box` because libghostty-vt keeps a copy of the pointer: its address must stay
-    /// valid when the `Terminal` moves, and a `Box` would claim unique access to it.
-    replies: NonNull<Vec<u8>>,
+    /// State written by libghostty-vt's callbacks (query replies, render hold). A heap allocation
+    /// owned by this value (made with `Box::leak` in `new`, freed in `Drop` after the terminal).
+    /// It's a raw pointer rather than a `Box` because libghostty-vt keeps a copy of the pointer:
+    /// its address must stay valid when the `Terminal` moves, and a `Box` would claim unique
+    /// access to it.
+    callbacks: NonNull<Callbacks>,
     /// `true` while this terminal's render state exists. Shared with that render state, which
     /// resets it when dropped; `Arc` identity also tells a render state which terminal it
     /// belongs to.
@@ -88,12 +89,22 @@ pub struct Terminal {
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
 // no threads, keeps no thread-local state, and runs callbacks on the calling thread. So a handle
 // may move between threads as long as only one thread uses it at a time. `Terminal` is not `Sync`
-// and mutates only through `&mut self`, which guarantees exactly that. The replies buffer is a
-// plain `Vec<u8>` (itself `Send`), touched only during those same exclusive calls.
+// and mutates only through `&mut self`, which guarantees exactly that. The callback state is plain
+// data (`Vec<u8>`, `bool`, both `Send`), written only during those same exclusive calls.
 unsafe impl Send for Terminal {}
 
-/// Compile-time check that [`on_write_pty`] has exactly the signature libghostty-vt expects.
+/// What libghostty-vt's callbacks record while a [`Terminal`] call runs.
+#[derive(Debug, Default)]
+struct Callbacks {
+    /// Query replies to write back to the program ([`on_write_pty`]).
+    replies: Vec<u8>,
+    /// The program has asked the terminal not to draw (synchronized output, [`on_render_hold`]).
+    render_hold: bool,
+}
+
+/// Compile-time checks that the callbacks have exactly the signatures libghostty-vt expects.
 const _: sys::GhosttyTerminalWritePtyFn = Some(on_write_pty);
+const _: sys::GhosttyTerminalRenderHoldFn = Some(on_render_hold);
 
 impl Terminal {
     /// Creates a terminal of `cols` × `rows` cells with libghostty-vt's default settings.
@@ -114,14 +125,14 @@ impl Terminal {
         let code = unsafe { sys::ghostty_terminal_new(ptr::null(), &raw mut handle, cols, rows) };
         Error::check(code)?;
         let raw = NonNull::new(handle).expect("libghostty-vt reported success with a NULL handle");
-        let replies = NonNull::from(Box::leak(Box::new(Vec::new())));
+        let callbacks = NonNull::from(Box::leak(Box::new(Callbacks::default())));
         // From here on `Drop` cleans up both allocations, including on the error path below.
         let mut terminal = Self {
             raw,
-            replies,
+            callbacks,
             render_state_out: Arc::new(AtomicBool::new(false)),
         };
-        terminal.install_reply_callback()?;
+        terminal.install_callbacks()?;
         Ok(terminal)
     }
 
@@ -136,8 +147,8 @@ impl Terminal {
         // SAFETY: `self.raw` is a live handle (created in `new`, freed only in `drop`), and
         // `&mut self` guarantees no other call on it is running. `bytes` is valid for reads of
         // `bytes.len()` bytes for the whole call, which processes the bytes before returning. The
-        // only installed callback, `on_write_pty`, appends to the replies buffer and never calls
-        // back into the terminal, so the call can't re-enter it.
+        // installed callbacks only record into `Callbacks` and never call back into the terminal,
+        // so the call can't re-enter it.
         unsafe { sys::ghostty_terminal_vt_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) }
     }
 
@@ -146,30 +157,46 @@ impl Terminal {
     /// Write them to the pseudo-terminal (the program's input) after every [`Terminal::write`]
     /// and [`Terminal::resize`]; programs that ask a question usually wait for the answer.
     pub fn take_replies(&mut self) -> Vec<u8> {
-        // SAFETY: `self.replies` is the live buffer allocated in `new` and freed only in `drop`.
-        // `&mut self` means no libghostty-vt call (and so no `on_write_pty` callback) is running,
-        // so this is the only access to it right now.
-        std::mem::take(unsafe { &mut *self.replies.as_ptr() })
+        // SAFETY: `self.callbacks` is live (allocated in `new`, freed only in `drop`). `&mut self`
+        // means no libghostty-vt call (and so no callback) is running, so this is the only access.
+        std::mem::take(unsafe { &mut (*self.callbacks.as_ptr()).replies })
     }
 
-    /// Tells libghostty-vt to call [`on_write_pty`] with our replies buffer whenever it has an
-    /// answer to write back.
-    fn install_reply_callback(&mut self) -> Result<(), Error> {
+    /// Whether the program has asked the terminal not to draw right now: it's in the middle of a
+    /// *synchronized update* (mode 2026), used by full-screen programs to avoid showing half-drawn
+    /// frames. Renderers should keep showing the previous frame until the hold ends.
+    ///
+    /// The hold ends when the program ends the update, on [`reset`](Self::reset) and on
+    /// [`resize`](Self::resize). A program that crashes mid-update would hold forever, so callers
+    /// should also give up after a timeout.
+    pub fn render_hold(&self) -> bool {
+        // SAFETY: `self.callbacks` is live. It's only written by callbacks during calls that take
+        // `&mut self`, and `Terminal` is not `Sync`, so no write can run while this reads.
+        unsafe { (*self.callbacks.as_ptr()).render_hold }
+    }
+
+    /// Installs [`on_write_pty`] and [`on_render_hold`], with our [`Callbacks`] as userdata.
+    fn install_callbacks(&mut self) -> Result<(), Error> {
         // SAFETY: for pointer-typed options the value is passed directly (documented).
-        // USERDATA stores the replies buffer pointer, valid until `drop`, which frees the terminal
-        // *before* the buffer. WRITE_PTY stores `on_write_pty`, whose signature matches
-        // `GhosttyTerminalWritePtyFn` (checked at compile time above). `self.raw` is a live handle
-        // and `&mut self` makes this the only call on it.
+        // USERDATA stores the `Callbacks` pointer, valid until `drop`, which frees the terminal
+        // *before* the callback state. WRITE_PTY and RENDER_HOLD store functions whose signatures
+        // match `GhosttyTerminalWritePtyFn` / `GhosttyTerminalRenderHoldFn` (checked at compile
+        // time above). `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe {
             Error::check(sys::ghostty_terminal_set(
                 self.raw.as_ptr(),
                 sys::GHOSTTY_TERMINAL_OPT_USERDATA,
-                self.replies.as_ptr().cast(),
+                self.callbacks.as_ptr().cast(),
             ))?;
             Error::check(sys::ghostty_terminal_set(
                 self.raw.as_ptr(),
                 sys::GHOSTTY_TERMINAL_OPT_WRITE_PTY,
                 on_write_pty as *const c_void,
+            ))?;
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_RENDER_HOLD,
+                on_render_hold as *const c_void,
             ))?;
         }
         Ok(())
@@ -307,16 +334,16 @@ impl Drop for Terminal {
         // this is the only place that frees it, `drop` runs at most once, and the handle is never
         // used again afterwards.
         unsafe { sys::ghostty_terminal_free(self.raw.as_ptr()) }
-        // The terminal is gone, so nothing can call `on_write_pty` with the buffer any more.
-        // SAFETY: `self.replies` was created by `Box::leak` in `new`, is freed only here, and
+        // The terminal is gone, so no callback can run with the callback state any more.
+        // SAFETY: `self.callbacks` was created by `Box::leak` in `new`, is freed only here, and
         // `drop` runs at most once, so turning it back into a `Box` and dropping it is sound.
-        drop(unsafe { Box::from_raw(self.replies.as_ptr()) });
+        drop(unsafe { Box::from_raw(self.callbacks.as_ptr()) });
     }
 }
 
 /// libghostty-vt's write-back callback: it runs *during* a `Terminal` call (such as `write`)
-/// whenever the terminal has an answer for the program, and appends the bytes to the replies
-/// buffer. It must not call back into the terminal (the C API forbids it), and it doesn't.
+/// whenever the terminal has an answer for the program, and appends the bytes to the replies in
+/// [`Callbacks`]. It must not call back into the terminal (the C API forbids it), and it doesn't.
 ///
 /// A panic here couldn't unwind into C: Rust aborts the process instead. Nothing in it panics;
 /// running out of memory while growing the buffer aborts as usual.
@@ -329,18 +356,35 @@ unsafe extern "C" fn on_write_pty(
     if userdata.is_null() || data.is_null() || len == 0 {
         return;
     }
-    // SAFETY: `userdata` is the replies pointer installed in `Terminal::new`: a live `Vec<u8>`
+    // SAFETY: `userdata` is the `Callbacks` pointer installed in `Terminal::new`: a live
     // allocation that outlives the terminal (freed after it in `drop`). The callback runs
     // synchronously inside a `Terminal` method holding `&mut self`, so nothing else touches the
-    // buffer meanwhile. `data` is valid for `len` bytes for the duration of this call
+    // state meanwhile. `data` is valid for `len` bytes for the duration of this call
     // (documented), and the bytes are copied before returning.
-    let (replies, bytes) = unsafe {
+    let (callbacks, bytes) = unsafe {
         (
-            &mut *userdata.cast::<Vec<u8>>(),
+            &mut *userdata.cast::<Callbacks>(),
             std::slice::from_raw_parts(data, len),
         )
     };
-    replies.extend_from_slice(bytes);
+    callbacks.replies.extend_from_slice(bytes);
+}
+
+/// libghostty-vt's render-hold callback: runs during a `Terminal` call when the program starts or
+/// ends a synchronized update (mode 2026), or when a reset or resize ends one. Only records the
+/// flag; it must not call back into the terminal, and doesn't.
+unsafe extern "C" fn on_render_hold(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    held: bool,
+) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: as in `on_write_pty`: `userdata` is the live `Callbacks` allocation, and the
+    // callback runs synchronously inside a `&mut self` call, so this is the only access.
+    let callbacks = unsafe { &mut *userdata.cast::<Callbacks>() };
+    callbacks.render_hold = held;
 }
 
 impl fmt::Debug for Terminal {
@@ -529,5 +573,49 @@ mod tests {
         .join()
         .expect("thread finished");
         assert_eq!(replies, b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn no_render_hold_by_default() {
+        assert!(!terminal().render_hold());
+    }
+
+    #[test]
+    fn synchronized_output_mode_starts_and_ends_a_render_hold() {
+        let mut term = terminal();
+        term.write(b"\x1b[?2026h"); // begin synchronized update
+        assert!(term.render_hold());
+        term.write(b"partial frame");
+        assert!(term.render_hold());
+        term.write(b"\x1b[?2026l"); // end synchronized update
+        assert!(!term.render_hold());
+    }
+
+    #[test]
+    fn resize_ends_a_render_hold() {
+        let mut term = terminal();
+        term.write(b"\x1b[?2026h");
+        let bigger = GridSize {
+            cols: 100,
+            rows: 30,
+        };
+        term.resize(bigger, 8, 16).expect("resize");
+        assert!(!term.render_hold());
+    }
+
+    #[test]
+    fn reset_ends_a_render_hold() {
+        let mut term = terminal();
+        term.write(b"\x1b[?2026h");
+        term.reset();
+        assert!(!term.render_hold());
+    }
+
+    #[test]
+    fn replies_and_render_hold_work_together() {
+        let mut term = terminal();
+        term.write(b"\x1b[?2026h\x1b[6n");
+        assert!(term.render_hold());
+        assert_eq!(term.take_replies(), b"\x1b[1;1R");
     }
 }
