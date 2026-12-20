@@ -7,17 +7,10 @@ struct ContentView: View {
     private let conch = conchVersion().toString()
     private let libghostty = libghosttyVtVersion().toString()
 
+    // SPIKE S2/S3: the window shows the Metal spike view instead (spike branch only).
     var body: some View {
-        VStack(spacing: 8) {
-            Text("Conch")
-                .font(.largeTitle.bold())
-            Text("core \(conch)")
-                .foregroundStyle(.secondary)
-            Text("libghostty-vt \(libghostty)")
-                .font(.title3.monospaced())
-        }
-        .padding(40)
-        .frame(minWidth: 420, minHeight: 240)
+        SpikeViewRepresentable()
+            .frame(minWidth: 480, minHeight: 300)
     }
 }
 

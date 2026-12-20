@@ -25,7 +25,21 @@ mod ffi {
         #[swift_bridge(swift_name = "libghosttyVtVersion")]
         fn libghostty_vt_version() -> String;
     }
+
+    // SPIKE S2/S3 (M1 T0) — throwaway, never merged.
+    extern "Rust" {
+        type SpikeSurface;
+
+        #[swift_bridge(init)]
+        fn new(layer_ptr: usize, width: u32, height: u32) -> SpikeSurface;
+
+        fn frames_drawn(&self) -> u64;
+        fn poll_event(&self) -> Option<String>;
+    }
 }
+
+mod spike;
+use spike::SpikeSurface;
 
 /// The Conch core version, for example `"0.0.0"`. Swift: `conchVersion()`.
 fn conch_version() -> String {
