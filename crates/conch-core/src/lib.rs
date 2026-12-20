@@ -1,9 +1,30 @@
 //! Conch terminal core.
 //!
-//! This crate will own a terminal *session*: the pseudo-terminal running the shell, the
-//! libghostty-vt terminal state, and the IO thread that connects them (see ADR-0001 and
-//! ADR-0007). For now it is an empty skeleton so the workspace, lints and CI have something
-//! to build.
+//! A [`Session`] is one running terminal: a program (usually a shell) in a pseudo-terminal, whose
+//! output is fed into a libghostty-vt terminal on a dedicated IO thread (ADR-0001, ADR-0007).
+//!
+//! ```no_run
+//! use std::process::Command;
+//! use conch_core::{Event, Session};
+//! use conch_vt::GridSize;
+//!
+//! let session = Session::spawn(Command::new("/bin/zsh"), GridSize { cols: 80, rows: 24 })?;
+//! session.write_input("echo hello\r")?;
+//! while let Ok(event) = session.events().recv() {
+//!     match event {
+//!         Event::Output => println!("{}", session.screen_text()?),
+//!         Event::Exited(status) => break,
+//!         _ => {}
+//!     }
+//! }
+//! # Ok::<(), conch_core::SessionError>(())
+//! ```
+
+mod error;
+mod session;
+
+pub use error::SessionError;
+pub use session::{Event, Session};
 
 /// The version of the Conch core crate, taken from `Cargo.toml` at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

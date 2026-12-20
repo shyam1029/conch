@@ -1,0 +1,378 @@
+//! A terminal session: a program in a pseudo-terminal, connected to a libghostty-vt terminal.
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::process::{Command, ExitStatus};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use conch_pty::{Pty, WindowSize};
+use conch_vt::{GridSize, Terminal};
+
+use crate::SessionError;
+
+/// Cell size in pixels passed to libghostty-vt on resize. Placeholder until the renderer (M1)
+/// knows the real font metrics; it only matters for image protocols and pixel size reports.
+const CELL_WIDTH_PX: u32 = 8;
+const CELL_HEIGHT_PX: u32 = 16;
+
+/// Bytes read from the pseudo-terminal at most per read.
+const READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Something that happened in a session. Read them from [`Session::events`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// The program printed something and the terminal state changed. Several outputs may arrive
+    /// before you look; read the screen once for all of them.
+    Output,
+    /// The program exited (and all its output has been processed).
+    Exited(ExitStatus),
+    /// Sending input to or resizing the pseudo-terminal failed. The session keeps running.
+    Error(io::Error),
+}
+
+/// A message to the IO thread. Everything the IO thread does starts with one of these, from the
+/// [`Session`] handle or from the reader thread, and they're handled strictly in arrival order.
+enum Message {
+    /// Output read from the pseudo-terminal (from the reader thread).
+    Output(Vec<u8>),
+    /// The pseudo-terminal's program side has closed: all programs exited (from the reader thread).
+    OutputClosed,
+    /// Reading from the pseudo-terminal failed unexpectedly (from the reader thread).
+    ReadFailed(io::Error),
+    /// Keyboard input for the program.
+    Input(Vec<u8>),
+    /// New window size.
+    Resize(GridSize),
+    /// Request for the screen text; the answer goes back on the included channel.
+    ScreenText(Sender<Result<String, conch_vt::Error>>),
+    /// Stop the IO thread (sent when the `Session` is dropped).
+    Shutdown,
+}
+
+/// A running terminal session: a program (usually a shell) in a pseudo-terminal, whose output is
+/// fed into a libghostty-vt [`Terminal`].
+///
+/// # Threads
+///
+/// Each session runs two threads:
+///
+/// - the **IO thread** owns the `Terminal` and the `Pty`, and is the only thread that ever touches
+///   them (ADR-0003, ADR-0007). It handles one message at a time, in order.
+/// - the **reader thread** blocks on reading the pseudo-terminal and forwards each chunk of output
+///   to the IO thread.
+///
+/// The `Session` value itself is just a handle: its methods send messages to the IO thread.
+/// Dropping it stops the IO thread, which kills the program if it's still running.
+#[derive(Debug)]
+pub struct Session {
+    messages: Sender<Message>,
+    events: Receiver<Event>,
+    io_thread: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    /// Starts `command` in a new pseudo-terminal of `size` cells and begins processing its output.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Vt`] if the terminal can't be created (for example, a zero size);
+    /// [`SessionError::Io`] if the pseudo-terminal or program can't be started.
+    pub fn spawn(command: Command, size: GridSize) -> Result<Self, SessionError> {
+        let terminal = Terminal::new(size.cols, size.rows)?;
+        let pty = Pty::spawn(command, window_size(size))?;
+        let reader = pty.reader()?;
+
+        let (messages, inbox) = mpsc::channel();
+        let (event_sender, events) = mpsc::channel();
+
+        let reader_messages = messages.clone();
+        // The reader thread is detached on purpose: it stops by itself once the program side of
+        // the pseudo-terminal closes, and joining it could hang if some background process kept
+        // the terminal open.
+        thread::Builder::new()
+            .name("conch-pty-reader".into())
+            .spawn(move || read_loop(reader, &reader_messages))?;
+
+        let io_thread = thread::Builder::new()
+            .name("conch-io".into())
+            .spawn(move || io_loop(terminal, pty, &inbox, &event_sender))?;
+
+        Ok(Self {
+            messages,
+            events,
+            io_thread: Some(io_thread),
+        })
+    }
+
+    /// Sends keyboard input to the program, as if typed (`b"ls\r"` runs `ls` in a shell).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped. A failed write is reported later as
+    /// [`Event::Error`].
+    pub fn write_input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), SessionError> {
+        self.send(Message::Input(bytes.into()))
+    }
+
+    /// Resizes the terminal and the pseudo-terminal; the program gets `SIGWINCH`.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Vt`] with [`conch_vt::Error::InvalidValue`] if a dimension is zero;
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn resize(&self, size: GridSize) -> Result<(), SessionError> {
+        // Checked here so the caller gets the error directly instead of as a later event.
+        if size.cols == 0 || size.rows == 0 {
+            return Err(SessionError::Vt(conch_vt::Error::InvalidValue));
+        }
+        self.send(Message::Resize(size))
+    }
+
+    /// The visible screen as plain text (see [`Terminal::screen_text`]), including all output
+    /// the IO thread has processed so far.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped; [`SessionError::Vt`] if formatting
+    /// fails.
+    pub fn screen_text(&self) -> Result<String, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::ScreenText(reply))?;
+        let text = answer.recv().map_err(|_| SessionError::Closed)??;
+        Ok(text)
+    }
+
+    /// Events from the session: output, exit, errors. Use `recv`, `recv_timeout` or `try_recv`.
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    fn send(&self, message: Message) -> Result<(), SessionError> {
+        self.messages
+            .send(message)
+            .map_err(|_| SessionError::Closed)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // If the IO thread already stopped, the send fails; nothing to do then.
+        let _ = self.messages.send(Message::Shutdown);
+        if let Some(io_thread) = self.io_thread.take() {
+            // A panic on the IO thread would be a bug; don't panic again while dropping.
+            let _ = io_thread.join();
+        }
+    }
+}
+
+fn window_size(size: GridSize) -> WindowSize {
+    WindowSize {
+        cols: size.cols,
+        rows: size.rows,
+    }
+}
+
+/// Reader thread: forwards pseudo-terminal output to the IO thread until the program side closes.
+fn read_loop(mut reader: File, messages: &Sender<Message>) {
+    let mut buf = vec![0_u8; READ_BUFFER_SIZE];
+    loop {
+        let message = match reader.read(&mut buf) {
+            Ok(0) => Message::OutputClosed,
+            Ok(n) => Message::Output(buf[..n].to_vec()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if conch_pty::is_closed(&err) => Message::OutputClosed,
+            Err(err) => Message::ReadFailed(err),
+        };
+        let last = !matches!(message, Message::Output(_));
+        // A failed send means the IO thread has stopped; then nobody needs the output.
+        if messages.send(message).is_err() || last {
+            return;
+        }
+    }
+}
+
+/// IO thread: the only code that touches the `Terminal` and the `Pty`.
+fn io_loop(
+    mut terminal: Terminal,
+    mut pty: Pty,
+    inbox: &Receiver<Message>,
+    events: &Sender<Event>,
+) {
+    // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
+    // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
+    while let Ok(message) = inbox.recv() {
+        match message {
+            Message::Output(bytes) => {
+                terminal.write(&bytes);
+                let _ = events.send(Event::Output);
+            }
+            Message::OutputClosed => {
+                let event = match pty.wait() {
+                    Ok(status) => Event::Exited(status),
+                    Err(err) => Event::Error(err),
+                };
+                let _ = events.send(event);
+            }
+            Message::ReadFailed(err) => {
+                let _ = events.send(Event::Error(err));
+            }
+            Message::Input(bytes) => {
+                if let Err(err) = pty.write_all(&bytes) {
+                    let _ = events.send(Event::Error(err));
+                }
+            }
+            Message::Resize(size) => {
+                // `Session::resize` already rejected zero sizes, the only documented failure.
+                if let Err(err) = terminal.resize(size, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
+                    let _ = events.send(Event::Error(io::Error::other(err)));
+                }
+                if let Err(err) = pty.resize(window_size(size)) {
+                    let _ = events.send(Event::Error(err));
+                }
+            }
+            Message::ScreenText(reply) => {
+                // The requester may have given up waiting; then the answer is simply dropped.
+                let _ = reply.send(terminal.screen_text());
+            }
+            Message::Shutdown => break,
+        }
+    }
+    // Dropping `pty` here kills the program if it's still running and reaps it; dropping
+    // `terminal` frees the libghostty-vt terminal.
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// Waits for the `Exited` event, skipping `Output` events. Panics on errors or timeout.
+    fn wait_for_exit(session: &Session) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match session.events().recv_timeout(left) {
+                Ok(Event::Output) => {}
+                Ok(Event::Exited(status)) => return status,
+                Ok(Event::Error(err)) => panic!("session error: {err}"),
+                Err(err) => panic!("no exit within {TIMEOUT:?}: {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn program_output_ends_up_on_the_screen() {
+        let session = Session::spawn(sh("echo hello; echo world"), SIZE).expect("spawn");
+        assert!(wait_for_exit(&session).success());
+        assert_eq!(session.screen_text().expect("text"), "hello\nworld");
+    }
+
+    #[test]
+    fn escape_sequences_are_interpreted() {
+        let session =
+            Session::spawn(sh(r"printf '\033[1;31mred\033[0m plain'"), SIZE).expect("spawn");
+        wait_for_exit(&session);
+        assert_eq!(session.screen_text().expect("text"), "red plain");
+    }
+
+    #[test]
+    fn exit_status_is_reported() {
+        let session = Session::spawn(sh("exit 7"), SIZE).expect("spawn");
+        assert_eq!(wait_for_exit(&session).code(), Some(7));
+    }
+
+    #[test]
+    fn input_reaches_the_program() {
+        let session = Session::spawn(sh(r#"read line; echo "got:$line""#), SIZE).expect("spawn");
+        session.write_input("abc\n").expect("input");
+        wait_for_exit(&session);
+        let text = session.screen_text().expect("text");
+        assert!(text.contains("got:abc"), "{text:?}");
+    }
+
+    #[test]
+    fn resize_reaches_the_program_and_the_terminal() {
+        let session = Session::spawn(sh("read go; stty size"), SIZE).expect("spawn");
+        session
+            .resize(GridSize {
+                cols: 100,
+                rows: 30,
+            })
+            .expect("resize");
+        session.write_input("\n").expect("input");
+        wait_for_exit(&session);
+        let text = session.screen_text().expect("text");
+        assert!(text.contains("30 100"), "{text:?}");
+    }
+
+    #[test]
+    fn zero_size_is_rejected() {
+        assert!(matches!(
+            Session::spawn(sh("true"), GridSize { cols: 0, rows: 24 }),
+            Err(SessionError::Vt(conch_vt::Error::InvalidValue))
+        ));
+        let session = Session::spawn(sh("read x"), SIZE).expect("spawn");
+        assert!(matches!(
+            session.resize(GridSize { cols: 80, rows: 0 }),
+            Err(SessionError::Vt(conch_vt::Error::InvalidValue))
+        ));
+    }
+
+    #[test]
+    fn missing_program_is_an_io_error() {
+        let result = Session::spawn(Command::new("/nonexistent/conch-test-program"), SIZE);
+        assert!(
+            matches!(&result, Err(SessionError::Io(err)) if err.kind() == io::ErrorKind::NotFound),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn screen_text_still_works_after_exit() {
+        let session = Session::spawn(sh("echo done"), SIZE).expect("spawn");
+        wait_for_exit(&session);
+        assert_eq!(session.screen_text().expect("first"), "done");
+        assert_eq!(session.screen_text().expect("second"), "done");
+    }
+
+    #[test]
+    fn dropping_a_running_session_stops_it_quickly() {
+        let session = Session::spawn(sh("sleep 30"), SIZE).expect("spawn");
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "drop took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn lots_of_output_is_all_processed() {
+        // 2,000 lines is far more than one read. After the last line's newline the cursor sits on
+        // an empty bottom row, so the 24-row screen shows the last 23 lines: 1978 to 2000.
+        let session = Session::spawn(
+            sh("i=1; while [ $i -le 2000 ]; do echo line $i; i=$((i+1)); done"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_exit(&session);
+        let text = session.screen_text().expect("text");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 23);
+        assert_eq!(lines.first(), Some(&"line 1978"));
+        assert_eq!(lines.last(), Some(&"line 2000"));
+    }
+}

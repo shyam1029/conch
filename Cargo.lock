@@ -17,6 +17,10 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "conch-core"
 version = "0.0.0"
+dependencies = [
+ "conch-pty",
+ "conch-vt",
+]
 
 [[package]]
 name = "conch-pty"
