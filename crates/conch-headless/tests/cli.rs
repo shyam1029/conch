@@ -1,0 +1,156 @@
+//! End-to-end tests: run the real `conch-headless` binary and check what it prints.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+/// Runs the built binary with `args` and returns its output.
+fn headless(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_conch-headless"))
+        .args(args)
+        .output()
+        .expect("run conch-headless")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn command_output_is_printed() {
+    let output = headless(&["--shell", "/bin/sh", "--cmd", "echo hello; echo world"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "hello\nworld\n");
+}
+
+#[test]
+fn exit_code_is_passed_through() {
+    let output = headless(&["--shell", "/bin/sh", "--cmd", "echo bye; exit 5"]);
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(stdout(&output), "bye\n");
+}
+
+#[test]
+fn colours_are_interpreted_not_printed() {
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--cmd",
+        r"printf '\033[1;31mred\033[0m'",
+    ]);
+    assert_eq!(stdout(&output), "red\n");
+}
+
+#[test]
+fn cols_controls_wrapping() {
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--cols",
+        "10",
+        "--cmd",
+        "printf 0123456789abc",
+    ]);
+    assert_eq!(stdout(&output), "0123456789\nabc\n");
+}
+
+#[test]
+fn rows_controls_what_is_visible() {
+    // After `seq`'s last newline the cursor is on an empty third row, so 9 and 10 remain.
+    let output = headless(&["--shell", "/bin/sh", "--rows", "3", "--cmd", "seq 1 10"]);
+    assert_eq!(stdout(&output), "9\n10\n");
+}
+
+#[test]
+fn the_program_sees_the_terminal_settings() {
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--cols",
+        "100",
+        "--rows",
+        "30",
+        "--cmd",
+        r#"echo "$TERM $TERM_PROGRAM"; stty size"#,
+    ]);
+    assert_eq!(stdout(&output), "xterm-256color Conch\n30 100\n");
+}
+
+#[test]
+fn interactive_shell_prompt_is_printed() {
+    // No --cmd: an interactive `sh -l` starts, prints its prompt, the output settles.
+    let output = headless(&["--shell", "/bin/sh"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.trim_end().ends_with('$'), "no sh prompt in {text:?}");
+}
+
+#[test]
+fn timeout_gives_exit_code_124() {
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--timeout-ms",
+        "300",
+        "--cmd",
+        "echo started; sleep 10",
+    ]);
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(stdout(&output), "started\n");
+    assert!(stderr(&output).contains("timed out"), "{}", stderr(&output));
+}
+
+#[test]
+fn every_installed_shell_runs_commands() {
+    // CI's macOS image has zsh and bash 3.2; fish and bash 5 are checked when installed.
+    let shells = [
+        "/bin/zsh",
+        "/bin/bash",
+        "/opt/homebrew/bin/bash",
+        "/opt/homebrew/bin/fish",
+    ];
+    let mut tested = 0;
+    for shell in shells.iter().filter(|s| Path::new(s).exists()) {
+        let output = headless(&["--shell", shell, "--cmd", "echo shell-ok"]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{shell}: {}",
+            stderr(&output)
+        );
+        assert_eq!(stdout(&output), "shell-ok\n", "{shell}");
+        tested += 1;
+    }
+    assert!(tested >= 2, "expected at least zsh and bash");
+}
+
+#[test]
+fn missing_shell_is_reported() {
+    let output = headless(&["--shell", "/nonexistent/shell", "--cmd", "true"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("can't start /nonexistent/shell"));
+}
+
+#[test]
+fn bad_arguments_give_usage_and_exit_code_2() {
+    let output = headless(&["--cols", "zero"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("invalid value for --cols"));
+    assert!(stderr(&output).contains("Usage:"));
+}
+
+#[test]
+fn help_and_version() {
+    let help = headless(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(stdout(&help).starts_with("Usage: conch-headless"));
+
+    let version = headless(&["--version"]);
+    assert_eq!(
+        stdout(&version),
+        "conch-headless 0.0.0 (libghostty-vt 1.1.0)\n"
+    );
+}
