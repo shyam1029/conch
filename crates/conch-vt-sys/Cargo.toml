@@ -10,6 +10,11 @@ publish.workspace = true
 links = "ghostty-vt"
 build = "build.rs"
 
+[lib]
+# The generated docs contain C code examples copied from the headers; rustdoc would try to run
+# them as Rust. This crate has no Rust examples of its own.
+doctest = false
+
 [lints]
 workspace = true
 
