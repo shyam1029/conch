@@ -100,6 +100,8 @@ struct Callbacks {
     replies: Vec<u8>,
     /// The program has asked the terminal not to draw (synchronized output, [`on_render_hold`]).
     render_hold: bool,
+    /// How many render holds have started so far ([`on_render_hold`]).
+    render_hold_starts: u64,
 }
 
 /// Compile-time checks that the callbacks have exactly the signatures libghostty-vt expects.
@@ -173,6 +175,14 @@ impl Terminal {
         // SAFETY: `self.callbacks` is live. It's only written by callbacks during calls that take
         // `&mut self`, and `Terminal` is not `Sync`, so no write can run while this reads.
         unsafe { (*self.callbacks.as_ptr()).render_hold }
+    }
+
+    /// How many render holds have started since the terminal was created. Lets a caller tell one
+    /// long hold apart from several short ones that happened between two looks at
+    /// [`render_hold`](Self::render_hold).
+    pub fn render_hold_starts(&self) -> u64 {
+        // SAFETY: as in `render_hold`.
+        unsafe { (*self.callbacks.as_ptr()).render_hold_starts }
     }
 
     /// Installs [`on_write_pty`] and [`on_render_hold`], with our [`Callbacks`] as userdata.
@@ -342,8 +352,8 @@ impl Drop for Terminal {
 }
 
 /// libghostty-vt's write-back callback: it runs *during* a `Terminal` call (such as `write`)
-/// whenever the terminal has an answer for the program, and appends the bytes to
-/// [`Callbacks::replies`]. It must not call back into the terminal (the C API forbids it), and it doesn't.
+/// whenever the terminal has an answer for the program, and appends the bytes to the replies in
+/// [`Callbacks`]. It must not call back into the terminal (the C API forbids it), and it doesn't.
 ///
 /// A panic here couldn't unwind into C: Rust aborts the process instead. Nothing in it panics;
 /// running out of memory while growing the buffer aborts as usual.
@@ -385,6 +395,9 @@ unsafe extern "C" fn on_render_hold(
     // callback runs synchronously inside a `&mut self` call, so this is the only access.
     let callbacks = unsafe { &mut *userdata.cast::<Callbacks>() };
     callbacks.render_hold = held;
+    if held {
+        callbacks.render_hold_starts += 1;
+    }
 }
 
 impl fmt::Debug for Terminal {
@@ -609,6 +622,19 @@ mod tests {
         term.write(b"\x1b[?2026h");
         term.reset();
         assert!(!term.render_hold());
+    }
+
+    #[test]
+    fn render_hold_starts_counts_each_hold() {
+        let mut term = terminal();
+        assert_eq!(term.render_hold_starts(), 0);
+        // Two complete holds and the start of a third, in one write.
+        term.write(b"\x1b[?2026ha\x1b[?2026l\x1b[?2026hb\x1b[?2026l\x1b[?2026h");
+        assert!(term.render_hold());
+        assert_eq!(term.render_hold_starts(), 3);
+        // Setting the mode again during a hold doesn't start a new one.
+        term.write(b"\x1b[?2026h");
+        assert_eq!(term.render_hold_starts(), 3);
     }
 
     #[test]
