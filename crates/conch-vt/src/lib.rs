@@ -8,10 +8,15 @@
 //! and reading basic state. Rendering, input encoding, search and selection come later.
 
 mod error;
+mod render;
 mod screen_text;
 mod terminal;
 
 pub use error::Error;
+pub use render::{
+    Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, RenderState, Rgb, Row,
+    Rows, Style, Underline, UpdatingRenderState,
+};
 pub use terminal::{CursorPosition, GridSize, Terminal};
 
 /// The libghostty-vt version Conch is built against.

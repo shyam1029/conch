@@ -1,0 +1,13 @@
+---
+source: crates/conch-vt/src/render.rs
+expression: dump(&mut state)
+---
+(0,0) "B" [U+0042] bold
+(1,0) "I" [U+0049] italic
+(2,0) "F" [U+0046] faint
+(3,0) "V" [U+0056] inverse
+(4,0) "S" [U+0053] strike
+(5,0) "U" [U+0055] underline=Single
+(6,0) "D" [U+0044] underline=Double
+(7,0) "C" [U+0043] underline=Curly
+(8,0) "H" [U+0048] invisible
