@@ -193,6 +193,18 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
     }
 }
 
+/// Writes the terminal's answers to the program's queries (cursor position, device attributes,
+/// …) back to the program as input. Programs that ask usually wait for the answer: fish, for
+/// example, won't draw its prompt until it gets one.
+fn send_replies(terminal: &mut Terminal, pty: &mut Pty, events: &Sender<Event>) {
+    let replies = terminal.take_replies();
+    if !replies.is_empty()
+        && let Err(err) = pty.write_all(&replies)
+    {
+        let _ = events.send(Event::Error(err));
+    }
+}
+
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
 fn io_loop(
     mut terminal: Terminal,
@@ -206,6 +218,7 @@ fn io_loop(
         match message {
             Message::Output(bytes) => {
                 terminal.write(&bytes);
+                send_replies(&mut terminal, &mut pty, events);
                 let _ = events.send(Event::Output);
             }
             Message::OutputClosed => {
@@ -228,6 +241,8 @@ fn io_loop(
                 if let Err(err) = terminal.resize(size, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
                     let _ = events.send(Event::Error(io::Error::other(err)));
                 }
+                // A program that asked for size reports (mode 2048) gets one on resize.
+                send_replies(&mut terminal, &mut pty, events);
                 if let Err(err) = pty.resize(window_size(size)) {
                     let _ = events.send(Event::Error(err));
                 }
@@ -374,5 +389,19 @@ mod tests {
         assert_eq!(lines.len(), 23);
         assert_eq!(lines.first(), Some(&"line 1978"));
         assert_eq!(lines.last(), Some(&"line 2000"));
+    }
+
+    #[test]
+    fn programs_get_answers_to_their_queries() {
+        // The program asks for the cursor position (ESC[6n) and reads the 6-byte answer
+        // (ESC[1;1R) from its input, with echo off so the answer isn't drawn on screen.
+        let script = r#"stty -echo -icanon min 1
+printf '\033[6n'
+reply=$(dd bs=1 count=6 2>/dev/null)
+stty sane
+echo "got:${reply#?}""#;
+        let session = Session::spawn(sh(script), SIZE).expect("spawn");
+        assert!(wait_for_exit(&session).success());
+        assert_eq!(session.screen_text().expect("text"), "got:[1;1R");
     }
 }

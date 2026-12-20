@@ -89,6 +89,21 @@ fn interactive_shell_prompt_is_printed() {
 }
 
 #[test]
+fn interactive_fish_draws_its_prompt() {
+    // fish asks the terminal several questions at startup and won't draw its prompt until the
+    // device-attributes query (ESC[c) is answered. Skipped where fish isn't installed (CI).
+    let fish = "/opt/homebrew/bin/fish";
+    if !Path::new(fish).exists() {
+        eprintln!("skipping: {fish} not installed");
+        return;
+    }
+    let output = headless(&["--shell", fish]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(!text.trim().is_empty(), "fish drew nothing: {text:?}");
+}
+
+#[test]
 fn timeout_gives_exit_code_124() {
     let output = headless(&[
         "--shell",
