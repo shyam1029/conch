@@ -11,3 +11,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+conch-pty = { path = "../conch-pty" }
+conch-vt = { path = "../conch-vt" }
