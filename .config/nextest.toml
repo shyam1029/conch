@@ -1,0 +1,6 @@
+# cargo-nextest configuration: https://nexte.st/docs/configuration/
+
+[profile.default]
+# Report tests slower than 30 s, and stop any test still running after 60 s (2 periods).
+# PTY tests block on reads; a bug there should fail fast instead of hanging CI for 30 minutes.
+slow-timeout = { period = "30s", terminate-after = 2 }

@@ -1,0 +1,371 @@
+//! Run a program in a pseudo-terminal (PTY).
+//!
+//! A PTY is a pair of connected devices that the kernel creates together:
+//!
+//! - the **master** side, which the terminal emulator (Conch) keeps: whatever the program prints
+//!   can be read from it, and whatever is written to it arrives at the program as keyboard input;
+//! - the **slave** side, which the program (usually a shell) gets as its stdin, stdout and stderr.
+//!   To the program it looks exactly like a real terminal: `isatty` is true, it has a window size,
+//!   and Ctrl-C produces `SIGINT`.
+//!
+//! The kernel's terminal driver sits in between and handles echo, line editing and signals.
+//!
+//! ```no_run
+//! use std::io::{Read, Write};
+//! use std::process::Command;
+//! use conch_pty::{Pty, WindowSize};
+//!
+//! let mut pty = Pty::spawn(Command::new("/bin/zsh"), WindowSize { cols: 80, rows: 24 })?;
+//! pty.write_all(b"echo hello\r")?;
+//!
+//! let mut output = [0_u8; 4096];
+//! let n = pty.reader()?.read(&mut output)?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+use rustix::fs::{Mode, OFlags};
+use rustix::io::{Errno, FdFlags};
+use rustix::pty::OpenptFlags;
+use rustix::termios::Winsize;
+
+/// A terminal size in cells, as the program sees it (`stty size`, `$COLUMNS`, `ioctl(TIOCGWINSZ)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSize {
+    /// Width in cells.
+    pub cols: u16,
+    /// Height in cells.
+    pub rows: u16,
+}
+
+impl WindowSize {
+    fn to_winsize(self) -> Winsize {
+        // Pixel sizes stay 0 until the renderer (M1) knows the cell size.
+        Winsize {
+            ws_row: self.rows,
+            ws_col: self.cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    }
+}
+
+/// A program running in a pseudo-terminal, plus the master side of that terminal.
+///
+/// - **Output:** read the program's output from [`Pty::reader`].
+/// - **Input:** write keyboard input with [`Write`] (`pty.write_all(b"ls\r")`).
+/// - **Size:** [`Pty::resize`] changes the window size; the program gets `SIGWINCH`.
+///
+/// When the program and everything it started have exited, reads return either `Ok(0)` or an
+/// `EIO` error, depending on timing; [`is_closed`] recognises both.
+///
+/// Dropping a `Pty` kills the program if it's still running, waits for it (so it doesn't linger
+/// as a zombie process), and then closes the master side, which hangs up the terminal for any
+/// other process still attached to it.
+#[derive(Debug)]
+pub struct Pty {
+    master: File,
+    child: Child,
+}
+
+impl Pty {
+    /// Starts `command` with a new pseudo-terminal of the given size as its terminal.
+    ///
+    /// The command's stdin, stdout and stderr are replaced by the terminal, and the program
+    /// becomes the leader of a new session with the terminal as its *controlling terminal* (what
+    /// a shell needs for job control and Ctrl-C). Everything else, such as arguments, environment
+    /// (including `TERM`) and working directory, is taken from `command` as given.
+    ///
+    /// # Errors
+    ///
+    /// Any error from creating the terminal or starting the program, for example
+    /// [`io::ErrorKind::NotFound`] if the program doesn't exist.
+    pub fn spawn(mut command: Command, size: WindowSize) -> io::Result<Self> {
+        let (master, slave) = open_pair(size)?;
+
+        command
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+
+        // SAFETY: the closure runs in the child process between `fork` and `exec`, where only
+        // async-signal-safe operations are allowed (no allocation, no locks, no shared Rust
+        // state). It makes exactly two raw system calls through rustix (`setsid` and the
+        // `TIOCSCTTY` ioctl on fd 0, which the standard library has already pointed at the
+        // slave), and converting an error code to `io::Error` doesn't allocate.
+        unsafe {
+            command.pre_exec(|| {
+                // New session: the child leaves Conch's session and process group...
+                rustix::process::setsid()?;
+                // ...and its terminal (stdin) becomes the session's controlling terminal.
+                rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+                Ok(())
+            });
+        }
+
+        let child = command.spawn()?;
+        // `command` still holds the parent's copies of the slave side. Close them now: while any
+        // copy is open in this process, reads from the master would never report end-of-file.
+        drop(command);
+
+        Ok(Self {
+            master: File::from(master),
+            child,
+        })
+    }
+
+    /// A new handle for reading the program's output, typically moved to a reader thread.
+    ///
+    /// Reads block until output is available.
+    ///
+    /// # Errors
+    ///
+    /// If the handle can't be duplicated (for example, too many open files).
+    pub fn reader(&self) -> io::Result<File> {
+        self.master.try_clone()
+    }
+
+    /// Changes the window size. The kernel sends `SIGWINCH` to the program in the foreground, so
+    /// full-screen programs like `vim` redraw at the new size.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel rejects the change.
+    pub fn resize(&self, size: WindowSize) -> io::Result<()> {
+        rustix::termios::tcsetwinsize(&self.master, size.to_winsize())?;
+        Ok(())
+    }
+
+    /// The current window size.
+    ///
+    /// # Errors
+    ///
+    /// If the kernel can't report it.
+    pub fn size(&self) -> io::Result<WindowSize> {
+        let winsize = rustix::termios::tcgetwinsize(&self.master)?;
+        Ok(WindowSize {
+            cols: winsize.ws_col,
+            rows: winsize.ws_row,
+        })
+    }
+
+    /// The program's process ID.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The program's exit status if it has exited, without waiting.
+    ///
+    /// # Errors
+    ///
+    /// If the status can't be read.
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    /// Waits for the program to exit and returns its exit status.
+    ///
+    /// # Errors
+    ///
+    /// If the status can't be read.
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.child.wait()
+    }
+
+    /// Kills the program (`SIGKILL`).
+    ///
+    /// # Errors
+    ///
+    /// If the signal can't be sent.
+    pub fn kill(&mut self) -> io::Result<()> {
+        self.child.kill()
+    }
+}
+
+impl Write for Pty {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.master.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.master.flush()
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        // Errors are ignored: there's nothing useful to do with them while dropping.
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+        }
+        // Reap the process so it doesn't stay behind as a zombie.
+        let _ = self.child.wait();
+        // `self.master` is closed after this, when the fields are dropped.
+    }
+}
+
+/// Whether a read error means the terminal's program side has closed (all programs exited).
+///
+/// On macOS, reading the master side after the last program exits can fail with `EIO` instead of
+/// returning `Ok(0)`. Treat both as end-of-file.
+pub fn is_closed(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(Errno::IO.raw_os_error())
+}
+
+/// Opens a new master/slave pair with the given window size.
+fn open_pair(size: WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
+    let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+    // macOS's `posix_openpt` doesn't accept O_CLOEXEC, so set close-on-exec right after: the
+    // program must never inherit the master side.
+    rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+
+    let slave_path = rustix::pty::ptsname(&master, Vec::new())?;
+    let slave = rustix::fs::open(
+        slave_path.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+
+    rustix::termios::tcsetwinsize(&master, size.to_winsize())?;
+    Ok((master, slave))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use rustix::process::Pid;
+
+    use super::*;
+
+    const SIZE: WindowSize = WindowSize { cols: 80, rows: 24 };
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    /// Reads until the program side closes and returns everything as text.
+    fn read_to_close(pty: &Pty) -> String {
+        let mut reader = pty.reader().expect("reader");
+        let mut output = Vec::new();
+        let mut buf = [0_u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Err(e) if is_closed(&e) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("read failed: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    /// Reads until the output contains `needle`, and returns everything read so far.
+    fn read_until(reader: &mut File, needle: &str) -> String {
+        let mut output = Vec::new();
+        let mut buf = [0_u8; 4096];
+        while !String::from_utf8_lossy(&output).contains(needle) {
+            match reader.read(&mut buf) {
+                Ok(0) => panic!("closed before {needle:?} appeared"),
+                Ok(n) => output.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("read failed before {needle:?} appeared: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    #[test]
+    fn program_output_comes_back_through_the_master() {
+        let mut pty = Pty::spawn(sh("echo hi"), SIZE).expect("spawn");
+        // The terminal driver turns "\n" into "\r\n" on output (the ONLCR setting).
+        assert_eq!(read_to_close(&pty), "hi\r\n");
+        assert!(pty.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn exit_status_is_reported() {
+        let mut pty = Pty::spawn(sh("exit 3"), SIZE).expect("spawn");
+        read_to_close(&pty);
+        assert_eq!(pty.wait().expect("wait").code(), Some(3));
+    }
+
+    #[test]
+    fn program_sees_a_terminal_on_all_three_streams() {
+        let pty = Pty::spawn(
+            sh("[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo is-a-tty"),
+            SIZE,
+        )
+        .expect("spawn");
+        assert_eq!(read_to_close(&pty), "is-a-tty\r\n");
+    }
+
+    #[test]
+    fn program_has_a_controlling_terminal() {
+        // Opening /dev/tty only works for a process that has a controlling terminal.
+        let pty = Pty::spawn(sh(": </dev/tty && echo has-ctty"), SIZE).expect("spawn");
+        assert_eq!(read_to_close(&pty), "has-ctty\r\n");
+    }
+
+    #[test]
+    fn program_sees_the_initial_size() {
+        let size = WindowSize {
+            cols: 100,
+            rows: 30,
+        };
+        let pty = Pty::spawn(sh("stty size"), size).expect("spawn");
+        assert_eq!(read_to_close(&pty), "30 100\r\n");
+    }
+
+    #[test]
+    fn input_reaches_the_program() {
+        let mut pty = Pty::spawn(sh(r#"read line; echo "got:$line""#), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        pty.write_all(b"hello\n").expect("write");
+        // The terminal echoes the typed input first, then the program answers.
+        let output = read_until(&mut reader, "got:hello");
+        assert!(output.contains("hello\r\n"), "no echo in {output:?}");
+    }
+
+    #[test]
+    fn resize_is_seen_by_the_program() {
+        let mut pty = Pty::spawn(sh("read go; stty size"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        let bigger = WindowSize {
+            cols: 120,
+            rows: 40,
+        };
+        pty.resize(bigger).expect("resize");
+        assert_eq!(pty.size().expect("size"), bigger);
+        pty.write_all(b"\n").expect("write");
+        read_until(&mut reader, "40 120");
+    }
+
+    #[test]
+    fn spawning_a_missing_program_fails() {
+        let error = Pty::spawn(Command::new("/nonexistent/conch-test-program"), SIZE)
+            .expect_err("must fail");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn dropping_the_pty_kills_and_reaps_the_program() {
+        let pty = Pty::spawn(sh("sleep 30"), SIZE).expect("spawn");
+        let pid = Pid::from_raw(i32::try_from(pty.pid()).expect("pid fits")).expect("non-zero");
+        assert_eq!(rustix::process::test_kill_process(pid), Ok(()));
+
+        drop(pty);
+        // Killed *and* reaped: the process ID no longer exists at all (not even as a zombie).
+        assert_eq!(rustix::process::test_kill_process(pid), Err(Errno::SRCH));
+    }
+}
