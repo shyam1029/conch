@@ -5,3 +5,7 @@ version = 4
 [[package]]
 name = "conch-core"
 version = "0.0.0"
+
+[[package]]
+name = "conch-vt-sys"
+version = "0.0.0"
