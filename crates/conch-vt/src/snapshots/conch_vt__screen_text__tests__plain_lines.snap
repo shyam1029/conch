@@ -1,0 +1,7 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(20, 5, b\"first line\\r\\nsecond line\\r\\nthird\")"
+---
+first line
+second line
+third

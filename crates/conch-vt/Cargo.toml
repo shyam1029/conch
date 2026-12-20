@@ -12,3 +12,6 @@ workspace = true
 
 [dependencies]
 conch-vt-sys = { path = "../conch-vt-sys" }
+
+[dev-dependencies]
+insta = "1.49.0"

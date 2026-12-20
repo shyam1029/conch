@@ -1,0 +1,5 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(20, 3, \"héllo 🙂 世界!\".as_bytes())"
+---
+héllo 🙂 世界!

@@ -1,0 +1,7 @@
+---
+source: crates/conch-vt/src/screen_text.rs
+expression: "screen(10, 4, b\"0123456789abcdefghij-wrapped\")"
+---
+0123456789
+abcdefghij
+-wrapped
