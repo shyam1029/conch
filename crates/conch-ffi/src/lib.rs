@@ -1,27 +1,40 @@
-//! The Rust API the Swift app calls (ADR-0007).
+//! The Rust API the Swift app calls (ADR-0007), bridged with [swift-bridge].
 //!
 //! It's a *control* API: the app asks Rust to do things (start a session, send input, resize) and
 //! gets small answers back. Per-frame render data never crosses this boundary; the renderer lives
 //! in Rust (ADR-0008).
 //!
-//! Functions marked `#[uniffi::export]` become callable from Swift. `scripts/gen-swift-bindings.sh`
-//! generates the matching Swift code into `app/`, and the Xcode app links this crate as the static
-//! library `libconch_ffi.a` (which also contains libghostty-vt).
+//! The `ffi` module below declares everything Swift can call. swift-bridge's macro generates the
+//! C-compatible Rust side at compile time; `scripts/gen-swift-bindings.sh` generates the matching
+//! Swift code and C header into `app/`. The Xcode app links this crate as the static library
+//! `libconch_ffi.a` (which also contains libghostty-vt).
 //!
 //! M0 exports only version information, proving the bridge works end to end. Sessions, input and
 //! resizing follow in M1.
+//!
+//! [swift-bridge]: https://github.com/chinedufn/swift-bridge
 
-uniffi::setup_scaffolding!();
+// swift-bridge's macro doesn't accept `///` doc comments in here; each function is documented
+// at its Rust implementation below.
+#[swift_bridge::bridge]
+mod ffi {
+    extern "Rust" {
+        #[swift_bridge(swift_name = "conchVersion")]
+        fn conch_version() -> String;
 
-/// The Conch core version, for example `"0.0.0"`.
-#[uniffi::export]
-pub fn conch_version() -> String {
+        #[swift_bridge(swift_name = "libghosttyVtVersion")]
+        fn libghostty_vt_version() -> String;
+    }
+}
+
+/// The Conch core version, for example `"0.0.0"`. Swift: `conchVersion()`.
+fn conch_version() -> String {
     conch_core::VERSION.to_owned()
 }
 
 /// The libghostty-vt version Conch is built against, for example `"1.1.0"`.
-#[uniffi::export]
-pub fn libghostty_vt_version() -> String {
+/// Swift: `libghosttyVtVersion()`.
+fn libghostty_vt_version() -> String {
     conch_vt::LIBGHOSTTY_VT_VERSION.to_owned()
 }
 

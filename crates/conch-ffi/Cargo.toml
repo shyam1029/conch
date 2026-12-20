@@ -18,4 +18,4 @@ workspace = true
 [dependencies]
 conch-core = { path = "../conch-core" }
 conch-vt = { path = "../conch-vt" }
-uniffi = "0.33.0"
+swift-bridge = "0.1.59"

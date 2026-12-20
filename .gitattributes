@@ -1,6 +1,7 @@
 # Generated files: collapse in GitHub diffs, exclude from language stats.
 # scripts/gen-bindings.sh (libghostty-vt -> Rust)
 crates/conch-vt-sys/src/bindings.rs linguist-generated=true
-# scripts/gen-swift-bindings.sh (conch-ffi -> Swift)
-app/Conch/Generated/conch_ffi.swift linguist-generated=true
-app/ConchFFI/conch_ffiFFI.h linguist-generated=true
+# scripts/gen-swift-bindings.sh (conch-ffi -> Swift, via swift-bridge)
+app/Conch/Generated/** linguist-generated=true
+app/ConchFFI/conch-ffi.h linguist-generated=true
+app/ConchFFI/SwiftBridgeCore.h linguist-generated=true
