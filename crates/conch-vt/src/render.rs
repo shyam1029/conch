@@ -428,6 +428,12 @@ impl RenderState {
             .map(UpdatingRenderState::end_update)
     }
 
+    /// Whether this render state came from `terminal` (so [`begin_update`](Self::begin_update)
+    /// with it can succeed).
+    pub fn is_from(&self, terminal: &Terminal) -> bool {
+        Arc::ptr_eq(&self.token, terminal.render_state_token())
+    }
+
     /// How much changed in the last update.
     pub fn dirty(&self) -> Dirty {
         // SAFETY: DIRTY is documented with output type `GhosttyRenderStateDirty` (a C enum).
@@ -1207,7 +1213,9 @@ mod tests {
         let err = state.begin_update(&mut second).expect_err("wrong terminal");
         assert_eq!(err.error(), Error::InvalidValue);
         // The state isn't lost: it still works with its own terminal.
-        let state = err.into_state().update(&mut first).expect("own terminal");
+        let state = err.into_state();
+        assert!(state.is_from(&first) && !state.is_from(&second));
+        let state = state.update(&mut first).expect("own terminal");
         assert_eq!(state.dirty(), Dirty::Full);
     }
 
