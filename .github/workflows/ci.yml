@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# The workflow only reads the repository; it never writes to it.
+permissions:
+  contents: read
+
+# A new push to a PR cancels the still-running checks of the previous push.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: checks
+    # Apple Silicon, macOS 27 + Xcode 27: the same platform Conch is built for (ADR-0006).
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      # Third-party actions are pinned to a full commit SHA, so a moved tag can't change our CI.
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (version from rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Cache Rust build output
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest and cargo-deny
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-nextest@0.9.152,cargo-deny@0.22.3
+
+      - name: Cache libghostty-vt
+        id: libghostty-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/libghostty-vt
+          key: libghostty-vt-${{ hashFiles('scripts/fetch-libghostty.sh') }}
+
+      - name: Install minisign
+        if: steps.libghostty-cache.outputs.cache-hit != 'true'
+        run: brew install minisign
+
+      - name: Fetch libghostty-vt
+        run: scripts/fetch-libghostty.sh
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo nextest run --workspace --locked
+
+      - name: Dependency policy
+        run: cargo deny check
