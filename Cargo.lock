@@ -7,5 +7,12 @@ name = "conch-core"
 version = "0.0.0"
 
 [[package]]
+name = "conch-vt"
+version = "0.0.0"
+dependencies = [
+ "conch-vt-sys",
+]
+
+[[package]]
 name = "conch-vt-sys"
 version = "0.0.0"

@@ -1,0 +1,17 @@
+//! Safe Rust API over [libghostty-vt](https://lib.ghostty.org/vt/).
+//!
+//! This is the **only** crate allowed to use `conch-vt-sys` (ADR-0001, ADR-0003). Everything it
+//! exposes is safe to call: every `unsafe` FFI call lives in here, each with a `// SAFETY:` comment
+//! explaining why it is sound.
+//!
+//! The API grows feature by feature: M0 covers creating a terminal, feeding it bytes, resizing,
+//! and reading basic state. Rendering, input encoding, search and selection come later.
+
+mod error;
+mod terminal;
+
+pub use error::Error;
+pub use terminal::{CursorPosition, GridSize, Terminal};
+
+/// The libghostty-vt version Conch is built against.
+pub use conch_vt_sys::LIBGHOSTTY_VT_VERSION;
