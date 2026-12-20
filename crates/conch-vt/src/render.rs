@@ -66,6 +66,9 @@ const STYLE_UNDERLINE_MASK: u16 = 0x7 << STYLE_UNDERLINE_SHIFT;
 /// even for hostile input); this only guards against a library bug requesting a huge buffer.
 pub const MAX_CELL_CODEPOINTS: usize = 1024;
 
+/// First buffer size in [`Cell::codepoints`]; larger graphemes take one more library call.
+const INITIAL_CELL_CODEPOINTS: usize = 16;
+
 /// An RGB colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Rgb {
@@ -779,9 +782,10 @@ impl Cell<'_> {
     /// Only if libghostty-vt breaks its documented contract (a library bug).
     pub fn codepoints(&self, out: &mut Vec<u32>) {
         out.clear();
-        let mut cap = out.capacity().clamp(8, MAX_CELL_CODEPOINTS);
-        // Usually one call; a second one only if the first buffer was too small.
-        for _ in 0..2 {
+        // Start small (most cells have one codepoint); retry once if the cell needs more.
+        let mut cap = INITIAL_CELL_CODEPOINTS;
+        let mut reported = 0;
+        for attempt in 0..2 {
             out.resize(cap, 0);
             let mut buf = sys::GhosttyCodepointBuffer {
                 ptr: out.as_mut_ptr(),
@@ -790,7 +794,7 @@ impl Cell<'_> {
             };
             // SAFETY: GRAPHEMES_BUF is documented with output type `GhosttyCodepointBuffer`;
             // `buf.ptr` is valid for `buf.cap` writes (the `Vec` has exactly that length) and
-            // outlives the call. The library writes at most `cap` codepoints.
+            // outlives the call. The library writes at most `cap` codepoints and reports the total.
             let code = unsafe {
                 sys::ghostty_render_state_row_cells_get(
                     self.cells.as_ptr(),
@@ -798,20 +802,22 @@ impl Cell<'_> {
                     (&raw mut buf).cast(),
                 )
             };
+            reported = buf.len;
             match Error::check(code) {
-                Ok(()) => {
-                    out.truncate(buf.len.min(cap));
-                    return;
+                // First attempt too small: retry once with room for all of them (capped).
+                Err(Error::OutOfSpace)
+                    if attempt == 0 && reported > cap && cap < MAX_CELL_CODEPOINTS =>
+                {
+                    cap = reported.min(MAX_CELL_CODEPOINTS);
                 }
-                // `buf.len` is the total needed; retry once with room for all of it (capped).
-                Err(Error::OutOfSpace) if buf.len > cap && cap < MAX_CELL_CODEPOINTS => {
-                    cap = buf.len.min(MAX_CELL_CODEPOINTS);
-                }
-                // The first `cap` codepoints were written; keep those.
-                Err(Error::OutOfSpace) => return,
+                // Done. (Still out of space means over the cap: the first `cap` were written,
+                // keep those.)
+                Ok(()) | Err(Error::OutOfSpace) => break,
                 Err(err) => panic!("libghostty-vt rejected grapheme query: {err}"),
             }
         }
+        // Never keep more than the library reported, nor more than was written.
+        out.truncate(reported.min(cap));
     }
 
     /// How this cell relates to wide characters. Unknown kinds are reported as `Narrow`.
