@@ -19,6 +19,13 @@ name = "conch-core"
 version = "0.0.0"
 
 [[package]]
+name = "conch-pty"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
 name = "conch-vt"
 version = "0.0.0"
 dependencies = [
