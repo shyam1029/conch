@@ -5,6 +5,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Manual runs: the "Run workflow" button on the Actions page (any branch), or
+  # `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 # The workflow only reads the repository; it never writes to it.
 permissions:
@@ -99,12 +102,12 @@ jobs:
   # on, so this job never blocks merging (it's not a required check, and errors don't fail the
   # workflow). The numbers appear in the run's summary page.
   #
-  # Runs only on pushes to main (after a merge), not on pull requests: each PR run then needs one
-  # macOS machine instead of two, which matters while GitHub's macOS runners are short
-  # (actions/runner-images#15291). Benchmarks can still be run locally with `cargo bench`.
+  # Runs on pushes to main (after a merge) and on manual runs, not on pull requests: each PR run
+  # then needs one macOS machine instead of two, which matters while GitHub's macOS runners are
+  # short (actions/runner-images#15291). Benchmarks can also be run locally with `cargo bench`.
   bench:
     name: bench (report only)
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     runs-on: macos-26
     timeout-minutes: 30
     continue-on-error: true
