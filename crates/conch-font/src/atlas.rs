@@ -117,9 +117,10 @@ impl Atlas {
         // The best existing shelf: tall enough, not much taller (to limit wasted space), with
         // room left; prefer the tightest.
         let side = self.size;
-        let fits = |s: &Shelf| {
-            s.height >= height && s.height <= height + height / 2 && s.next_x + width <= side
-        };
+        // Shelves are rounded up to a multiple of 4, so small glyphs may use a shelf up to that.
+        let tallest_ok = (height + height / 2).max(height.next_multiple_of(4));
+        let fits =
+            |s: &Shelf| s.height >= height && s.height <= tallest_ok && s.next_x + width <= side;
         let best = self
             .shelves
             .iter()
@@ -130,15 +131,18 @@ impl Atlas {
         let index = if let Some(index) = best {
             index
         } else {
-            if self.next_shelf_y + height > side {
+            // Round new shelves up to a multiple of 4 so glyphs of nearly the same height share
+            // them instead of each opening its own.
+            let shelf_height = height.next_multiple_of(4).min(side);
+            if self.next_shelf_y + shelf_height > side {
                 return None;
             }
             self.shelves.push(Shelf {
                 y: self.next_shelf_y,
-                height,
+                height: shelf_height,
                 next_x: 0,
             });
-            self.next_shelf_y += height + PADDING;
+            self.next_shelf_y += shelf_height + PADDING;
             self.shelves.len() - 1
         };
         let row = &mut self.shelves[index];
@@ -168,8 +172,10 @@ impl Atlas {
             rect.width,
             rect.height
         );
+        let inside =
+            |start: u32, len: u32| start.checked_add(len).is_some_and(|end| end <= self.size);
         assert!(
-            rect.x + rect.width <= self.size && rect.y + rect.height <= self.size,
+            inside(rect.x, rect.width) && inside(rect.y, rect.height),
             "{rect:?} outside a {} atlas",
             self.size
         );
@@ -181,7 +187,8 @@ impl Atlas {
         self.mark_dirty(rect);
     }
 
-    /// Lowers the size [`grow`](Self::grow) may reach (to bound memory, or in tests).
+    /// Sets the size [`grow`](Self::grow) may reach (to bound memory, or in tests). Clamped to
+    /// between the current size and [`MAX_ATLAS_SIZE`].
     pub fn set_max_size(&mut self, max_size: u32) {
         self.max_size = max_size.clamp(self.size, MAX_ATLAS_SIZE);
     }
@@ -231,13 +238,19 @@ impl Atlas {
         self.size
     }
 
+    /// The size [`grow`](Self::grow) may reach.
+    pub fn max_size(&self) -> u32 {
+        self.max_size
+    }
+
     /// Pixel format.
     pub fn format(&self) -> AtlasFormat {
         self.format
     }
 
-    /// Changes whenever the atlas is resized or cleared: positions from before are stale and the
-    /// GPU texture must be recreated.
+    /// Changes whenever the atlas is resized or cleared: the GPU texture must be recreated (and
+    /// fully uploaded). Growing keeps every allocated rectangle valid (pixel positions don't move;
+    /// only the size changes, so divide by [`size`](Self::size) at draw time); clearing frees them.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -390,9 +403,108 @@ mod tests {
 
     #[test]
     fn growth_stops_at_the_maximum() {
-        let mut atlas = Atlas::new(AtlasFormat::Gray8, MAX_ATLAS_SIZE);
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 16);
+        atlas.set_max_size(32);
+        assert!(atlas.grow());
         assert!(!atlas.grow());
-        assert_eq!(atlas.size(), MAX_ATLAS_SIZE);
+        assert_eq!(atlas.size(), 32);
+    }
+
+    #[test]
+    fn max_size_is_clamped() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 64);
+        atlas.set_max_size(8);
+        assert_eq!(atlas.max_size(), 64, "never below the current size");
+        atlas.set_max_size(1 << 20);
+        assert_eq!(atlas.max_size(), MAX_ATLAS_SIZE);
+    }
+
+    #[test]
+    fn growing_keeps_every_row_of_a_glyph_below_the_top() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 16);
+        atlas.allocate(16, 3).expect("first shelf");
+        let r = atlas.allocate(3, 4).expect("second shelf");
+        assert!(r.y > 0);
+        let pixels: Vec<u8> = (1..=12).collect();
+        atlas.write(r, &pixels);
+        assert!(atlas.grow());
+        for row in 0..4 {
+            let start = ((r.y + row) * 32 + r.x) as usize;
+            let expected = &pixels[(row * 3) as usize..(row * 3 + 3) as usize];
+            assert_eq!(&atlas.data()[start..start + 3], expected, "row {row}");
+        }
+    }
+
+    #[test]
+    fn mixed_sizes_never_overlap_across_growth() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 32);
+        let mut rects = Vec::new();
+        let mut seed: u32 = 12345;
+        for _ in 0..400 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            let (w, h) = (3 + (seed >> 8) % 38, 3 + (seed >> 16) % 38);
+            let rect = loop {
+                if let Some(rect) = atlas.allocate(w, h) {
+                    break rect;
+                }
+                assert!(atlas.grow(), "ran out of room at {} glyphs", rects.len());
+            };
+            rects.push(rect);
+        }
+        let size = atlas.size();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(a.x + a.width <= size && a.y + a.height <= size);
+            for b in &rects[i + 1..] {
+                let apart = a.x + a.width + PADDING <= b.x
+                    || b.x + b.width + PADDING <= a.x
+                    || a.y + a.height + PADDING <= b.y
+                    || b.y + b.height + PADDING <= a.y;
+                assert!(apart, "{a:?} and {b:?} touch");
+            }
+        }
+    }
+
+    #[test]
+    fn small_glyphs_share_rounded_shelves() {
+        for height in [1, 2, 5] {
+            let mut atlas = Atlas::new(AtlasFormat::Gray8, 256);
+            let ys: Vec<u32> = (0..10)
+                .map(|_| atlas.allocate(10, height).expect("room").y)
+                .collect();
+            assert!(ys.iter().all(|&y| y == ys[0]), "height {height}: {ys:?}");
+        }
+    }
+
+    #[test]
+    fn much_taller_glyphs_get_a_new_shelf() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 128);
+        let short = atlas.allocate(10, 8).expect("short");
+        let tall = atlas.allocate(10, 20).expect("tall");
+        assert_ne!(short.y, tall.y);
+    }
+
+    #[test]
+    fn a_full_row_continues_on_a_new_shelf_until_the_atlas_is_full() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 16);
+        let first = atlas.allocate(10, 4).expect("first");
+        let second = atlas.allocate(10, 4).expect("second");
+        assert_ne!(first.y, second.y, "no room left in the first row");
+        while atlas.allocate(10, 4).is_some() {}
+        assert_eq!(atlas.allocate(10, 4), None);
+    }
+
+    #[test]
+    fn clearing_marks_everything_dirty() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 16);
+        atlas.clear();
+        assert_eq!(atlas.take_dirty(), Some(rect(0, 0, 16, 16)));
+    }
+
+    #[test]
+    #[should_panic(expected = "outside")]
+    fn writing_outside_the_atlas_panics() {
+        let mut atlas = Atlas::new(AtlasFormat::Gray8, 16);
+        atlas.write(rect(u32::MAX, 0, 2, 1), &[1, 2]);
     }
 
     #[test]
