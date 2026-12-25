@@ -2,29 +2,40 @@
 //!
 //! Each grapheme is laid out as a `CTLine`, so CoreText does the hard parts: it picks fallback
 //! fonts for characters the terminal font lacks (CJK, emoji, symbols), and combines accents and
-//! emoji sequences into one image. The line is drawn in white into a premultiplied BGRA bitmap;
-//! if every pixel came out gray (all four channels equal) it's ordinary text and only the alpha
-//! channel is kept as coverage, otherwise it's a colour glyph (emoji) and kept as is.
-
-use std::ffi::c_void;
+//! emoji sequences into one image. The line is drawn in white into a premultiplied BGRA bitmap.
+//! If any font CoreText used is a colour font (Apple Color Emoji), the bitmap is kept as colour;
+//! otherwise only its alpha channel is kept, as coverage the renderer tints with the text colour.
+//!
+//! Bitmaps are drawn at their natural size. Fitting wide or oversized glyphs (CJK centred across
+//! two cells, emoji scaled into their cells) is the renderer's job: only it knows how many cells
+//! a grapheme occupies. Glyphs aren't clipped to their cell (italic overhang is normal).
+//!
+//! Text is drawn antialiased without font smoothing (stem darkening); whether it needs a
+//! contrast boost to match Terminal.app's weight is judged on screen when text is first drawn
+//! in the window (M1 T9).
 
 use objc2_core_foundation::{
-    CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGFloat,
+    CFArray, CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGFloat,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
-    kCGColorSpaceSRGB,
+    CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace,
+    CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_core_text::{
-    CTLine, CTLineBoundsOptions, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName,
+    CTFont, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun, kCTFontAttributeName,
+    kCTForegroundColorFromContextAttributeName,
 };
 
 use crate::atlas::AtlasFormat;
 use crate::glyph::{GlyphSource, RasterGlyph};
 use crate::{CellMetrics, FontSet, FontStyle};
 
-/// Largest bitmap side drawn, in pixels; anything bigger is skipped (no real glyph is).
-const MAX_BITMAP_SIDE: u32 = 2048;
+/// Empty pixels added around every bitmap, so antialiased edges just outside the outline's
+/// bounding box are never cut off.
+const MARGIN: CGFloat = 1.0;
+/// Longest grapheme drawn, in characters. libghostty-vt keeps far fewer per cell; anything longer
+/// is junk from a program and isn't worth shaping.
+const MAX_GRAPHEME_CHARS: usize = 128;
 
 /// A [`GlyphSource`] that draws with a [`FontSet`] through CoreText, falling back to other
 /// installed fonts for characters the font set lacks.
@@ -52,49 +63,61 @@ impl CoreTextSource {
     pub fn fonts(&self) -> &FontSet {
         &self.fonts
     }
+
+    /// Largest bitmap side drawn: about four cells, generous for any real glyph (wide CJK, emoji,
+    /// italic overhang) but small enough that hostile text can't force huge bitmaps.
+    fn max_side(&self) -> CGFloat {
+        CGFloat::from(4 * self.metrics.width.max(self.metrics.height) + 2).max(64.0)
+    }
 }
 
 impl GlyphSource for CoreTextSource {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "bitmap bounds are small, checked against MAX_BITMAP_SIDE before converting"
+        reason = "bitmap bounds are small, checked against max_side before converting"
     )]
     fn rasterize(&mut self, grapheme: &str, style: FontStyle) -> Option<RasterGlyph> {
-        if grapheme.is_empty() {
+        if grapheme.is_empty() || grapheme.chars().nth(MAX_GRAPHEME_CHARS).is_some() {
             return None;
         }
         let line = make_line(grapheme, &self.fonts, style)?;
         // Tight bounds of the glyph outlines, relative to the line's origin on the baseline
-        // (y up).
+        // (y up), plus a margin.
         // SAFETY: `line` is a valid CTLine; this only reads it.
         let bounds = unsafe { line.bounds_with_options(CTLineBoundsOptions::UseGlyphPathBounds) };
-        let (x0, y0) = (bounds.origin.x.floor(), bounds.origin.y.floor());
-        let x1 = (bounds.origin.x + bounds.size.width).ceil();
-        let y1 = (bounds.origin.y + bounds.size.height).ceil();
+        if !(bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+            return None; // nothing visible (a space), or NaN
+        }
+        let x0 = (bounds.origin.x - MARGIN).floor();
+        let y0 = (bounds.origin.y - MARGIN).floor();
+        let x1 = (bounds.origin.x + bounds.size.width + MARGIN).ceil();
+        let y1 = (bounds.origin.y + bounds.size.height + MARGIN).ceil();
         let (width, height) = (x1 - x0, y1 - y0);
-        if !(width >= 1.0 && height >= 1.0)
-            || width > CGFloat::from(MAX_BITMAP_SIDE)
-            || height > CGFloat::from(MAX_BITMAP_SIDE)
-        {
-            return None; // nothing visible (a space), or absurd
+        let max = self.max_side();
+        let sane = |v: CGFloat| v.is_finite() && v.abs() <= max;
+        if !(width <= max && height <= max && sane(x0) && sane(y1)) {
+            return None; // absurd (hostile or broken) bounds
         }
         let (width, height) = (width as u32, height as u32);
-        let bgra = draw(&line, width, height, -x0, -y0)?;
-        let (format, pixels) = if is_gray(&bgra) {
-            (
-                AtlasFormat::Gray8,
-                bgra.as_chunks::<4>().0.iter().map(|p| p[3]).collect(),
-            )
+        let mut pixels = draw(&line, width, height, -x0, -y0)?;
+        let format = if uses_colour_font(&line) {
+            AtlasFormat::Bgra8
         } else {
-            (AtlasFormat::Bgra8, bgra)
+            // Keep only the alpha (coverage), compacting in place.
+            for i in 0..pixels.len() / 4 {
+                pixels[i] = pixels[i * 4 + 3];
+            }
+            pixels.truncate(pixels.len() / 4);
+            AtlasFormat::Gray8
         };
+        // `y1` is the bitmap top above the baseline; the cell's y runs down from its top.
+        let baseline = i32::try_from(self.metrics.baseline).unwrap_or(i32::MAX);
         Some(RasterGlyph {
             width,
             height,
             left: x0 as i32,
-            // `y1` is the glyph top above the baseline; the cell's y runs down from its top.
-            top: i32::try_from(self.metrics.baseline).unwrap_or(i32::MAX) - y1 as i32,
+            top: baseline.saturating_sub(y1 as i32),
             format,
             pixels,
         })
@@ -125,6 +148,27 @@ fn make_line(grapheme: &str, fonts: &FontSet, style: FontStyle) -> Option<CFReta
     Some(unsafe { CTLine::with_attributed_string(&string) })
 }
 
+/// Whether any run of `line` uses a colour font (CoreText's choice, including fallbacks).
+fn uses_colour_font(line: &CTLine) -> bool {
+    // SAFETY: a CoreText-owned constant string, valid for the process lifetime.
+    let font_key = unsafe { kCTFontAttributeName };
+    // SAFETY: CTLineGetGlyphRuns returns an array of CTRun objects (documented).
+    let runs: CFRetained<CFArray<CTRun>> = unsafe { CFRetained::cast_unchecked(line.glyph_runs()) };
+    runs.iter().any(|run| {
+        // SAFETY: a run's attributes map CFString keys to CF objects (documented).
+        let attributes: CFRetained<CFDictionary<CFString, CFType>> =
+            unsafe { CFRetained::cast_unchecked(run.attributes()) };
+        attributes
+            .get(font_key)
+            .and_then(|value| value.downcast::<CTFont>().ok())
+            .is_some_and(|font| {
+                // SAFETY: a valid font; read-only getter.
+                let traits = unsafe { font.symbolic_traits() };
+                traits.contains(CTFontSymbolicTraits::TraitColorGlyphs)
+            })
+    })
+}
+
 /// Draws `line` in white into a new `width` × `height` premultiplied BGRA bitmap, with the line
 /// origin at (`origin_x`, `origin_y`) from the bitmap's bottom-left. Rows come out top first.
 fn draw(
@@ -135,25 +179,15 @@ fn draw(
     origin_y: CGFloat,
 ) -> Option<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
-    let mut pixels = vec![0_u8; w * h * 4];
     // SAFETY: a CoreGraphics-owned constant string, valid for the process lifetime.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     // Premultiplied alpha first, 32-bit little-endian: B, G, R, A in memory.
     let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
-    // SAFETY: `pixels` holds exactly `h` rows of `w * 4` bytes and outlives `context` (dropped at
-    // the end of this function, before `pixels` is returned); 8 bits per component and this
-    // layout are a supported combination for the sRGB colour space.
-    let context = unsafe {
-        CGBitmapContextCreate(
-            pixels.as_mut_ptr().cast::<c_void>(),
-            w,
-            h,
-            8,
-            w * 4,
-            Some(&srgb),
-            info,
-        )
-    }?;
+    // SAFETY: NULL data asks CoreGraphics to allocate (and zero) the bitmap itself, owned by the
+    // context, so no Rust buffer has to outlive it. 8 bits per component, 0 = choose the row
+    // stride, and this layout are a supported combination for the sRGB colour space.
+    let context =
+        unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, Some(&srgb), info) }?;
     let c = Some(&*context);
     CGContext::set_should_antialias(c, true);
     // Font smoothing makes strokes heavier and isn't used for coverage atlases.
@@ -161,19 +195,21 @@ fn draw(
     CGContext::set_should_smooth_fonts(c, false);
     CGContext::set_rgb_fill_color(c, 1.0, 1.0, 1.0, 1.0);
     CGContext::set_text_position(c, origin_x, origin_y);
-    // SAFETY: valid line and context; drawing writes only into `pixels`.
+    // SAFETY: valid line and context; drawing writes only into the context's own bitmap.
     unsafe { line.draw(&context) };
-    drop(context);
+    let data = CGBitmapContextGetData(c).cast::<u8>().cast_const();
+    let stride = CGBitmapContextGetBytesPerRow(c);
+    if data.is_null() || stride < w * 4 {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        // SAFETY: the context's bitmap is `h` rows of `stride` bytes, alive until `context` is
+        // dropped at the end of this function; each row's first `w * 4` bytes are pixels.
+        let src = unsafe { std::slice::from_raw_parts(data.add(row * stride), w * 4) };
+        pixels.extend_from_slice(src);
+    }
     Some(pixels)
-}
-
-/// Whether a premultiplied BGRA bitmap of white drawing is plain coverage: every pixel has
-/// B = G = R = A (allowing rounding).
-fn is_gray(bgra: &[u8]) -> bool {
-    bgra.as_chunks::<4>().0.iter().all(|p| {
-        let a = p[3];
-        p[0].abs_diff(a) <= 2 && p[1].abs_diff(a) <= 2 && p[2].abs_diff(a) <= 2
-    })
 }
 
 #[cfg(test)]
@@ -196,11 +232,12 @@ mod tests {
         let a = source.rasterize("a", FontStyle::Regular).expect("a");
         assert_eq!(a.format, AtlasFormat::Gray8);
         assert_eq!(a.pixels.len(), (a.width * a.height) as usize);
-        assert!(a.width <= cell.width + 2 && a.height < cell.height, "{a:?}");
-        assert!(a.left >= -1 && a.top >= 0, "inside the cell: {a:?}");
+        // Bitmaps include a 1 px margin on every side.
+        assert!(a.width <= cell.width + 4 && a.height < cell.height, "{a:?}");
+        assert!(a.left >= -2 && a.top >= 0, "inside the cell: {a:?}");
         let bottom = a.top + i32::try_from(a.height).expect("small");
         assert!(
-            bottom <= i32::try_from(cell.baseline).expect("small") + 1,
+            bottom <= i32::try_from(cell.baseline).expect("small") + 2,
             "sits on the baseline"
         );
         assert!(a.pixels.iter().any(|&p| p > 200), "solid strokes");
@@ -306,6 +343,82 @@ mod tests {
             (a.format, emoji.format),
             (AtlasFormat::Gray8, AtlasFormat::Bgra8)
         );
+    }
+
+    /// Total coverage of one row / column of a Gray8 bitmap.
+    fn row_sum(g: &RasterGlyph, y: u32) -> u32 {
+        (0..g.width)
+            .map(|x| u32::from(g.pixels[(y * g.width + x) as usize]))
+            .sum()
+    }
+
+    fn col_sum(g: &RasterGlyph, x: u32) -> u32 {
+        (0..g.height)
+            .map(|y| u32::from(g.pixels[(y * g.width + x) as usize]))
+            .sum()
+    }
+
+    #[test]
+    fn bitmaps_are_upright() {
+        let mut source = source();
+        let t = source.rasterize("T", FontStyle::Regular).expect("T");
+        let ink: Vec<u32> = (0..t.height)
+            .map(|y| row_sum(&t, y))
+            .filter(|&s| s > 0)
+            .collect();
+        assert!(
+            ink[0] > ink[ink.len() - 1] * 2,
+            "the bar of a T is at the top: {ink:?}"
+        );
+        let dot = source.rasterize(".", FontStyle::Regular).expect(".");
+        let baseline = i32::try_from(source.metrics().baseline).expect("small");
+        assert!(dot.top > baseline - 8, "a full stop sits low: {dot:?}");
+    }
+
+    #[test]
+    fn edges_are_never_clipped() {
+        let mut source = source();
+        for (text, style) in [
+            ("f", FontStyle::Regular),
+            ("j", FontStyle::Regular),
+            ("W", FontStyle::Regular),
+            ("@", FontStyle::Regular),
+            ("\u{c9}", FontStyle::Regular),
+            ("f", FontStyle::Italic),
+            ("j", FontStyle::BoldItalic),
+        ] {
+            let g = source.rasterize(text, style).expect("glyph");
+            let (w, h) = (g.width, g.height);
+            let borders = row_sum(&g, 0) + row_sum(&g, h - 1) + col_sum(&g, 0) + col_sum(&g, w - 1);
+            assert_eq!(borders, 0, "{text:?} {style:?} touches its bitmap edge");
+        }
+    }
+
+    #[test]
+    fn emoji_presentation_is_colour_and_text_symbols_are_coverage() {
+        let mut source = source();
+        let heart = source
+            .rasterize("\u{2764}\u{fe0f}", FontStyle::Regular)
+            .expect("heart");
+        assert_eq!(heart.format, AtlasFormat::Bgra8);
+        let copyright = source
+            .rasterize("\u{a9}\u{fe0f}", FontStyle::Regular)
+            .expect("(c)");
+        assert_eq!(
+            copyright.format,
+            AtlasFormat::Bgra8,
+            "emoji presentation, even if mostly white"
+        );
+        let plain = source.rasterize("\u{a9}", FontStyle::Regular).expect("(c)");
+        assert_eq!(plain.format, AtlasFormat::Gray8, "Menlo's own (c) is text");
+    }
+
+    #[test]
+    fn overlong_clusters_are_skipped() {
+        let mut source = source();
+        let mut junk = String::from("e");
+        junk.extend(std::iter::repeat_n('\u{301}', 200));
+        assert_eq!(source.rasterize(&junk, FontStyle::Regular), None);
     }
 
     #[test]

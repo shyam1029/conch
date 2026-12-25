@@ -11,6 +11,9 @@ use crate::{CellMetrics, FontStyle};
 
 /// Atlas side length to start with; atlases grow on demand.
 const INITIAL_ATLAS_SIZE: u32 = 512;
+/// Most graphemes remembered (including empty ones) before the cache starts over at the next
+/// frame: bounds memory when a program prints endless distinct junk.
+const MAX_ENTRIES: usize = 65_536;
 /// Default limit for the colour atlas: 4096² BGRA is 64 MiB (the gray atlas may reach
 /// [`MAX_ATLAS_SIZE`](crate::MAX_ATLAS_SIZE), 64 MiB at one byte per pixel).
 const MAX_COLOR_ATLAS_SIZE: u32 = 4096;
@@ -73,6 +76,10 @@ pub struct GlyphCache<S> {
     /// Atlases (gray, colour) that filled up at their limit and are cleared at the next
     /// `begin_frame`.
     reset_pending: [bool; 2],
+    /// Too many remembered graphemes: forget everything at the next `begin_frame`.
+    forget_all_pending: bool,
+    /// Entry limit (normally [`MAX_ENTRIES`]; lowered in tests).
+    max_entries: usize,
 }
 
 /// What happened to one glyph request.
@@ -104,6 +111,8 @@ impl<S: GlyphSource> GlyphCache<S> {
             color,
             glyphs: Default::default(),
             reset_pending: [false; 2],
+            forget_all_pending: false,
+            max_entries: MAX_ENTRIES,
         }
     }
 
@@ -111,6 +120,10 @@ impl<S: GlyphSource> GlyphCache<S> {
     /// whether it did. Glyphs returned before this call may be stale afterwards; glyphs returned
     /// after it stay valid until the next call.
     pub fn begin_frame(&mut self) -> bool {
+        if self.forget_all_pending {
+            self.clear();
+            return true;
+        }
         let mut cleared = false;
         for format in [AtlasFormat::Gray8, AtlasFormat::Bgra8] {
             if std::mem::take(&mut self.reset_pending[format_index(format)]) {
@@ -127,7 +140,7 @@ impl<S: GlyphSource> GlyphCache<S> {
     /// Whether some glyphs were skipped this frame because an atlas was full: draw another frame
     /// soon (after [`begin_frame`](Self::begin_frame) makes room), even if nothing else changed.
     pub fn needs_reset(&self) -> bool {
-        self.reset_pending.iter().any(|&pending| pending)
+        self.forget_all_pending || self.reset_pending.iter().any(|&pending| pending)
     }
 
     /// Forgets every glyph and empties both atlases (after a font or size change).
@@ -138,6 +151,7 @@ impl<S: GlyphSource> GlyphCache<S> {
             glyphs.clear();
         }
         self.reset_pending = [false; 2];
+        self.forget_all_pending = false;
     }
 
     /// Limits how large the atlases may grow (to bound memory). Glyphs already skipped as too
@@ -159,6 +173,9 @@ impl<S: GlyphSource> GlyphCache<S> {
             Stored::Full => return None,
         };
         self.glyphs[style_index(style)].insert(grapheme.to_owned(), glyph);
+        if self.glyphs.iter().map(HashMap::len).sum::<usize>() >= self.max_entries {
+            self.forget_all_pending = true;
+        }
         glyph
     }
 
@@ -605,6 +622,21 @@ mod tests {
         cache.clear();
         cache.glyph("a", FontStyle::Regular);
         assert_eq!(calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn too_many_remembered_graphemes_start_over_at_the_next_frame() {
+        let (mut cache, calls) = counting_cache(64);
+        cache.max_entries = 4;
+        for text in [" ", "\u{200b}", "a", "b"] {
+            cache.glyph(text, FontStyle::Regular);
+        }
+        assert!(cache.needs_reset(), "limit reached");
+        cache.glyph("a", FontStyle::Regular);
+        assert_eq!(calls.borrow().len(), 4, "still cached within the frame");
+        assert!(cache.begin_frame());
+        cache.glyph("a", FontStyle::Regular);
+        assert_eq!(calls.borrow().len(), 5, "forgotten after the frame");
     }
 
     #[test]
