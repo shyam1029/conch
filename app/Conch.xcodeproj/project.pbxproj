@@ -6,24 +6,27 @@
 	objectVersion = 77;
 	objects = {
 
-/* Begin PBXContainerItemProxy section */
-		C0C0A0000000000000000017 /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = C0C0A0000000000000000001 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = C0C0A0000000000000000006;
-			remoteInfo = Conch;
-		};
-/* End PBXContainerItemProxy section */
-
 /* Begin PBXFileReference section */
 		C0C0A0000000000000000004 /* Conch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Conch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		C0C0A0000000000000000011 /* ConchTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ConchTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		C0C0A000000000000000001C /* Exceptions for "Conch" folder in "ConchTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				SecureInput.swift,
+			);
+			target = C0C0A0000000000000000016 /* ConchTests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		C0C0A0000000000000000005 /* Conch */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C0C0A000000000000000001C /* Exceptions for "Conch" folder in "ConchTests" target */,
+			);
 			path = Conch;
 			sourceTree = "<group>";
 		};
@@ -105,7 +108,6 @@
 			buildRules = (
 			);
 			dependencies = (
-				C0C0A0000000000000000018 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				C0C0A0000000000000000012 /* ConchTests */,
@@ -130,7 +132,6 @@
 					};
 					C0C0A0000000000000000016 = {
 						CreatedOnToolsVersion = 27.0;
-						TestTargetID = C0C0A0000000000000000006;
 					};
 				};
 			};
@@ -209,14 +210,6 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
-
-/* Begin PBXTargetDependency section */
-		C0C0A0000000000000000018 /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = C0C0A0000000000000000006 /* Conch */;
-			targetProxy = C0C0A0000000000000000017 /* PBXContainerItemProxy */;
-		};
-/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		C0C0A000000000000000000D /* Debug */ = {
@@ -330,14 +323,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
-				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				GENERATE_INFOPLIST_FILE = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Conch.app/Contents/MacOS/Conch";
 			};
 			name = Debug;
 		};
@@ -345,14 +336,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = arm64;
-				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
 				GENERATE_INFOPLIST_FILE = YES;
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Conch.app/Contents/MacOS/Conch";
 			};
 			name = Release;
 		};

@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-@testable import Conch
+// SecureInput.swift is compiled into this test bundle (no host app needed).
 
 /// Counts the system calls instead of making them.
 @MainActor
@@ -16,14 +16,18 @@ final class FakeSecureEventInput: SecureEventInput {
 
 @MainActor
 @Suite("Secure Keyboard Entry")
-struct SecureInputControllerTests {
+final class SecureInputControllerTests {
     let system = FakeSecureEventInput()
     let defaults: UserDefaults
+    let suiteName = "conch-tests-\(UUID().uuidString)"
 
     init() throws {
-        let name = "conch-tests-\(UUID().uuidString)"
-        defaults = try #require(UserDefaults(suiteName: name))
-        defaults.removePersistentDomain(forName: name)
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+    }
+
+    deinit {
+        // Each test gets its own settings; nothing is left behind.
+        UserDefaults().removePersistentDomain(forName: suiteName)
     }
 
     @Test func offByDefaultAndNothingEnabled() {

@@ -269,23 +269,25 @@ impl TerminalSurface {
         let _ = running.session.send_key(event);
     }
 
-    /// Text inserted without a key press: an input method committing its composition, the
-    /// emoji picker, dictation. Sent to the program as typed text. Only text gets through: a
-    /// newline becomes Return, a tab stays, and every other control character (ESC, C1, DEL…)
-    /// is dropped, so whatever drives the input system can't inject escape sequences.
     /// Pastes clipboard text the way the program expects (see `conch_core::Session::paste`).
     /// Returns 0 if pasted, 1 if it needs confirmation first (line breaks into a program
     /// without bracketed paste: ask, then call again with `allow_unsafe`), 2 if there was
-    /// nothing to paste or the terminal isn't running.
+    /// nothing to paste or the terminal isn't running, 3 if it couldn't be written (the program
+    /// isn't reading its input). Waits briefly for the session's answer.
     pub fn paste(&self, text: String, allow_unsafe: bool) -> u8 {
         let Ok(running) = &self.running else { return 2 };
         match running.session.paste(text, allow_unsafe) {
             Ok(PasteOutcome::Pasted) => 0,
             Ok(PasteOutcome::NeedsConfirmation) => 1,
             Ok(PasteOutcome::Empty) | Err(_) => 2,
+            Ok(PasteOutcome::Failed) => 3,
         }
     }
 
+    /// Text inserted without a key press: an input method committing its composition, the
+    /// emoji picker, dictation. Sent to the program as typed text. Only text gets through: a
+    /// newline becomes Return, a tab stays, and every other control character (ESC, C1, DEL…)
+    /// is dropped, so whatever drives the input system can't inject escape sequences.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "the swift-bridge binding passes an owned String"

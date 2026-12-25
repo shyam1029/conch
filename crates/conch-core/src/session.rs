@@ -84,6 +84,9 @@ pub enum PasteOutcome {
     NeedsConfirmation,
     /// Nothing to paste.
     Empty,
+    /// Not written: the program hasn't read its earlier input for so long that more can't be
+    /// queued, or the text couldn't be encoded.
+    Failed,
 }
 
 /// Scrolling from a wheel or trackpad: whole lines (see [`crate::ScrollAccumulator`]) at a
@@ -451,7 +454,7 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
 /// …) back to the program as input. Programs that ask usually wait for the answer: fish, for
 /// example, won't draw its prompt until it gets one.
 fn send_replies(terminal: &mut Terminal, writer: &Writer, events: &Sender<Event>) {
-    writer.send(&terminal.take_replies(), events);
+    let _ = writer.send(&terminal.take_replies(), events);
 }
 
 /// Chunks of input waiting for the program; beyond this, more input is dropped.
@@ -484,15 +487,22 @@ impl Writer {
 
     /// Typed input and query replies. If the program has stopped reading for so long that the
     /// queue is full, the input is dropped with an error rather than freezing the terminal.
-    fn send(&self, bytes: &[u8], events: &Sender<Event>) {
+    /// Returns whether the bytes were queued (empty bytes count as queued).
+    fn send(&self, bytes: &[u8], events: &Sender<Event>) -> bool {
         if bytes.is_empty() {
-            return;
+            return true;
         }
-        if let Err(TrySendError::Full(_)) = self.queue.try_send(bytes.to_vec()) {
-            let _ = events.send(Event::Error(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "the program isn't reading its input: input dropped",
-            )));
+        match self.queue.try_send(bytes.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                let _ = events.send(Event::Error(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the program isn't reading its input: input dropped",
+                )));
+                false
+            }
+            // The writer thread ended (the program side closed): nothing can be written.
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -655,8 +665,12 @@ fn paste(
     if !bracketed && !allow_unsafe && !paste_is_safe(text) {
         return PasteOutcome::NeedsConfirmation;
     }
-    writer.send(&encode_paste(text, bracketed), events);
-    PasteOutcome::Pasted
+    // (When the kitty clipboard protocol comes, `ghostty_terminal_paste` replaces this: it adds
+    // paste events for mode 5522 and applies the same rules.)
+    match encode_paste(text, bracketed) {
+        Ok(bytes) if writer.send(&bytes, events) => PasteOutcome::Pasted,
+        _ => PasteOutcome::Failed,
+    }
 }
 
 /// Typing returns the view to the live screen, as in every terminal.
@@ -774,6 +788,7 @@ fn io_loop(
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
+    let mut last_focus: Option<bool> = None;
     let mut key_bytes = Vec::new();
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
@@ -821,7 +836,7 @@ fn io_loop(
                 if !bytes.is_empty() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
-                writer.send(&bytes, events);
+                let _ = writer.send(&bytes, events);
             }
             Message::Key(event) => {
                 key_bytes.clear();
@@ -831,7 +846,7 @@ fn io_loop(
                 if !key_bytes.is_empty() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
-                writer.send(&key_bytes, events);
+                let _ = writer.send(&key_bytes, events);
             }
             Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
             Message::Mouse(event, geometry) => {
@@ -849,8 +864,12 @@ fn io_loop(
                 let _ = reply.send(outcome);
             }
             Message::Focus(focused) => {
-                if terminal.dec_mode(1004) {
-                    writer.send(&encode_focus(focused), events);
+                // Programs that asked hear about changes only, not repeats.
+                if last_focus != Some(focused) {
+                    last_focus = Some(focused);
+                    if terminal.dec_mode(1004) {
+                        let _ = writer.send(&encode_focus(focused), events);
+                    }
                 }
             }
             Message::Scroll(event, geometry) => {
@@ -1551,7 +1570,10 @@ mod key_tests {
 
     use conch_vt::{MouseAction, MouseButton, MouseEvent, MouseGeometry};
 
-    use super::{PasteOutcome, ScrollEvent};
+    use std::fs::File;
+    use std::sync::mpsc;
+
+    use super::{PasteOutcome, ScrollEvent, WRITE_QUEUE_CHUNKS, Writer};
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1820,5 +1842,32 @@ mod key_tests {
         session.set_focused(false).expect("focus");
         let screen = wait_for_screen(&session, "1b 5b 4f");
         assert!(screen.contains("1b 5b 4f"), "ESC [ O: {screen}");
+    }
+
+    #[test]
+    fn repeated_focus_changes_are_reported_once() {
+        let session = Session::spawn(hex_reader("\\033[?1004h", 6), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.set_focused(false).expect("focus");
+        session.set_focused(false).expect("focus");
+        session.set_focused(true).expect("focus");
+        // ESC [ O  then  ESC [ I, nothing for the repeat.
+        let screen = wait_for_screen(&session, "1b 5b 4f 1b 5b 49");
+        assert!(screen.contains("1b 5b 4f 1b 5b 49"), "{screen}");
+    }
+
+    #[test]
+    fn the_writer_reports_input_it_had_to_drop() {
+        // A pipe nobody reads: the writer thread blocks, then the queue fills.
+        let (_reader, pipe) = std::io::pipe().expect("pipe");
+        let file = File::from(std::os::fd::OwnedFd::from(pipe));
+        let (events, _received) = mpsc::channel();
+        let writer = Writer::spawn(file, events).expect("writer");
+        let chunk = vec![b'x'; 64 * 1024];
+        let accepted = (0..WRITE_QUEUE_CHUNKS * 2)
+            .take_while(|_| writer.send(&chunk, &mpsc::channel().0))
+            .count();
+        assert!(accepted < WRITE_QUEUE_CHUNKS * 2, "the queue never filled");
+        assert!(!writer.send(&chunk, &mpsc::channel().0), "still full");
     }
 }

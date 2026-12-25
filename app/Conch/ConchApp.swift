@@ -29,10 +29,7 @@ struct ConchApp: App {
         .defaultSize(width: 660, height: 420)
         .commands {
             CommandGroup(after: .appSettings) {
-                let secureInput = appDelegate.secureInput
-                Toggle(
-                    "Secure Keyboard Entry",
-                    isOn: Binding(get: { secureInput.isOn }, set: { _ in secureInput.toggle() }))
+                SecureKeyboardEntryToggle(controller: appDelegate.secureInput)
             }
         }
     }
@@ -43,6 +40,13 @@ struct ConchApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Secure Keyboard Entry, switched on only while Conch is the active app.
     let secureInput = SecureInputController()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Already active at launch: activation may have happened before this delegate was told.
+        if NSApp.isActive {
+            secureInput.appDidBecomeActive()
+        }
+    }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         secureInput.appDidBecomeActive()
@@ -59,5 +63,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         secureInput.shutdown()
         TerminalViews.shared.stopAll()
+    }
+}
+
+/// The Conch menu's Secure Keyboard Entry item. A view, so the checkmark follows the setting
+/// (reading `isOn` in `body` is what SwiftUI observes).
+private struct SecureKeyboardEntryToggle: View {
+    let controller: SecureInputController
+
+    var body: some View {
+        let isOn = controller.isOn
+        Toggle("Secure Keyboard Entry", isOn: Binding(get: { isOn }, set: { _ in controller.toggle() }))
     }
 }

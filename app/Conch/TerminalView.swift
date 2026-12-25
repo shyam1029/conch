@@ -36,6 +36,8 @@ final class TerminalView: NSView {
     private var keysDown: Set<UInt16> = []
     /// This view's own tracking area (for mouse-moved events), replaced when it updates.
     private var mouseArea: NSTrackingArea?
+    /// Whether a paste confirmation sheet is up (only one at a time).
+    private var confirmingPaste = false
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -339,31 +341,53 @@ extension TerminalView: NSMenuItemValidation {
     /// without control characters). Several lines into a program that would run each one as a
     /// command are pasted only after confirmation.
     @objc func paste(_ sender: Any?) {
-        guard let surface, let text = NSPasteboard.general.string(forType: .string) else { return }
-        if surface.paste(text, false) == 1 {
-            confirmPaste(text)
+        guard let surface, !confirmingPaste,
+            let text = NSPasteboard.general.string(forType: .string)
+        else { return }
+        switch surface.paste(text, false) {
+        case 1: confirmPaste(text)
+        case 3: NSSound.beep()  // the program isn't reading its input
+        default: break
         }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(paste(_:)) {
-            return surface != nil && NSPasteboard.general.string(forType: .string) != nil
+            // Asks whether there's text without reading it (it may be large or provided lazily).
+            return surface != nil && !confirmingPaste
+                && NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
         }
         return true
     }
 
     private func confirmPaste(_ text: String) {
         guard let window else { return }
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if lines.count > 1, lines.last?.isEmpty == true {
+            lines.removeLast()  // a final line break doesn't start another line
+        }
+        let preview = lines.prefix(3)
+            .map { $0.count > 80 ? $0.prefix(80) + "…" : $0 }
+            .joined(separator: "\n")
         let alert = NSAlert()
-        alert.messageText = "Paste \(lines) lines?"
+        alert.messageText =
+            lines.count == 1 ? "Paste text with a line break?" : "Paste \(lines.count) lines?"
         alert.informativeText =
-            "The program here doesn't mark pasted text, so each line may run as a command."
-        alert.addButton(withTitle: "Paste")
-        alert.addButton(withTitle: "Cancel")
+            "The program here doesn't mark pasted text, so each line may run as a command.\n\n"
+            + preview + (lines.count > 3 ? "\n…" : "")
+        let pasteButton = alert.addButton(withTitle: "Paste")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        // Return cancels; pasting takes a deliberate click (or Space on the button).
+        pasteButton.keyEquivalent = ""
+        cancelButton.keyEquivalent = "\r"
+        confirmingPaste = true
         alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let surface = self?.surface else { return }
-            _ = surface.paste(text, true)
+            guard let self else { return }
+            confirmingPaste = false
+            guard response == .alertFirstButtonReturn, let surface else { return }
+            if surface.paste(text, true) == 3 {
+                NSSound.beep()
+            }
         }
     }
 }
