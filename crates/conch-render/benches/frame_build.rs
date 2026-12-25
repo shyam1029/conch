@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::hint::black_box;
 
 use conch_font::{CellMetrics, GlyphCache, SyntheticSource};
-use conch_render::{CellGrid, FrameBuilder};
+use conch_render::{CellGrid, FrameBuilder, FrameOptions};
 use conch_vt::{RenderState, Terminal};
 use criterion::{Criterion, criterion_group, criterion_main};
 
@@ -68,12 +68,12 @@ fn bench(c: &mut Criterion) {
     });
 
     // Warm the glyph cache, as it is after the first frame.
-    builder.build(&grid, &mut glyphs, true);
+    builder.build(&grid, &mut glyphs, &FrameOptions::default());
     c.bench_function("frame_build/full_screen_200x60", |b| {
         b.iter(|| {
             black_box(
                 builder
-                    .build(black_box(&grid), &mut glyphs, true)
+                    .build(black_box(&grid), &mut glyphs, &FrameOptions::default())
                     .glyphs
                     .len(),
             )

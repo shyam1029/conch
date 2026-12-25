@@ -10,10 +10,17 @@
 //!    underlines, strikethrough, cursor) and glyph quads — using the glyph cache;
 //! 3. the GPU pipeline (M1 T7) draws the rectangles, then the glyphs.
 //!
-//! All positions are pixels from the top-left of the terminal area, y down.
+//! All positions are pixels in the drawable, y down, starting at [`FrameOptions::origin`] (the
+//! padding). Colours are sRGB with straight alpha (all opaque today: faint text is blended toward
+//! its background rather than made transparent). Colour glyphs come from a premultiplied BGRA
+//! atlas and are drawn as they are; their instance colour is white.
+//!
+//! Glyphs aren't clipped to their cells: italic overhang, and wide coverage glyphs larger than
+//! two cells (some symbol fonts), may reach into neighbouring cells. Oversized colour glyphs
+//! (emoji) are scaled to fit their cells.
 
 mod frame;
 mod grid;
 
-pub use frame::{Frame, FrameBuilder, GlyphInstance, RectInstance};
+pub use frame::{Frame, FrameBuilder, FrameOptions, GlyphInstance, RectInstance};
 pub use grid::{CellGrid, GridCell};

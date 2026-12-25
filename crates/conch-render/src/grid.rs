@@ -71,7 +71,8 @@ impl CellGrid {
     /// handing the state back; it doesn't keep any reference to the state.
     pub fn update(&mut self, state: &mut RenderState) {
         let size = state.size();
-        if size != self.size {
+        let resized = size != self.size;
+        if resized {
             self.size = size;
             let count = usize::from(size.cols) * usize::from(size.rows);
             self.cells.clear();
@@ -79,18 +80,19 @@ impl CellGrid {
         }
         self.cursor = state.cursor();
         self.colors = state.colors();
-        if state.dirty() != Dirty::Clean {
-            self.copy_dirty_rows(state);
+        if resized || state.dirty() != Dirty::Clean {
+            // After a resize every row is copied, whatever the dirty state says.
+            self.copy_rows(state, resized);
         }
         state.mark_clean();
     }
 
-    fn copy_dirty_rows(&mut self, state: &mut RenderState) {
+    fn copy_rows(&mut self, state: &mut RenderState, all: bool) {
         let cols = usize::from(self.size.cols);
         let mut codepoints = Vec::new();
         let mut rows = state.rows();
-        // After a full update this visits every row; otherwise only the changed ones.
-        while let Some(mut row) = rows.next_dirty() {
+        // `next_dirty` visits every row after a full update, otherwise only the changed ones.
+        while let Some(mut row) = if all { rows.next() } else { rows.next_dirty() } {
             let y = usize::from(row.y());
             let Some(line) = self.cells.get_mut(y * cols..(y + 1) * cols) else {
                 continue;
@@ -112,6 +114,10 @@ impl CellGrid {
                 target.width = cell.width();
                 target.selected = cell.selected();
                 x += 1;
+            }
+            // A row reported shorter than the grid leaves no stale cells behind.
+            for stale in line.iter_mut().skip(x) {
+                *stale = GridCell::default();
             }
         }
     }
@@ -225,6 +231,28 @@ mod tests {
         assert_eq!(grid.cell(0, 0).width, CellWidth::Wide);
         assert_eq!(grid.cell(0, 0).text, "世");
         assert_eq!(grid.cell(1, 0).width, CellWidth::SpacerTail);
+    }
+
+    #[test]
+    fn shrinking_copies_every_row_again() {
+        let (mut terminal, state, mut grid) = grid_after(10, 4, b"one\r\ntwo\r\nthree");
+        terminal
+            .resize(GridSize { cols: 6, rows: 3 }, 8, 16)
+            .expect("resize");
+        let mut state = state.update(&mut terminal).expect("update");
+        grid.update(&mut state);
+        assert_eq!(grid.size(), GridSize { cols: 6, rows: 3 });
+        let row = |y| {
+            (0..6)
+                .map(|x| grid.cell(x, y).text.clone())
+                .collect::<String>()
+        };
+        assert!(
+            row(0).starts_with("one") && row(2).starts_with("three"),
+            "{}|{}",
+            row(0),
+            row(2)
+        );
     }
 
     #[test]

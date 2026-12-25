@@ -65,11 +65,43 @@ pub struct Frame {
     pub needs_redraw: bool,
 }
 
+/// Per-frame drawing options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameOptions {
+    /// Blink phase: `false` hides a blinking cursor for this frame (keep `true` for a steady one).
+    pub cursor_blink_on: bool,
+    /// Whether the window has keyboard focus; unfocused windows show a hollow block cursor.
+    pub focused: bool,
+    /// Where the terminal area's top-left is in the drawable, in pixels (the padding); rounded to
+    /// whole pixels.
+    pub origin: [f32; 2],
+}
+
+impl Default for FrameOptions {
+    fn default() -> Self {
+        Self {
+            cursor_blink_on: true,
+            focused: true,
+            origin: [0.0, 0.0],
+        }
+    }
+}
+
 /// Builds frames, reusing its buffers between them.
 #[derive(Debug)]
 pub struct FrameBuilder {
     cell: CellMetrics,
     frame: Frame,
+}
+
+/// Where the cursor is drawn this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorTarget {
+    x: u16,
+    y: u16,
+    /// On a wide character: the cursor covers both its cells.
+    wide: bool,
+    style: CursorStyle,
 }
 
 impl FrameBuilder {
@@ -81,65 +113,76 @@ impl FrameBuilder {
         }
     }
 
-    /// Builds the frame for `grid`. `cursor_blink_on` is the blink phase (pass `true` for a
-    /// steady cursor). Starts a new glyph-cache frame (see [`GlyphCache::begin_frame`]).
+    /// Changes the cell metrics (after a font or display-scale change).
+    pub fn set_cell_metrics(&mut self, cell: CellMetrics) {
+        self.cell = cell;
+    }
+
+    /// The cell metrics in use.
+    pub fn cell_metrics(&self) -> CellMetrics {
+        self.cell
+    }
+
+    /// Builds the frame for `grid`. Starts a new glyph-cache frame (see
+    /// [`GlyphCache::begin_frame`]).
     pub fn build<S: GlyphSource>(
         &mut self,
         grid: &CellGrid,
         glyphs: &mut GlyphCache<S>,
-        cursor_blink_on: bool,
+        options: &FrameOptions,
     ) -> &Frame {
         glyphs.begin_frame();
         let colors = grid.colors();
         let (default_foreground, default_background) = (colors.foreground, colors.background);
-        let cursor = grid.cursor();
-        let cursor_cell = cursor
-            .position
-            .filter(|_| cursor.visible && cursor_blink_on)
-            .map(|p| (p.x, p.y));
         let cursor_color = colors.cursor.unwrap_or(default_foreground);
+        let cursor = cursor_target(grid, options);
 
         let frame = &mut self.frame;
         frame.rects.clear();
         frame.glyphs.clear();
         frame.clear_color = rgba(default_background, 1.0);
         let (cw, ch) = (self.cell.width as f32, self.cell.height as f32);
+        // Whole pixels, so glyphs stay sharp even if the padding × scale is fractional.
+        let [ox, oy] = options.origin.map(f32::round);
         let size = grid.size();
 
         // Backgrounds, merged into runs of equal colour per row.
         for y in 0..size.rows {
-            let mut run: Option<(u16, Rgb)> = None;
+            let mut run_start = 0;
+            let mut run_color: Option<Rgb> = None;
             for x in 0..=size.cols {
                 let bg = (x < size.cols)
                     .then(|| resolve(grid.cell(x, y), default_foreground, default_background).1)
                     .filter(|&bg| bg != default_background);
-                if run.map(|(_, c)| Some(c)) != Some(bg) {
-                    if let Some((start, color)) = run.take() {
+                if bg != run_color {
+                    if let Some(color) = run_color {
                         frame.rects.push(RectInstance {
-                            origin: [f32::from(start) * cw, f32::from(y) * ch],
-                            size: [f32::from(x - start) * cw, ch],
+                            origin: [ox + f32::from(run_start) * cw, oy + f32::from(y) * ch],
+                            size: [f32::from(x - run_start) * cw, ch],
                             color: rgba(color, 1.0),
                         });
                     }
-                    run = bg.map(|c| (x, c));
+                    run_start = x;
+                    run_color = bg;
                 }
             }
         }
 
-        // The block cursor is a background; other shapes are drawn below.
-        if let Some((cx, cy)) = cursor_cell {
-            let (x, y) = (f32::from(cx) * cw, f32::from(cy) * ch);
+        // The block cursor is a background; other shapes are drawn below the glyphs too.
+        if let Some(target) = cursor {
+            let (x, y) = (ox + f32::from(target.x) * cw, oy + f32::from(target.y) * ch);
+            let width = if target.wide { 2.0 * cw } else { cw };
             let color = rgba(cursor_color, 1.0);
             let thin = 2.0_f32.min(cw).min(ch);
-            let rects: &[([f32; 2], [f32; 2])] = match cursor.style {
-                CursorStyle::Block => &[([x, y], [cw, ch])],
+            let rects: &[([f32; 2], [f32; 2])] = match target.style {
+                CursorStyle::Block => &[([x, y], [width, ch])],
                 CursorStyle::Bar => &[([x, y], [thin, ch])],
-                CursorStyle::Underline => &[([x, y + ch - thin], [cw, thin])],
+                CursorStyle::Underline => &[([x, y + ch - thin], [width, thin])],
                 CursorStyle::BlockHollow => &[
-                    ([x, y], [cw, 1.0]),
-                    ([x, y + ch - 1.0], [cw, 1.0]),
+                    ([x, y], [width, 1.0]),
+                    ([x, y + ch - 1.0], [width, 1.0]),
                     ([x, y], [1.0, ch]),
-                    ([x + cw - 1.0, y], [1.0, ch]),
+                    ([x + width - 1.0, y], [1.0, ch]),
                 ],
             };
             frame
@@ -158,29 +201,27 @@ impl FrameBuilder {
                 if cell.width == CellWidth::SpacerTail || cell.width == CellWidth::SpacerHead {
                     continue;
                 }
-                let (mut fg, _) = resolve(cell, default_foreground, default_background);
-                let under_block_cursor =
-                    cursor_cell == Some((x, y)) && cursor.style == CursorStyle::Block;
-                if under_block_cursor {
-                    fg = resolve(cell, default_foreground, default_background).1;
+                let (mut fg, bg) = resolve(cell, default_foreground, default_background);
+                if cell.style.faint() {
+                    fg = mix(fg, bg);
                 }
-                let alpha = if cell.style.faint() { 0.5 } else { 1.0 };
-                let color = rgba(fg, alpha);
-                let origin = [f32::from(x) * cw, f32::from(y) * ch];
-                let span = if cell.width == CellWidth::Wide {
-                    2.0
-                } else {
-                    1.0
-                };
-                self.push_decorations(origin, span * cw, cell, color);
+                let under_block_cursor =
+                    cursor.is_some_and(|c| (c.x, c.y) == (x, y) && c.style == CursorStyle::Block);
+                if under_block_cursor {
+                    fg = cursor_text(bg, cursor_color, default_background);
+                }
+                let color = rgba(fg, 1.0);
+                let origin = [ox + f32::from(x) * cw, oy + f32::from(y) * ch];
+                let wide = cell.width == CellWidth::Wide;
+                let span_width = if wide { 2.0 * cw } else { cw };
+                self.push_decorations(origin, span_width, cell, color);
                 if cell.text.is_empty() || cell.style.invisible() {
                     continue;
                 }
                 if let Some(glyph) = glyphs.glyph(&cell.text, font_style(cell)) {
-                    let wide = cell.width == CellWidth::Wide;
                     let span = Span {
                         origin,
-                        width: span * cw,
+                        width: span_width,
                         height: ch,
                         wide,
                     };
@@ -192,24 +233,30 @@ impl FrameBuilder {
         &self.frame
     }
 
-    /// Underline(s) and strikethrough for a cell `width` pixels wide at `origin`.
+    /// Underline(s) and strikethrough for a cell `width` pixels wide at `origin`, kept inside the
+    /// cell.
     fn push_decorations(&mut self, origin: [f32; 2], width: f32, cell: &GridCell, color: [f32; 4]) {
         let m = self.cell;
-        let line = |top: u32, thickness: u32| RectInstance {
-            origin: [origin[0], origin[1] + top as f32],
-            size: [width, thickness as f32],
-            color,
+        let line = |top: u32, thickness: u32| {
+            let thickness = thickness.clamp(1, m.height.max(1));
+            let top = top.min(m.height.saturating_sub(thickness));
+            RectInstance {
+                origin: [origin[0], origin[1] + top as f32],
+                size: [width, thickness as f32],
+                color,
+            }
         };
         match cell.style.underline() {
             Underline::None => {}
             Underline::Double => {
-                let second = m
-                    .underline_position
-                    .saturating_sub(2 * m.underline_thickness);
-                self.frame.rects.push(line(second, m.underline_thickness));
+                // The lower line where a single underline goes (kept in the cell), the upper one
+                // a line's thickness above it.
+                let thickness = m.underline_thickness.clamp(1, m.height.max(1));
+                let lower = m.underline_position.min(m.height.saturating_sub(thickness));
                 self.frame
                     .rects
-                    .push(line(m.underline_position, m.underline_thickness));
+                    .push(line(lower.saturating_sub(2 * thickness), thickness));
+                self.frame.rects.push(line(lower, thickness));
             }
             // Curly, dotted and dashed are drawn as single lines for now.
             _ => self
@@ -222,6 +269,70 @@ impl FrameBuilder {
                 .rects
                 .push(line(m.strikethrough_position, m.strikethrough_thickness));
         }
+    }
+}
+
+/// The cursor to draw this frame, if any: visible, in the blink-on phase and inside the grid.
+/// A cursor on a wide character's second cell moves to its first, and covers both.
+fn cursor_target(grid: &CellGrid, options: &FrameOptions) -> Option<CursorTarget> {
+    let cursor = grid.cursor();
+    if !cursor.visible || !options.cursor_blink_on {
+        return None;
+    }
+    let position = cursor.position?;
+    let size = grid.size();
+    if position.x >= size.cols || position.y >= size.rows {
+        return None;
+    }
+    let mut x = position.x;
+    let on_tail = position.wide_tail || grid.cell(x, position.y).width == CellWidth::SpacerTail;
+    if on_tail && x > 0 {
+        x -= 1;
+    }
+    Some(CursorTarget {
+        x,
+        y: position.y,
+        wide: grid.cell(x, position.y).width == CellWidth::Wide,
+        style: if options.focused {
+            cursor.style
+        } else {
+            CursorStyle::BlockHollow
+        },
+    })
+}
+
+/// The colour of a glyph under a block cursor: the cell's background, unless it's too close to
+/// the cursor colour to read; then the default background; then black or white.
+fn cursor_text(cell_background: Rgb, cursor: Rgb, default_background: Rgb) -> Rgb {
+    const MIN_DISTANCE: u32 = 96;
+    let distance = |a: Rgb, b: Rgb| {
+        u32::from(a.r.abs_diff(b.r)) + u32::from(a.g.abs_diff(b.g)) + u32::from(a.b.abs_diff(b.b))
+    };
+    if distance(cell_background, cursor) >= MIN_DISTANCE {
+        cell_background
+    } else if distance(default_background, cursor) >= MIN_DISTANCE {
+        default_background
+    } else if u32::from(cursor.r) * 299 + u32::from(cursor.g) * 587 + u32::from(cursor.b) * 114
+        > 128_000
+    {
+        Rgb { r: 0, g: 0, b: 0 }
+    } else {
+        Rgb {
+            r: 255,
+            g: 255,
+            b: 255,
+        }
+    }
+}
+
+/// Halfway between two colours (faint text: blended toward its background).
+fn mix(a: Rgb, b: Rgb) -> Rgb {
+    let avg =
+        |x: u8, y: u8| u8::try_from(u16::midpoint(u16::from(x), u16::from(y))).unwrap_or(u8::MAX);
+    Rgb {
+        r: avg(a.r, b.r),
+        g: avg(a.g, b.g),
+        b: avg(a.b, b.b),
     }
 }
 
@@ -280,7 +391,8 @@ fn place(glyph: conch_font::Glyph, span: Span, color: [f32; 4]) -> GlyphInstance
             origin[1] + (cell_height - size[1]) / 2.0,
         ];
     } else if wide {
-        position[0] = origin[0] + (span_width - size[0]) / 2.0;
+        // Whole pixels, so coverage glyphs stay sharp.
+        position[0] = origin[0] + ((span_width - size[0]) / 2.0).floor();
     }
     GlyphInstance {
         origin: position,
@@ -345,7 +457,7 @@ mod tests {
         input_with_hidden_cursor.extend_from_slice(input);
         let grid = grid(10, 3, &input_with_hidden_cursor);
         let frame = FrameBuilder::new(CELL)
-            .build(&grid, &mut glyphs, true)
+            .build(&grid, &mut glyphs, &FrameOptions::default())
             .clone();
         (frame, glyphs)
     }
@@ -403,9 +515,13 @@ mod tests {
     }
 
     #[test]
-    fn faint_text_is_half_transparent() {
+    fn faint_text_is_blended_toward_the_background() {
         let (frame, _) = frame_for(b"\x1b[2mx");
-        assert!((frame.glyphs[0].color[3] - 0.5).abs() < 1e-6);
+        let c = frame.glyphs[0].color;
+        assert!(
+            (c[0] - 0.5).abs() < 0.01 && (c[3] - 1.0).abs() < 1e-6,
+            "{c:?}"
+        );
     }
 
     #[test]
@@ -447,7 +563,7 @@ mod tests {
         let mut glyphs = GlyphCache::new(BigEmoji);
         let grid = grid(10, 3, "\x1b[?25l🙂".as_bytes());
         let frame = FrameBuilder::new(CELL)
-            .build(&grid, &mut glyphs, true)
+            .build(&grid, &mut glyphs, &FrameOptions::default())
             .clone();
         let g = frame.glyphs[0];
         assert_eq!(g.kind, GlyphInstance::COLOR);
@@ -483,8 +599,12 @@ mod tests {
     fn with_cursor(input: &[u8], blink_on: bool) -> Frame {
         let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
         let grid = grid(10, 3, input);
+        let options = FrameOptions {
+            cursor_blink_on: blink_on,
+            ..FrameOptions::default()
+        };
         FrameBuilder::new(CELL)
-            .build(&grid, &mut glyphs, blink_on)
+            .build(&grid, &mut glyphs, &options)
             .clone()
     }
 
@@ -509,6 +629,99 @@ mod tests {
     }
 
     #[test]
+    fn a_block_cursor_on_a_wide_character_covers_both_cells() {
+        for input in ["世\x1b[1G", "世\x1b[2G"] {
+            // On the character itself, and on its second (spacer) cell.
+            let frame = with_cursor(input.as_bytes(), true);
+            assert_eq!(
+                frame.rects,
+                vec![rect(0.0, 0.0, 16.0, 16.0, WHITE)],
+                "{input:?}"
+            );
+            assert_eq!(
+                frame.glyphs[0].color, BLACK,
+                "{input:?}: the character is inverted"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unfocused_window_shows_a_hollow_cursor() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"");
+        let options = FrameOptions {
+            focused: false,
+            ..FrameOptions::default()
+        };
+        let frame = FrameBuilder::new(CELL)
+            .build(&grid, &mut glyphs, &options)
+            .clone();
+        assert_eq!(frame.rects.len(), 4, "an outline: {:?}", frame.rects);
+    }
+
+    #[test]
+    fn an_explicit_cursor_colour_is_used_and_text_under_it_stays_readable() {
+        let red = with_cursor(b"a\r\x1b]12;#ff0000\x07", true);
+        assert_eq!(red.rects[0].color, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(red.glyphs[0].color, BLACK, "black on red reads fine");
+        // A black cursor on a black background: the letter under it turns white, not black.
+        let black = with_cursor(b"a\r\x1b]12;#000000\x07", true);
+        assert_eq!(black.glyphs[0].color, WHITE);
+    }
+
+    #[test]
+    fn the_origin_offsets_everything() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"\x1b[?25l\x1b[44ma");
+        let options = FrameOptions {
+            origin: [10.0, 20.0],
+            ..FrameOptions::default()
+        };
+        let frame = FrameBuilder::new(CELL)
+            .build(&grid, &mut glyphs, &options)
+            .clone();
+        assert_eq!(frame.rects[0].origin, [10.0, 20.0], "background");
+        let g = glyphs.glyph("a", FontStyle::Regular).expect("a");
+        assert_eq!(
+            frame.glyphs[0].origin,
+            [10.0 + g.left as f32, 20.0 + g.top as f32]
+        );
+    }
+
+    #[test]
+    fn decorations_stay_inside_their_cells_and_span_wide_characters() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, "\x1b[?25l\x1b[4m世".as_bytes());
+        let mut builder = FrameBuilder::new(CELL);
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        assert_eq!(
+            frame.rects,
+            vec![rect(0.0, 13.0, 16.0, 1.0, WHITE)],
+            "two cells wide"
+        );
+        // An underline position past the cell bottom is pulled back inside it.
+        builder.set_cell_metrics(CellMetrics {
+            underline_position: 15,
+            underline_thickness: 3,
+            ..CELL
+        });
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        assert_eq!(frame.rects, vec![rect(0.0, 13.0, 16.0, 3.0, WHITE)]);
+    }
+
+    #[test]
+    fn bold_italic_uses_its_own_face() {
+        let (frame, _) = frame_for(b"\x1b[1mx\x1b[0;3mx\x1b[0;1;3mx");
+        let origins: Vec<_> = frame.glyphs.iter().map(|g| g.atlas_origin).collect();
+        assert_ne!(origins[0], origins[2], "bold vs bold-italic");
+        assert_ne!(origins[1], origins[2], "italic vs bold-italic");
+    }
+
+    #[test]
     fn hidden_or_blinked_off_cursors_draw_nothing() {
         assert_eq!(with_cursor(b"\x1b[?25l", true).rects, []);
         assert_eq!(with_cursor(b"", false).rects, [], "blink phase off");
@@ -520,7 +733,7 @@ mod tests {
         glyphs.set_max_atlas_size(16);
         let grid = grid(40, 2, b"\x1b[?25labcdefghijklmnopqrstuvwxyz");
         let frame = FrameBuilder::new(CELL)
-            .build(&grid, &mut glyphs, true)
+            .build(&grid, &mut glyphs, &FrameOptions::default())
             .clone();
         assert!(frame.needs_redraw);
     }
