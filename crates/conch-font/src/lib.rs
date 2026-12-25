@@ -12,6 +12,12 @@
 //! assert!(cols > 0 && rows > 0);
 //! ```
 
+mod atlas;
+mod glyph;
+
+pub use atlas::{Atlas, AtlasFormat, AtlasRect, MAX_ATLAS_SIZE};
+pub use glyph::{Glyph, GlyphCache, GlyphSource, RasterGlyph, SyntheticSource};
+
 use std::ptr::{self, NonNull};
 
 use objc2_core_foundation::{CFRetained, CFString, CGFloat, CGSize};
