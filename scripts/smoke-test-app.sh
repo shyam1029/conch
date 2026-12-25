@@ -4,6 +4,9 @@
 #   2. its terminal window presented a frame drawn by the Rust renderer (login shell, render
 #      thread, CoreText, Metal into the window's CAMetalLayer).
 #
+# Needs a logged-in GUI session (a window server): without one no window appears, so no frame is
+# presented and the test fails. CI's macOS runners have one.
+#
 # Usage: scripts/smoke-test-app.sh [path/to/Conch.app]   (default: app/build/Debug/Conch.app)
 set -euo pipefail
 
@@ -12,7 +15,9 @@ BIN="${APP}/Contents/MacOS/Conch"
 [[ -x "${BIN}" ]] || { echo "error: ${BIN} not found; build the app first" >&2; exit 1; }
 
 OUT="$(mktemp)"
-trap 'rm -f "${OUT}"' EXIT
+PID=""
+# Also stops the app (and its shell) if the script is interrupted.
+trap '[[ -n "${PID}" ]] && kill "${PID}" 2>/dev/null || true; rm -f "${OUT}"' EXIT
 
 "${BIN}" >"${OUT}" 2>&1 &
 PID=$!

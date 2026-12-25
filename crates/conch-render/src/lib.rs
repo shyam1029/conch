@@ -35,5 +35,5 @@ pub use image::Image;
 pub use surface::{ImageHandle, ImageSurface, LayerSurface};
 pub use thread::{
     FontFactory, RenderConfig, RenderMsg, RenderReceiver, RenderSender, RenderThread, Surface,
-    render_channel,
+    clamp_size, grid_for, padding_px, render_channel, sane_scale,
 };

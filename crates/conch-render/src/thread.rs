@@ -27,6 +27,56 @@ use crate::grid::CellGrid;
 const RETRY_AFTER: Duration = Duration::from_millis(16);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// A view size made usable: each side 1 to [`MAX_IMAGE_SIDE`] pixels (Metal's drawable limit,
+/// which also bounds the grid's memory).
+pub fn clamp_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(1, MAX_IMAGE_SIDE),
+        height.clamp(1, MAX_IMAGE_SIDE),
+    )
+}
+
+/// A scale factor made usable: non-finite or non-positive becomes 1, and at most 16.
+pub fn sane_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.min(16.0)
+    } else {
+        1.0
+    }
+}
+
+/// Padding of `padding_pt` points at `scale`, in whole pixels (0 to 10 000).
+pub fn padding_px(padding_pt: f64, scale: f64) -> u32 {
+    let px = (padding_pt.max(0.0) * sane_scale(scale)).round();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=10_000 first"
+    )]
+    let px = px.clamp(0.0, 10_000.0) as u32;
+    px
+}
+
+/// The terminal grid for a view of `width` × `height` pixels at `scale`, with `padding_pt`
+/// points of padding on each side: what the render thread reports after a resize. Starting a
+/// session at this size avoids an immediate resize.
+pub fn grid_for(
+    width: u32,
+    height: u32,
+    scale: f64,
+    padding_pt: f64,
+    cell: &CellMetrics,
+) -> GridSize {
+    let (width, height) = clamp_size(width, height);
+    let padding = padding_px(padding_pt, scale);
+    let (cols, rows) = grid_size(
+        width.saturating_sub(2 * padding),
+        height.saturating_sub(2 * padding),
+        cell,
+    );
+    GridSize { cols, rows }
+}
+
 /// Where frames are drawn: a window's `CAMetalLayer`, an offscreen image, or a test recorder.
 /// Used only on the render thread.
 pub trait Surface: Send + 'static {
@@ -356,16 +406,8 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
     }
 
     fn resize(&mut self, width: u32, height: u32, scale: f64) {
-        // Metal can't make drawables larger than this; it also bounds the grid's memory.
-        let (width, height) = (
-            width.clamp(1, MAX_IMAGE_SIDE),
-            height.clamp(1, MAX_IMAGE_SIDE),
-        );
-        let scale = if scale.is_finite() && scale > 0.0 {
-            scale.min(16.0)
-        } else {
-            1.0
-        };
+        let (width, height) = clamp_size(width, height);
+        let scale = sane_scale(scale);
         if self.scale != Some(scale) || self.glyphs.is_none() {
             let (source, cell) = (self.config.fonts)(scale);
             self.glyphs = Some(GlyphCache::new(source));
@@ -379,17 +421,12 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             .builder
             .as_ref()
             .map_or_default(FrameBuilder::cell_metrics);
-        let padding = self.padding_px();
-        let (cols, rows) = grid_size(
-            width.saturating_sub(2 * padding),
-            height.saturating_sub(2 * padding),
-            &cell,
-        );
+        let grid = grid_for(width, height, scale, self.config.padding_pt, &cell);
         if self.surface_size != Some((width, height)) {
             self.config.surface.resize(width, height);
             self.surface_size = Some((width, height));
         }
-        let report = (GridSize { cols, rows }, cell);
+        let report = (grid, cell);
         if self.reported != Some(report) {
             (self.config.on_grid_size)(report.0, report.1);
             self.reported = Some(report);
@@ -399,15 +436,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
     }
 
     fn padding_px(&self) -> u32 {
-        let px = (self.config.padding_pt.max(0.0) * self.scale.unwrap_or(1.0)).round();
-        // Clamped to a sane range before converting.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped to 0..=10_000 first"
-        )]
-        let px = px.clamp(0.0, 10_000.0) as u32;
-        px
+        padding_px(self.config.padding_pt, self.scale.unwrap_or(1.0))
     }
 
     /// The cursor blinks only when it's set to, visible, and the window is focused and shown.

@@ -196,6 +196,7 @@
 				);
 				MARKETING_VERSION = 0.0.0;
 				OTHER_LDFLAGS = (
+					"$(inherited)",
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
 					"-liconv",
 					"-framework",
@@ -233,6 +234,7 @@
 				);
 				MARKETING_VERSION = 0.0.0;
 				OTHER_LDFLAGS = (
+					"$(inherited)",
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
 					"-liconv",
 					"-framework",

@@ -50,6 +50,8 @@ fn a_surface_runs_a_program_presents_frames_and_reports_its_exit() {
         "a frame was presented"
     );
     assert!(surface.is_rendering());
+    assert!(eventually(|| surface.columns() > 0), "grid size reported");
+    assert_eq!(surface.poll_exit_code(), None, "still running");
     let (cols, rows) = (surface.columns(), surface.rows());
     assert!(cols > 10 && rows > 5, "grid {cols}x{rows}");
 
@@ -92,5 +94,45 @@ fn a_program_that_cannot_start_is_reported() {
         Command::new("/nonexistent/conch-test-shell"),
     );
     let error = surface.start_error().expect("an error");
-    assert!(error.contains("start"), "{error}");
+    assert!(error.starts_with("can't start the shell"), "{error}");
+}
+
+#[test]
+fn a_failed_surface_ignores_calls() {
+    // SAFETY: 0 is explicitly allowed (no pointer is dereferenced).
+    let mut surface = unsafe { TerminalSurface::from_layer_pointer(0, 800, 480, 2.0) };
+    surface.resize(0, 0, f64::NAN);
+    surface.set_visible(false);
+    surface.set_focused(true);
+    assert_eq!(surface.poll_exit_code(), None);
+    assert_eq!((surface.columns(), surface.rows()), (0, 0));
+}
+
+#[test]
+fn a_program_killed_by_a_signal_reports_128_plus_the_signal() {
+    if !has_gpu() {
+        return;
+    }
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("kill -9 $$"));
+    assert!(
+        eventually(|| surface.poll_exit_code() == Some(137)),
+        "SIGKILL is 9: 128 + 9"
+    );
+}
+
+#[test]
+fn dropping_a_running_surface_is_quick() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 100"));
+    assert!(eventually(|| surface.frames_presented() > 0));
+    let started = Instant::now();
+    drop(surface);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
 }

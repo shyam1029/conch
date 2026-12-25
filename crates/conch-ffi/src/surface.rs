@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use conch_core::{Event, Session};
-use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource, grid_size};
+use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
-    RenderThread, Surface, render_channel,
+    RenderThread, Surface, grid_for, render_channel, sane_scale,
 };
-use conch_vt::GridSize;
+use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
 
@@ -55,8 +55,10 @@ impl Surface for CountingSurface {
     }
 }
 
-/// A running terminal. Fields drop in order: the render thread stops before the session.
+/// A running terminal.
 struct Running {
+    // Order matters: fields drop in order, so the render thread stops before the session (which
+    // ends the shell).
     render: RenderThread,
     sender: RenderSender,
     session: Session,
@@ -94,6 +96,14 @@ impl TerminalSurface {
         height_px: u32,
         scale: f64,
     ) -> Self {
+        if layer_ptr == 0 {
+            return Self::failed("no layer to draw into".to_owned());
+        }
+        // The layer is configured here, and its owner relies on that happening on the main
+        // thread (see `LayerSurface`): checked rather than assumed.
+        if MainThreadMarker::new().is_none() {
+            return Self::failed("the terminal must be created on the main thread".to_owned());
+        }
         // SAFETY: by this function's contract the address is 0 (`retain` then returns `None`)
         // or a live `CAMetalLayer`; `retain` takes a +1 reference, so the layer stays alive as
         // long as the surface needs it, whatever its owner does afterwards.
@@ -159,6 +169,8 @@ impl TerminalSurface {
             match event {
                 Event::Exited(status) => running.exit_code = Some(exit_code(status)),
                 Event::Error(err) => eprintln!("conch: terminal error: {err}"),
+                // `Output` is drawn by the render thread already. `Event` is non-exhaustive: new
+                // kinds are handled when they're added.
                 _ => {}
             }
         }
@@ -216,23 +228,15 @@ fn start(
         stats: Arc::clone(stats),
     };
 
-    // The session starts at the size the view will have, so the shell doesn't get an immediate
-    // resize; the render thread reports the exact size after its first resize anyway.
-    let (_, cell) = fonts(sane_scale(scale));
-    let padding = padding_px(scale);
-    let (cols, rows) = grid_size(
-        width_px.saturating_sub(2 * padding),
-        height_px.saturating_sub(2 * padding),
-        &cell,
-    );
+    // The session starts at the grid the render thread will report (same rules: `grid_for`), so
+    // its first report doesn't change the shell's size.
+    let cell = FontSet::new(FONT_FAMILY, FONT_POINTS * sane_scale(scale)).metrics();
+    let grid = grid_for(width_px, height_px, scale, PADDING_POINTS, &cell);
 
     let (sender, receiver) = render_channel();
-    let (session, give_back) = Session::spawn_with_renderer(
-        command,
-        GridSize { cols, rows },
-        Box::new(sender.frame_sink()),
-    )
-    .map_err(|err| format!("can't start the shell: {err}"))?;
+    let (session, give_back) =
+        Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
+            .map_err(|err| format!("can't start the shell: {err}"))?;
     let resizer = session.resizer();
     let grid_stats = Arc::clone(stats);
     let render = RenderThread::spawn(
@@ -264,26 +268,6 @@ fn start(
         session,
         exit_code: None,
     })
-}
-
-/// The render thread's scale rule (non-finite or non-positive → 1, at most 16).
-fn sane_scale(scale: f64) -> f64 {
-    if scale.is_finite() && scale > 0.0 {
-        scale.min(16.0)
-    } else {
-        1.0
-    }
-}
-
-/// Padding in pixels, as the render thread computes it.
-fn padding_px(scale: f64) -> u32 {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a small positive number: 4 pt × at most 16"
-    )]
-    let px = (PADDING_POINTS * sane_scale(scale)).round() as u32;
-    px
 }
 
 /// The shell convention: the exit code, or 128 + the signal number.

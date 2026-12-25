@@ -166,6 +166,11 @@ fn a_resize_reports_the_grid_size_and_sizes_the_surface() {
             rows: 30
         }
     );
+    assert_eq!(
+        grid,
+        conch_render::grid_for(800, 480, 2.0, 0.0, &CELL),
+        "same rule as grid_for"
+    );
     assert_eq!(cell, CELL);
     h.thread.flush();
     assert_eq!(h.recording.lock().expect("lock").sizes, vec![(800, 480)]);
