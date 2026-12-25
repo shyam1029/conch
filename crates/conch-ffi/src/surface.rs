@@ -13,7 +13,7 @@ use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
     RenderThread, Surface, grid_for, render_channel, sane_scale,
 };
-use conch_vt::{Key, KeyAction, KeyEvent, Mods};
+use conch_vt::{Key, KeyAction, KeyEvent, Mods, is_text_char};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -56,10 +56,10 @@ impl Surface for CountingSurface {
         if drawn {
             self.stats.frames_presented.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(cell) = frame.cursor_cell {
-            for (slot, value) in self.stats.cursor_cell.iter().zip(cell) {
-                slot.store(value.to_bits(), Ordering::Relaxed);
-            }
+        // No cursor on screen: zero, rather than keeping a position that no longer applies.
+        let cell = frame.cursor_cell.unwrap_or_default();
+        for (slot, value) in self.stats.cursor_cell.iter().zip(cell) {
+            slot.store(value.to_bits(), Ordering::Relaxed);
         }
         Ok(drawn)
     }
@@ -205,8 +205,9 @@ impl TerminalSurface {
         let Ok(running) = &self.running else { return };
         let mods = Mods::from_macos_flags(modifier_flags);
         // When a key produced printable text, the layout used Shift and Option to make it ("A",
-        // "∫"); the encoder must not apply them again.
-        let printable = !text.is_empty() && !text.chars().any(char::is_control);
+        // "∫"); the encoder must not apply them again. Arrows and F-keys report private-use
+        // characters, which aren't text (the encoder's own rule, `is_text_char`).
+        let printable = !text.is_empty() && text.chars().all(is_text_char);
         let consumed_mods = if printable {
             mods.intersection(Mods::SHIFT | Mods::ALT)
         } else {
@@ -222,18 +223,34 @@ impl TerminalSurface {
             mods,
             consumed_mods,
             text,
-            unshifted: char::from_u32(unshifted).filter(|&c| c != '\0'),
+            unshifted: char::from_u32(unshifted).filter(|&c| is_text_char(c)),
             composing,
         };
         // Fails only once the session has stopped.
         let _ = running.session.send_key(event);
     }
 
-    /// Text inserted without a key press: an input method committing its composition outside a
-    /// key event, the emoji picker, dictation. Sent to the program as typed text.
+    /// Text inserted without a key press: an input method committing its composition, the
+    /// emoji picker, dictation. Sent to the program as typed text. Only text gets through: a
+    /// newline becomes Return, a tab stays, and every other control character (ESC, C1, DEL…)
+    /// is dropped, so whatever drives the input system can't inject escape sequences.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the swift-bridge binding passes an owned String"
+    )]
     pub fn insert_text(&self, text: String) {
-        if let Ok(running) = &self.running {
-            let _ = running.session.write_input(text.into_bytes());
+        let Ok(running) = &self.running else { return };
+        let typed: String = text
+            .chars()
+            .filter_map(|c| match c {
+                '\n' | '\r' => Some('\r'),
+                '\t' => Some('\t'),
+                c if is_text_char(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        if !typed.is_empty() {
+            let _ = running.session.write_input(typed.into_bytes());
         }
     }
 
@@ -243,7 +260,9 @@ impl TerminalSurface {
     }
 
     /// Where the cursor's cell was in the last frame, in pixels from the view's top-left (zero
-    /// before the first frame): the input method's candidate window goes there.
+    /// before the first frame or with no cursor on screen): the input method's candidate window
+    /// goes there. The four values are read separately, so right after a resize they may mix two
+    /// frames; the next frame corrects them.
     pub fn cursor_rect(&self) -> CursorRect {
         let [x, y, width, height] = self
             .stats

@@ -32,6 +32,8 @@ final class TerminalView: NSView {
     /// The input method's composition text (dead key, Japanese input…), shown by Rust at the
     /// cursor.
     private var markedText = ""
+    /// Keys whose press was sent to the program, so only those get a release.
+    private var keysDown: Set<UInt16> = []
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -127,10 +129,11 @@ final class TerminalView: NSView {
             NotificationCenter.default.removeObserver(observer)
         }
         observers = []
+        cancelComposition()
         surface = nil
         lastSize = nil
-        markedText = ""
         keyText = nil
+        keysDown = []
     }
 
     /// Stops the terminal for good: no later resize starts another one.
@@ -166,7 +169,11 @@ final class TerminalView: NSView {
         // right away (SwiftUI may keep it): stop the shell when it closes.
         watch(NSWindow.willCloseNotification) { $0.end() }
         watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
-        watch(NSWindow.didResignKeyNotification) { $0.surface?.setFocused(false) }
+        watch(NSWindow.didResignKeyNotification) { view in
+            view.cancelComposition()
+            view.keysDown = []
+            view.surface?.setFocused(false)
+        }
         watch(NSWindow.didChangeOcclusionStateNotification) { $0.syncVisibility() }
     }
 
@@ -237,6 +244,11 @@ extension TerminalView {
             super.keyDown(with: event)
             return
         }
+        // ⌘ combinations are app shortcuts. One no menu handled shouldn't type its letter into
+        // the shell. (Forwarding them for the kitty keyboard protocol can come later.)
+        if event.modifierFlags.contains(.command) {
+            return
+        }
         // The input method sees every key first: it may insert text, start or update a
         // composition (dead keys, Japanese input…), or leave the key alone.
         let wasComposing = hasMarkedText()
@@ -267,8 +279,9 @@ extension TerminalView {
             super.keyUp(with: event)
             return
         }
-        // Releases matter only to programs using the kitty keyboard protocol; Rust decides.
-        if !hasMarkedText() {
+        // Releases matter only to programs using the kitty keyboard protocol; Rust decides. Only
+        // keys whose press was sent get one (not keys the input method used).
+        if keysDown.remove(event.keyCode) != nil {
             send(event, action: 2, text: "")
         }
     }
@@ -289,11 +302,29 @@ extension TerminalView {
     }
 
     /// Commands the input system derives from keys (moveLeft:, insertNewline:…) aren't used:
-    /// the key itself is sent to the program. Overridden so AppKit doesn't beep.
-    override func doCommand(by selector: Selector) {}
+    /// the key itself is sent to the program. Overridden so AppKit doesn't beep. One exception:
+    /// an input method cancelling with Escape while still composing.
+    override func doCommand(by selector: Selector) {
+        if selector == #selector(cancelOperation(_:)) && hasMarkedText() {
+            cancelComposition()
+        }
+    }
+
+    /// Losing keyboard focus ends any composition (cancelled, as Terminal.app does).
+    override func resignFirstResponder() -> Bool {
+        cancelComposition()
+        keysDown = []
+        return super.resignFirstResponder()
+    }
 
     private func send(_ event: NSEvent, action: UInt8, text: String) {
-        let unshifted = event.charactersIgnoringModifiers?.unicodeScalars.first?.value ?? 0
+        // The key's character on the current layout without any modifiers ("a" for Shift+A,
+        // "1" for Shift+1), which the kitty protocol and Option-as-Alt need.
+        let unshifted =
+            event.characters(byApplyingModifiers: [])?.unicodeScalars.first?.value ?? 0
+        if action != 2 {
+            keysDown.insert(event.keyCode)
+        }
         surface?.keyEvent(
             action, event.keyCode, UInt64(event.modifierFlags.rawValue), text, unshifted, false)
     }
@@ -328,8 +359,18 @@ extension TerminalView: @preconcurrency NSTextInputClient {
         surface?.setPreedit("")
     }
 
+    /// Ends a composition without committing it: tells the input method too (it would otherwise
+    /// keep composing into a view that no longer shows it).
+    func cancelComposition() {
+        guard hasMarkedText() else { return }
+        inputContext?.discardMarkedText()
+        unmarkText()
+    }
+
+    /// The insertion point: the end of the composition while composing, else the start (there's
+    /// no document to select in).
     func selectedRange() -> NSRange {
-        NSRange(location: NSNotFound, length: 0)
+        NSRange(location: (markedText as NSString).length, length: 0)
     }
 
     func markedRange() -> NSRange {
@@ -355,7 +396,12 @@ extension TerminalView: @preconcurrency NSTextInputClient {
     /// Where the input method puts its candidate window: under the cursor's cell, in screen
     /// coordinates.
     func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
-        guard let surface, let window else { return .zero }
+        actualRange?.pointee = range
+        guard let window else { return .zero }
+        guard let surface else {
+            // Not running: the view's bottom-left corner rather than the screen's.
+            return window.convertToScreen(convert(NSRect(origin: .zero, size: .zero), to: nil))
+        }
         let pixels = surface.cursorRect()
         let scale = window.backingScaleFactor
         // Rust measures in pixels from the top-left; the view's points start at the bottom-left.

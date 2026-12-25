@@ -84,6 +84,10 @@ pub struct Terminal {
     /// resets it when dropped; `Arc` identity also tells a render state which terminal it
     /// belongs to.
     render_state_out: Arc<AtomicBool>,
+    /// Grapheme clustering (mode 2027) is this terminal's default: turned back on after resets.
+    grapheme_clustering: bool,
+    /// The last byte written was ESC, so a following `c` completes a reset (RIS).
+    after_esc: bool,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
@@ -131,6 +135,8 @@ impl Terminal {
             raw,
             callbacks,
             render_state_out: Arc::new(AtomicBool::new(false)),
+            grapheme_clustering: false,
+            after_esc: false,
         };
         terminal.install_callbacks()?;
         Ok(terminal)
@@ -140,8 +146,12 @@ impl Terminal {
     /// sequences, skin tones and emoji variation selectors take the cells the user sees (one
     /// wide character, not one cell per codepoint). Ghostty's default; programs can still turn it
     /// off. [`crate::unicode::graphemes`] measures text the same way.
+    ///
+    /// It stays the default: a reset (`ESC c` from a program, as `reset` sends, or
+    /// [`reset`](Self::reset)) turns it back on, the way Ghostty restores its configured default.
     pub fn enable_grapheme_clustering(&mut self) {
-        self.write(b"\x1b[?2027h");
+        self.grapheme_clustering = true;
+        self.write_raw(b"\x1b[?2027h");
     }
 
     /// Feeds bytes to the terminal, exactly as a program wrote them to the pseudo-terminal.
@@ -152,6 +162,29 @@ impl Terminal {
     ///
     /// If the bytes contain queries, their replies are collected for [`Terminal::take_replies`].
     pub fn write(&mut self, bytes: &[u8]) {
+        if !self.grapheme_clustering || bytes.is_empty() {
+            self.write_raw(bytes);
+            return;
+        }
+        // Split the input right after each reset (`ESC c`, including one whose ESC ended the
+        // previous write) and turn clustering back on there, so text after it is laid out with
+        // it. (ESC never occurs inside UTF-8 sequences, so the byte pair can't be part of text.)
+        let mut rest = bytes;
+        if self.after_esc && rest[0] == b'c' {
+            self.write_raw(&rest[..1]);
+            self.write_raw(b"\x1b[?2027h");
+            rest = &rest[1..];
+        }
+        while let Some(at) = rest.windows(2).position(|pair| pair == b"\x1bc") {
+            self.write_raw(&rest[..at + 2]);
+            self.write_raw(b"\x1b[?2027h");
+            rest = &rest[at + 2..];
+        }
+        self.write_raw(rest);
+        self.after_esc = bytes.last() == Some(&0x1b);
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) {
         // SAFETY: `self.raw` is a live handle (created in `new`, freed only in `drop`), and
         // `&mut self` guarantees no other call on it is running. `bytes` is valid for reads of
         // `bytes.len()` bytes for the whole call, which processes the bytes before returning. The
@@ -244,6 +277,10 @@ impl Terminal {
     pub fn reset(&mut self) {
         // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe { sys::ghostty_terminal_reset(self.raw.as_ptr()) }
+        self.after_esc = false;
+        if self.grapheme_clustering {
+            self.write_raw(b"\x1b[?2027h");
+        }
     }
 
     /// The current size in cells.
@@ -636,5 +673,54 @@ mod tests {
         let text = terminal.screen_text().expect("text");
         assert!(text.starts_with("👩‍💻|"), "{text:?}");
         assert_eq!(terminal.cursor().x, 3, "two cells for the emoji, one for |");
+    }
+
+    #[test]
+    fn grapheme_clustering_survives_resets() {
+        // A program's RIS (`ESC c`, sent by `reset`), even split across writes, and `reset()`.
+        for split in [false, true] {
+            let mut terminal = Terminal::new(20, 2).expect("terminal");
+            terminal.enable_grapheme_clustering();
+            if split {
+                terminal.write(b"\x1b");
+                terminal.write(b"c");
+            } else {
+                terminal.write(b"\x1bc");
+            }
+            terminal.write("\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+            assert_eq!(
+                terminal.cursor().x,
+                3,
+                "split={split}: still clustered after RIS"
+            );
+        }
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.reset();
+        terminal.write("\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3, "still clustered after reset()");
+    }
+
+    #[test]
+    fn a_terminal_without_clustering_keeps_the_default_after_ris() {
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.write("\x1bc\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert!(
+            terminal.cursor().x > 3,
+            "one cell per codepoint without mode 2027"
+        );
+    }
+
+    #[test]
+    fn text_after_a_reset_in_the_same_write_is_clustered() {
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.write("\x1bc\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3);
+        // An empty write between ESC and c doesn't lose the pending ESC.
+        terminal.write(b"\x1b");
+        terminal.write(b"");
+        terminal.write("c\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3);
     }
 }

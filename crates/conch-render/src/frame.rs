@@ -91,6 +91,10 @@ impl Default for FrameOptions {
     }
 }
 
+/// The most composition text kept (see [`FrameBuilder::set_preedit`]): more than a row of the
+/// widest terminal can show, so nothing visible is lost.
+pub const MAX_PREEDIT_CHARS: usize = 1024;
+
 /// Builds frames, reusing its buffers between them.
 #[derive(Debug)]
 pub struct FrameBuilder {
@@ -132,8 +136,16 @@ impl FrameBuilder {
 
     /// Sets the input method's composition text (`None` or empty when not composing). It's drawn
     /// at the cursor, underlined, over whatever is there, and the cursor itself is hidden.
+    ///
+    /// Control characters are dropped, and only the first [`MAX_PREEDIT_CHARS`] characters are
+    /// kept (more never fits on a row; the input method's text is unbounded).
     pub fn set_preedit(&mut self, text: Option<String>) {
-        self.preedit = text.unwrap_or_default();
+        self.preedit = text
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_PREEDIT_CHARS)
+            .collect();
     }
 
     /// Builds the frame for `grid`. Starts a new glyph-cache frame (see
@@ -425,7 +437,7 @@ fn layout_preedit(text: &str, x: u16, y: u16, cols: u16) -> PreeditLayout {
     for (grapheme, width) in conch_vt::unicode::graphemes(text) {
         // A zero-width cluster (a lone combining mark) still needs a cell to be seen.
         let cells = u16::from(width.max(1));
-        if column + cells > cols {
+        if u32::from(column) + u32::from(cells) > u32::from(cols) {
             break;
         }
         clusters.push((grapheme.to_owned(), column, cells));
@@ -978,5 +990,15 @@ mod tests {
             Some([0.0, 0.0, 16.0, 16.0]),
             "two cells on a wide character"
         );
+    }
+
+    #[test]
+    fn preedit_is_capped_and_stripped_of_control_characters() {
+        let long = "x".repeat(100_000);
+        let frame = with_preedit(b"", &long);
+        assert_eq!(frame.glyphs.len(), 10, "one row's worth at most");
+        // Without stripping, ESC and the newline would take cells of their own.
+        let frame = with_preedit(b"", "a\u{1b}b\nc");
+        assert_eq!(frame.rects[0].size[0], 24.0, "three cells: a, b, c");
     }
 }

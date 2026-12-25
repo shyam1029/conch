@@ -569,12 +569,17 @@ fn action(action: KeyAction) -> sys::GhosttyKeyAction {
 /// key text: for those keys it encodes from the physical key instead. C1 controls are dropped too,
 /// since some programs treat them as escape sequences.
 fn sendable_text(text: &str) -> &str {
-    let unsendable = |c: char| c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c);
-    if text.chars().any(unsendable) {
-        ""
-    } else {
+    if text.chars().all(is_text_char) {
         text
+    } else {
+        ""
     }
+}
+
+/// Whether `c` can be sent as typed text: not a control character (C0, DEL, C1) and not one of
+/// macOS's private-use function-key characters (U+F700–U+F8FF, what arrows and F-keys report).
+pub fn is_text_char(c: char) -> bool {
+    !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(&c)
 }
 
 /// Setter results: they fail only for a NULL handle or an out-of-range value, neither possible
@@ -819,5 +824,21 @@ mod tests {
     fn key_encoder_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<KeyEncoder>();
+    }
+
+    #[test]
+    fn mods_combine_and_intersect() {
+        let both = Mods::SHIFT | Mods::ALT;
+        assert!(both.contains(Mods::SHIFT) && both.contains(Mods::ALT));
+        assert_eq!(both.intersection(Mods::SHIFT | Mods::CTRL), Mods::SHIFT);
+        assert!(both.intersection(Mods::CTRL).is_empty());
+    }
+
+    #[test]
+    fn text_characters_exclude_controls_and_function_key_characters() {
+        assert!(is_text_char('a') && is_text_char('\u{65e5}') && is_text_char('\u{1f600}'));
+        for c in ['\u{1b}', '\r', '\u{7f}', '\u{9b}', '\u{f702}', '\u{f8ff}'] {
+            assert!(!is_text_char(c), "{c:?}");
+        }
     }
 }

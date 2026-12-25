@@ -8,6 +8,10 @@ struct ConchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     init() {
+        // Holding a key repeats it, as terminals expect, instead of opening the accent picker
+        // (which would also let the repeats through). Terminal.app and Ghostty do the same.
+        UserDefaults.standard.register(defaults: ["ApplePressAndHoldEnabled": false])
+
         // Written to stdout on launch, so the bridge can be checked from the command line
         // (scripts/smoke-test-app.sh). FileHandle writes are unbuffered, so the line appears
         // even if the app is stopped right after.

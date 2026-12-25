@@ -223,3 +223,59 @@ fn the_cursor_rect_is_reported_in_pixels() {
         rect.height
     );
 }
+
+const KEY_LEFT: u16 = 0x7B;
+/// `NSEvent.ModifierFlags.option`.
+const OPTION: u64 = 1 << 19;
+
+#[test]
+fn option_arrow_keeps_its_modifier() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("stty raw -echo; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+    );
+    assert!(eventually(|| surface.frames_presented() > 0));
+    std::thread::sleep(Duration::from_millis(300)); // stty has run
+    // Arrow keys report a private-use character as their text: it isn't typed text, so Option
+    // isn't "used up" by the layout and reaches the program (word-jump in shells).
+    surface.key_event(
+        PRESS,
+        KEY_LEFT,
+        OPTION,
+        "\u{F702}".to_owned(),
+        0xF702,
+        false,
+    );
+    assert!(
+        screen_shows(&surface, "1b 5b 31 3b 33 44"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn inserted_text_cannot_carry_control_characters() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    // ESC, CSI (C1) and other controls are dropped; a newline becomes Return.
+    surface.insert_text("a\u{1b}[31m\u{9b}b\u{7}\n".to_owned());
+    assert!(
+        screen_shows(&surface, "got:[a[31mb]"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
