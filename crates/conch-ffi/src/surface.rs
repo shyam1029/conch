@@ -7,13 +7,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use conch_core::{Event, Session};
+use conch_core::{Event, ScrollAccumulator, ScrollEvent, Session};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
-    RenderThread, Surface, grid_for, render_channel, sane_scale,
+    RenderThread, Surface, grid_for, padding_px, render_channel, sane_scale,
 };
-use conch_vt::{Key, KeyAction, KeyEvent, Mods, is_text_char};
+use conch_vt::{
+    Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent, MouseGeometry,
+    is_text_char,
+};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
@@ -34,6 +37,30 @@ struct Stats {
     rows: AtomicU16,
     /// The cursor cell's `[x, y, width, height]` in pixels (as `f32` bits) in the last frame.
     cursor_cell: [AtomicU32; 4],
+    /// The drawable's size in pixels (set by the render thread on resize).
+    drawable: [AtomicU32; 2],
+    /// One cell's size in pixels (set when the grid size is reported).
+    cell: [AtomicU32; 2],
+    /// The backing scale factor last sent (`f64` bits; 0 before the first resize).
+    scale: AtomicU64,
+}
+
+impl Stats {
+    /// The geometry mouse positions are interpreted with.
+    fn geometry(&self) -> MouseGeometry {
+        let load = |slot: &AtomicU32| slot.load(Ordering::Relaxed);
+        MouseGeometry {
+            width: load(&self.drawable[0]),
+            height: load(&self.drawable[1]),
+            cell_width: load(&self.cell[0]),
+            cell_height: load(&self.cell[1]),
+            padding: padding_px(PADDING_POINTS, self.scale()),
+        }
+    }
+
+    fn scale(&self) -> f64 {
+        sane_scale(f64::from_bits(self.scale.load(Ordering::Relaxed)))
+    }
 }
 
 /// A [`LayerSurface`] that counts presented frames (for the app's smoke test and diagnostics).
@@ -44,6 +71,8 @@ struct CountingSurface {
 
 impl Surface for CountingSurface {
     fn resize(&mut self, width: u32, height: u32) {
+        self.stats.drawable[0].store(width, Ordering::Relaxed);
+        self.stats.drawable[1].store(height, Ordering::Relaxed);
         self.inner.resize(width, height);
     }
 
@@ -73,6 +102,7 @@ struct Running {
     sender: RenderSender,
     session: Session,
     exit_code: Option<i32>,
+    scroll: ScrollAccumulator,
 }
 
 /// One terminal drawn into a view's `CAMetalLayer`.
@@ -153,6 +183,7 @@ impl TerminalSurface {
 
     /// The view's new size in pixels and backing scale factor.
     pub fn resize(&self, width_px: u32, height_px: u32, scale: f64) {
+        self.stats.scale.store(scale.to_bits(), Ordering::Relaxed);
         self.send(RenderMsg::Resize {
             width: width_px,
             height: height_px,
@@ -277,6 +308,61 @@ impl TerminalSurface {
         }
     }
 
+    /// A mouse event from the view: `action` 0 press, 1 release, 2 motion; `button` 0 none,
+    /// 1 left, 2 right, 3 middle; `modifier_flags` is `NSEvent.modifierFlags.rawValue`; the
+    /// position is in pixels from the view's top-left. Sent to the program only if it tracks
+    /// the mouse (selection, for programs that don't, comes with M1 T13).
+    pub fn mouse_event(&self, action: u8, button: u8, modifier_flags: u64, x_px: f64, y_px: f64) {
+        let Ok(running) = &self.running else { return };
+        let event = MouseEvent {
+            action: match action {
+                1 => MouseAction::Release,
+                2 => MouseAction::Motion,
+                _ => MouseAction::Press,
+            },
+            button: match button {
+                1 => Some(MouseButton::Left),
+                2 => Some(MouseButton::Right),
+                3 => Some(MouseButton::Middle),
+                _ => None,
+            },
+            mods: Mods::from_macos_flags(modifier_flags),
+            x: pixel(x_px),
+            y: pixel(y_px),
+        };
+        let _ = running.session.send_mouse(event, self.stats.geometry());
+    }
+
+    /// A scroll wheel or trackpad event: `delta_y` is `NSEvent.scrollingDeltaY`, `precise` is
+    /// `hasPreciseScrollingDeltas`, the position is in pixels from the view's top-left. Added up
+    /// into whole lines, then sent where the program expects scrolling (see
+    /// `conch_core::Session::scroll`).
+    pub fn scroll(
+        &mut self,
+        delta_y: f64,
+        precise: bool,
+        modifier_flags: u64,
+        x_px: f64,
+        y_px: f64,
+    ) {
+        let geometry = self.stats.geometry();
+        let cell_height_points = f64::from(geometry.cell_height.max(1)) / self.stats.scale();
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        let lines = running.scroll.add(delta_y, precise, cell_height_points);
+        if lines == 0 {
+            return;
+        }
+        let event = ScrollEvent {
+            lines,
+            x: pixel(x_px),
+            y: pixel(y_px),
+            mods: Mods::from_macos_flags(modifier_flags),
+        };
+        let _ = running.session.scroll(event, geometry);
+    }
+
     /// The visible screen as text (tests and diagnostics), or `None` if the terminal isn't
     /// running.
     pub fn screen_text(&self) -> Option<String> {
@@ -343,6 +429,7 @@ fn start(
     let (session, give_back) =
         Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
             .map_err(|err| format!("can't start the shell: {err}"))?;
+    stats.scale.store(scale.to_bits(), Ordering::Relaxed);
     let resizer = session.resizer();
     let grid_stats = Arc::clone(stats);
     let render = RenderThread::spawn(
@@ -352,9 +439,11 @@ fn start(
             surface,
             fonts: Box::new(fonts),
             give_back: Box::new(move |state| give_back.give_back(state)),
-            on_grid_size: Box::new(move |grid, _cell| {
+            on_grid_size: Box::new(move |grid, cell| {
                 grid_stats.columns.store(grid.cols, Ordering::Relaxed);
                 grid_stats.rows.store(grid.rows, Ordering::Relaxed);
+                grid_stats.cell[0].store(cell.width, Ordering::Relaxed);
+                grid_stats.cell[1].store(cell.height, Ordering::Relaxed);
                 // Fails only once the session has stopped; nothing to resize then.
                 let _ = resizer.resize(grid);
             }),
@@ -373,7 +462,22 @@ fn start(
         sender,
         session,
         exit_code: None,
+        scroll: ScrollAccumulator::default(),
     })
+}
+
+/// A position from the view as `f32`; anything not finite becomes 0.
+fn pixel(value: f64) -> f32 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "view positions are far inside the f32 range; clamped anyway"
+    )]
+    let value = if value.is_finite() {
+        value.clamp(-1e6, 1e6) as f32
+    } else {
+        0.0
+    };
+    value
 }
 
 /// The shell convention: the exit code, or 128 + the signal number.

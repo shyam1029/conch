@@ -28,6 +28,28 @@ pub struct CursorPosition {
     pub y: u16,
 }
 
+/// Where to move the viewport (see [`Terminal::scroll_viewport`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTo {
+    /// The oldest scrollback line.
+    Top,
+    /// The live screen.
+    Bottom,
+    /// By this many rows: negative up (older), positive down.
+    Delta(isize),
+}
+
+/// The viewport's place in the scrollable area (scrollback plus screen), in rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrollbar {
+    /// Rows in the whole area.
+    pub total: u64,
+    /// The first visible row.
+    pub offset: u64,
+    /// Visible rows.
+    pub len: u64,
+}
+
 /// A libghostty-vt terminal: it parses a stream of VT bytes (text and escape sequences, as a
 /// shell or program writes them) and keeps the resulting screen state.
 ///
@@ -281,6 +303,87 @@ impl Terminal {
         if self.grapheme_clustering {
             self.write_raw(b"\x1b[?2027h");
         }
+    }
+
+    /// Moves the viewport through the scrollback (on the primary screen; the alternate screen
+    /// has no scrollback, so it stays put).
+    pub fn scroll_viewport(&mut self, to: ScrollTo) {
+        let (tag, delta) = match to {
+            ScrollTo::Top => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, 0),
+            ScrollTo::Bottom => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, 0),
+            ScrollTo::Delta(rows) => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, rows),
+        };
+        let behavior = sys::GhosttyTerminalScrollViewport {
+            tag,
+            value: sys::GhosttyTerminalScrollViewportValue { delta },
+        };
+        // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it;
+        // `behavior` is a fully initialised value of the documented type, passed by value.
+        let code = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw.as_ptr(), behavior) };
+        // Only fails for an unknown tag or a null handle, neither possible here.
+        debug_assert!(Error::check(code).is_ok(), "scroll_viewport failed");
+    }
+
+    /// Where the viewport is in the scrollable area, in rows.
+    pub fn scrollbar(&self) -> Scrollbar {
+        let mut raw = sys::GhosttyTerminalScrollbar {
+            total: 0,
+            offset: 0,
+            len: 0,
+        };
+        // SAFETY: SCROLLBAR's documented output type is `GhosttyTerminalScrollbar *`; `raw` is a
+        // live, aligned value of that type; `self.raw` is a live handle and `Terminal` isn't
+        // `Sync`, so no other call runs during `&self`.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&raw mut raw).cast(),
+            )
+        };
+        if Error::check(code).is_err() {
+            return Scrollbar::default();
+        }
+        Scrollbar {
+            total: raw.total,
+            offset: raw.offset,
+            len: raw.len,
+        }
+    }
+
+    /// Whether DEC private mode `mode` (as in `ESC [ ? mode h`) is set. Unknown modes are unset.
+    pub fn dec_mode(&self, mode: u16) -> bool {
+        // Bit 15 marks ANSI modes; DEC private modes have it clear (modes.h).
+        let mut config = sys::GhosttyTerminalModeConfig {
+            mode: mode & 0x7fff,
+            value: false,
+        };
+        // SAFETY: MODE's documented in/out type is `GhosttyTerminalModeConfig *`, with `mode`
+        // set before the call; `config` is a live, aligned value of that type; `self.raw` is a
+        // live handle and `Terminal` isn't `Sync`.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_DATA_MODE,
+                (&raw mut config).cast(),
+            )
+        };
+        Error::check(code).is_ok() && config.value
+    }
+
+    /// Whether the program asked for mouse events (any tracking mode: 9, 1000, 1002, 1003).
+    pub fn mouse_tracking(&self) -> bool {
+        [9, 1000, 1002, 1003]
+            .into_iter()
+            .any(|mode| self.dec_mode(mode))
+    }
+
+    /// Whether the alternate screen (full-screen programs: vim, less…) is showing.
+    pub fn alternate_screen(&self) -> bool {
+        // SAFETY: ACTIVE_SCREEN's documented output type is `GhosttyTerminalScreen *`.
+        let screen: sys::GhosttyTerminalScreen =
+            unsafe { self.get(sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN) };
+        screen == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
     /// The current size in cells.
@@ -722,5 +825,39 @@ mod tests {
         terminal.write(b"");
         terminal.write("c\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
         assert_eq!(terminal.cursor().x, 3);
+    }
+
+    #[test]
+    fn mouse_tracking_alternate_screen_and_alternate_scroll_modes() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        assert!(!terminal.mouse_tracking() && !terminal.alternate_screen());
+        // libghostty-vt (like Ghostty) starts with alternate scroll on.
+        assert!(terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1007l");
+        assert!(!terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1000h");
+        assert!(terminal.mouse_tracking());
+        terminal.write(b"\x1b[?1000l\x1b[?1003h");
+        assert!(terminal.mouse_tracking(), "any-event tracking counts too");
+        terminal.write(b"\x1b[?1049h\x1b[?1007h");
+        assert!(terminal.alternate_screen() && terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1049l");
+        assert!(!terminal.alternate_screen());
+    }
+
+    #[test]
+    fn the_viewport_scrolls_through_scrollback() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        for line in 0..30 {
+            terminal.write(format!("line {line}\r\n").as_bytes());
+        }
+        let bottom = terminal.scrollbar();
+        assert_eq!(bottom.offset + bottom.len, bottom.total, "at the bottom");
+        terminal.scroll_viewport(ScrollTo::Delta(-10));
+        assert_eq!(terminal.scrollbar().offset, bottom.offset - 10);
+        terminal.scroll_viewport(ScrollTo::Top);
+        assert_eq!(terminal.scrollbar().offset, 0);
+        terminal.scroll_viewport(ScrollTo::Bottom);
+        assert_eq!(terminal.scrollbar(), bottom);
     }
 }

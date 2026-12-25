@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use conch_pty::{Pty, WindowSize};
 use conch_vt::{
-    GridSize, KeyEncoder, KeyEvent, OptionAsAlt, RenderState, Terminal, UpdatingRenderState,
+    GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton, MouseEncoder,
+    MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar, Terminal,
+    UpdatingRenderState,
 };
 
 use crate::SessionError;
@@ -72,6 +74,20 @@ impl SessionResizer {
     }
 }
 
+/// Scrolling from a wheel or trackpad: whole lines (see [`crate::ScrollAccumulator`]) at a
+/// pointer position in pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollEvent {
+    /// Lines to scroll: negative up (towards older output), positive down.
+    pub lines: i32,
+    /// Pointer position in pixels from the drawable's top-left (where wheel events are reported).
+    pub x: f32,
+    /// Pointer position in pixels.
+    pub y: f32,
+    /// Modifiers held.
+    pub mods: Mods,
+}
+
 /// Hands a render state back to its session's IO thread, so the next frame can be prepared.
 /// Cheap to clone; giving a state back after the session has stopped does nothing.
 #[derive(Clone)]
@@ -120,6 +136,12 @@ enum Message {
     Key(KeyEvent),
     /// New Option-key behaviour for key events.
     OptionAsAlt(OptionAsAlt),
+    /// A mouse event to encode.
+    Mouse(MouseEvent, MouseGeometry),
+    /// Scrolling to route (wheel events, arrow keys or the scrollback).
+    Scroll(ScrollEvent, MouseGeometry),
+    /// A request for the viewport's place in the scrollback.
+    Scrollbar(Sender<Scrollbar>),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -264,6 +286,43 @@ impl Session {
     /// sizes; `Session` itself stays on its owner's thread).
     pub fn resizer(&self) -> SessionResizer {
         SessionResizer(self.messages.clone())
+    }
+
+    /// A mouse button or motion event, encoded on the IO thread for the program's mouse
+    /// tracking mode. Programs that didn't ask for mouse events get nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn send_mouse(
+        &self,
+        event: MouseEvent,
+        geometry: MouseGeometry,
+    ) -> Result<(), SessionError> {
+        self.send(Message::Mouse(event, geometry))
+    }
+
+    /// Scrolls by `event.lines` (negative: up, towards older output), the way the program
+    /// expects: as wheel events if it tracks the mouse, as Up/Down arrow keys on the alternate
+    /// screen with alternate scroll (mode 1007, on by default) so `less` and `vim` scroll, and
+    /// otherwise through the scrollback.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn scroll(&self, event: ScrollEvent, geometry: MouseGeometry) -> Result<(), SessionError> {
+        self.send(Message::Scroll(event, geometry))
+    }
+
+    /// Where the viewport is in the scrollback.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn scrollbar(&self) -> Result<Scrollbar, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::Scrollbar(reply))?;
+        answer.recv().map_err(|_| SessionError::Closed)
     }
 
     /// The visible screen as plain text (see [`Terminal::screen_text`]), including all output
@@ -474,7 +533,111 @@ fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Se
     }
 }
 
+/// Writes `bytes` (if any) to the program, reporting a failure as an event.
+fn write_to(pty: &mut Pty, bytes: &[u8], events: &Sender<Event>) {
+    if !bytes.is_empty()
+        && let Err(err) = pty.write_all(bytes)
+    {
+        let _ = events.send(Event::Error(err));
+    }
+}
+
+/// Typing returns the view to the live screen, as in every terminal.
+fn scroll_to_bottom(
+    terminal: &mut Terminal,
+    renderer: &mut Option<Renderer>,
+    events: &Sender<Event>,
+) {
+    let bar = terminal.scrollbar();
+    if bar.offset + bar.len < bar.total {
+        terminal.scroll_viewport(ScrollTo::Bottom);
+        changed(renderer, terminal, events);
+    }
+}
+
+/// At most this many wheel events or arrow keys for one scroll event, however fast the flick.
+const MAX_SCROLL_LINES: u32 = 100;
+
+/// Where a scroll went.
+#[derive(Debug, Clone, Copy)]
+enum Scrolled {
+    /// Wheel events or arrow keys for the program (in the output buffer).
+    ToProgram,
+    /// The viewport should move this many rows.
+    Viewport(isize),
+}
+
+/// Decides where scrolling goes: wheel events for a program tracking the mouse, Up/Down arrows
+/// on the alternate screen with alternate scroll (mode 1007), otherwise the scrollback.
+fn route_scroll(
+    terminal: &Terminal,
+    keys: &mut KeyEncoder,
+    mouse: &mut MouseEncoder,
+    event: ScrollEvent,
+    geometry: MouseGeometry,
+    out: &mut Vec<u8>,
+) -> Scrolled {
+    let count = event.lines.unsigned_abs().min(MAX_SCROLL_LINES);
+    let up = event.lines < 0;
+    if terminal.mouse_tracking() {
+        let wheel = MouseEvent {
+            action: MouseAction::Press,
+            button: Some(if up {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            }),
+            mods: event.mods,
+            x: event.x,
+            y: event.y,
+        };
+        for _ in 0..count {
+            mouse.encode(terminal, geometry, &wheel, out);
+        }
+        Scrolled::ToProgram
+    } else if terminal.alternate_screen() && terminal.dec_mode(1007) {
+        // macOS virtual key codes for Up and Down (Carbon kVK_UpArrow / kVK_DownArrow).
+        let arrow = KeyEvent {
+            action: KeyAction::Press,
+            key: Key::from_macos_keycode(if up { 0x7E } else { 0x7D }),
+            mods: Mods::NONE,
+            consumed_mods: Mods::NONE,
+            text: String::new(),
+            unshifted: None,
+            composing: false,
+        };
+        for _ in 0..count {
+            keys.encode(terminal, &arrow, out);
+        }
+        Scrolled::ToProgram
+    } else {
+        Scrolled::Viewport(isize::try_from(event.lines).unwrap_or(0))
+    }
+}
+
+/// Carries out a routed scroll: bytes for the program, or a viewport move (and a new frame).
+fn apply_scroll(
+    target: Scrolled,
+    bytes: &[u8],
+    terminal: &mut Terminal,
+    pty: &mut Pty,
+    renderer: &mut Option<Renderer>,
+    events: &Sender<Event>,
+) {
+    match target {
+        Scrolled::ToProgram => write_to(pty, bytes, events),
+        Scrolled::Viewport(rows) => {
+            terminal.scroll_viewport(ScrollTo::Delta(rows));
+            changed(renderer, terminal, events);
+        }
+    }
+}
+
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one message dispatch loop with a short arm per message"
+)]
 fn io_loop(
     mut terminal: Terminal,
     mut pty: Pty,
@@ -485,6 +648,7 @@ fn io_loop(
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
     let mut keys = KeyEncoder::new();
+    let mut mouse = MouseEncoder::new();
     let mut key_bytes = Vec::new();
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
@@ -529,11 +693,13 @@ fn io_loop(
                 let _ = events.send(Event::Error(err));
             }
             Message::Input(bytes) => {
+                scroll_to_bottom(&mut terminal, &mut renderer, events);
                 if let Err(err) = pty.write_all(&bytes) {
                     let _ = events.send(Event::Error(err));
                 }
             }
             Message::Key(event) => {
+                scroll_to_bottom(&mut terminal, &mut renderer, events);
                 key_bytes.clear();
                 keys.encode(&terminal, &event, &mut key_bytes);
                 if !key_bytes.is_empty()
@@ -543,6 +709,33 @@ fn io_loop(
                 }
             }
             Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
+            Message::Mouse(event, geometry) => {
+                key_bytes.clear();
+                mouse.encode(&terminal, geometry, &event, &mut key_bytes);
+                write_to(&mut pty, &key_bytes, events);
+            }
+            Message::Scroll(event, geometry) => {
+                key_bytes.clear();
+                let target = route_scroll(
+                    &terminal,
+                    &mut keys,
+                    &mut mouse,
+                    event,
+                    geometry,
+                    &mut key_bytes,
+                );
+                apply_scroll(
+                    target,
+                    &key_bytes,
+                    &mut terminal,
+                    &mut pty,
+                    &mut renderer,
+                    events,
+                );
+            }
+            Message::Scrollbar(reply) => {
+                let _ = reply.send(terminal.scrollbar());
+            }
             Message::Resize(size) => {
                 // `Session::resize` already rejected zero sizes, the only documented failure.
                 if let Err(err) = terminal.resize(size, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
@@ -1215,5 +1408,111 @@ mod key_tests {
             resizer.resize(GridSize { cols: 10, rows: 5 }),
             Err(crate::SessionError::Closed)
         ));
+    }
+
+    use conch_vt::{MouseAction, MouseButton, MouseEvent, MouseGeometry};
+
+    use super::ScrollEvent;
+
+    const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    const GEOMETRY: MouseGeometry = MouseGeometry {
+        width: 800,
+        height: 480,
+        cell_width: 10,
+        cell_height: 20,
+        padding: 0,
+    };
+
+    /// A scroll of `lines` at the top-left cell.
+    fn scroll(lines: i32) -> ScrollEvent {
+        ScrollEvent {
+            lines,
+            x: 5.0,
+            y: 10.0,
+            mods: conch_vt::Mods::NONE,
+        }
+    }
+
+    /// Polls `screen_text` until it contains `text`.
+    fn wait_for_screen(session: &Session, text: &str) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let screen = session.screen_text().expect("screen");
+            if screen.contains(text) || Instant::now() > deadline {
+                return screen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn scrolling_moves_through_scrollback_and_typing_returns_to_the_bottom() {
+        let session = Session::spawn(sh("seq 1 100; cat >/dev/null"), SIZE).expect("spawn");
+        wait_for_screen(&session, "100");
+        let bottom = session.scrollbar().expect("scrollbar");
+        assert!(bottom.total > bottom.len, "there is scrollback: {bottom:?}");
+        session.scroll(scroll(-10), GEOMETRY).expect("scroll");
+        let scrolled = session.scrollbar().expect("scrollbar");
+        assert_eq!(scrolled.offset, bottom.offset - 10);
+        session.write_input(b"x".to_vec()).expect("input");
+        assert_eq!(
+            session.scrollbar().expect("scrollbar"),
+            bottom,
+            "back at the bottom"
+        );
+    }
+
+    #[test]
+    fn scrolling_sends_wheel_events_to_a_program_tracking_the_mouse() {
+        let session = Session::spawn(
+            sh("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; dd bs=1 count=10 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        std::thread::sleep(Duration::from_millis(300)); // modes set, stty done
+        session.scroll(scroll(-1), GEOMETRY).expect("scroll");
+        // ESC [ < 6 4 ; 1 ; 1 M
+        let screen = wait_for_screen(&session, "1b 5b 3c 36 34 3b 31 3b 31 4d");
+        assert!(screen.contains("1b 5b 3c 36 34 3b 31 3b 31 4d"), "{screen}");
+    }
+
+    #[test]
+    fn scrolling_sends_arrow_keys_on_the_alternate_screen() {
+        // less, man and vim without mouse support: the wheel moves through the text.
+        let session = Session::spawn(
+            sh("printf '\\033[?1049h'; stty raw -echo; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        std::thread::sleep(Duration::from_millis(300));
+        session.scroll(scroll(-2), GEOMETRY).expect("scroll");
+        let screen = wait_for_screen(&session, "1b 5b 41 1b 5b 41");
+        assert!(
+            screen.contains("1b 5b 41 1b 5b 41"),
+            "two Up arrows: {screen}"
+        );
+    }
+
+    #[test]
+    fn mouse_clicks_reach_a_program_tracking_the_mouse() {
+        let session = Session::spawn(
+            sh("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; dd bs=1 count=9 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        std::thread::sleep(Duration::from_millis(300));
+        let click = MouseEvent {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            mods: conch_vt::Mods::NONE,
+            x: 25.0, // column 2
+            y: 70.0, // row 3
+        };
+        session.send_mouse(click, GEOMETRY).expect("mouse");
+        // ESC [ < 0 ; 3 ; 4 M
+        let screen = wait_for_screen(&session, "1b 5b 3c 30 3b 33 3b 34 4d");
+        assert!(screen.contains("1b 5b 3c 30 3b 33 3b 34 4d"), "{screen}");
     }
 }

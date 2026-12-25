@@ -330,6 +330,64 @@ extension TerminalView {
     }
 }
 
+// MARK: - Mouse
+
+extension TerminalView {
+    /// Motion is reported to programs that track the mouse, so the view needs mouse-moved
+    /// events while its window is key.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self))
+    }
+
+    override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
+    override func mouseUp(with event: NSEvent) { mouse(event, action: 1, button: 1) }
+    override func mouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 1) }
+    override func rightMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 2) }
+    override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }
+    override func rightMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 2) }
+    override func otherMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 3) }
+    override func otherMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 3) }
+    override func otherMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 3) }
+    override func mouseMoved(with event: NSEvent) { mouse(event, action: 2, button: 0) }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let surface else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let position = pixelPosition(of: event)
+        surface.scroll(
+            event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
+            UInt64(event.modifierFlags.rawValue), position.x, position.y)
+    }
+
+    /// Sends a mouse event to Rust (`action` 0 press, 1 release, 2 motion; `button` 0 none,
+    /// 1 left, 2 right, 3 middle), which reports it to the program if it tracks the mouse.
+    private func mouse(_ event: NSEvent, action: UInt8, button: UInt8) {
+        guard let surface else { return }
+        if action == 0, window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        let position = pixelPosition(of: event)
+        surface.mouseEvent(
+            action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
+    }
+
+    /// The event's position in pixels from the view's top-left, as Rust measures.
+    private func pixelPosition(of event: NSEvent) -> (x: Double, y: Double) {
+        let point = convert(event.locationInWindow, from: nil)
+        let scale = window?.backingScaleFactor ?? 2
+        return (Double(point.x * scale), Double((bounds.height - point.y) * scale))
+    }
+}
+
 // MARK: - Input methods
 
 // AppKit calls the input-method protocol on the main thread only; `@preconcurrency` checks that

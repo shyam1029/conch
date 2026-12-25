@@ -9,6 +9,7 @@
 
 mod error;
 mod key;
+mod mouse;
 mod render;
 mod screen_text;
 mod terminal;
@@ -16,11 +17,12 @@ pub mod unicode;
 
 pub use error::Error;
 pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt, is_text_char};
+pub use mouse::{MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry};
 pub use render::{
     Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
-pub use terminal::{CursorPosition, GridSize, Terminal};
+pub use terminal::{CursorPosition, GridSize, ScrollTo, Scrollbar, Terminal};
 
 /// The libghostty-vt version Conch is built against.
 pub use conch_vt_sys::LIBGHOSTTY_VT_VERSION;

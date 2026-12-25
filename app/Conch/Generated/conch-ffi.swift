@@ -75,6 +75,10 @@ extension TerminalSurfaceRefMut {
     public func pollExitCode() -> Optional<Int32> {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
+
+    public func scroll(_ delta_y: Double, _ precise: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, modifier_flags, x_px, y_px)
+    }
 }
 public class TerminalSurfaceRef {
     var ptr: UnsafeMutableRawPointer
@@ -130,6 +134,10 @@ extension TerminalSurfaceRef {
 
     public func cursorRect() -> CursorRect {
         __swift_bridge__$TerminalSurface$cursor_rect(ptr).intoSwiftRepr()
+    }
+
+    public func mouseEvent(_ action: UInt8, _ button: UInt8, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$mouse_event(ptr, action, button, modifier_flags, x_px, y_px)
     }
 }
 extension TerminalSurface: Vectorizable {

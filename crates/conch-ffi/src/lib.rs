@@ -10,7 +10,7 @@
 //! `libconch_ffi.a` (which also contains libghostty-vt).
 //!
 //! It exports version information and [`TerminalSurface`]: one terminal drawn into a view's
-//! `CAMetalLayer`, with keyboard and input-method input (M1).
+//! `CAMetalLayer`, with keyboard, input-method, mouse and scroll input (M1).
 //!
 //! [swift-bridge]: https://github.com/chinedufn/swift-bridge
 
@@ -80,6 +80,16 @@ mod ffi {
         fn set_preedit(&self, text: String);
         #[swift_bridge(swift_name = "cursorRect")]
         fn cursor_rect(&self) -> CursorRect;
+        #[swift_bridge(swift_name = "mouseEvent")]
+        fn mouse_event(&self, action: u8, button: u8, modifier_flags: u64, x_px: f64, y_px: f64);
+        fn scroll(
+            &mut self,
+            delta_y: f64,
+            precise: bool,
+            modifier_flags: u64,
+            x_px: f64,
+            y_px: f64,
+        );
     }
 }
 

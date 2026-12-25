@@ -279,3 +279,34 @@ fn inserted_text_cannot_carry_control_characters() {
         surface.screen_text()
     );
 }
+
+/// A program that turns on SGR mouse reporting and prints the hex of the first `n` bytes it
+/// receives.
+fn mouse_program(n: u32) -> Command {
+    sh(&format!(
+        "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; \
+         dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+    ))
+}
+
+#[test]
+fn clicks_and_the_wheel_reach_a_program_tracking_the_mouse() {
+    if !has_gpu() {
+        return;
+    }
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, mouse_program(19));
+    assert!(eventually(|| surface.columns() > 0), "geometry known");
+    std::thread::sleep(Duration::from_millis(300)); // modes set, stty done
+    // Just inside the padding (8 px at 2x): the first cell.
+    surface.mouse_event(0, 1, 0, 9.0, 9.0);
+    // One wheel notch towards older output: three wheel-up events (only the first is read).
+    surface.scroll(1.0, false, 0, 9.0, 9.0);
+    // ESC [ < 0 ; 1 ; 1 M  then  ESC [ < 6 4 ; 1 ; 1 M (`od` wraps after 16 bytes).
+    let expected = "1b 5b 3c 30 3b 31 3b 31 4d 1b 5b 3c 36 34 3b 31";
+    assert!(
+        screen_shows(&surface, expected),
+        "{:?}",
+        surface.screen_text()
+    );
+}
