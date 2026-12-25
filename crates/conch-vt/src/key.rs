@@ -236,6 +236,12 @@ impl Mods {
     /// The right Command (only meaningful with [`SUPER`](Self::SUPER)).
     pub const SUPER_SIDE: Mods = Mods(1 << 9);
 
+    /// The modifiers in both `self` and `other`.
+    #[must_use]
+    pub fn intersection(self, other: Mods) -> Mods {
+        Mods(self.0 & other.0)
+    }
+
     /// Whether all of `other` is set.
     pub fn contains(self, other: Mods) -> bool {
         self.0 & other.0 == other.0

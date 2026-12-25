@@ -136,6 +136,14 @@ impl Terminal {
         Ok(terminal)
     }
 
+    /// Turns on grapheme clustering (mode 2027): multi-codepoint characters such as emoji ZWJ
+    /// sequences, skin tones and emoji variation selectors take the cells the user sees (one
+    /// wide character, not one cell per codepoint). Ghostty's default; programs can still turn it
+    /// off. [`crate::unicode::graphemes`] measures text the same way.
+    pub fn enable_grapheme_clustering(&mut self) {
+        self.write(b"\x1b[?2027h");
+    }
+
     /// Feeds bytes to the terminal, exactly as a program wrote them to the pseudo-terminal.
     ///
     /// This never fails: libghostty-vt treats its input as untrusted, so malformed sequences are
@@ -617,5 +625,16 @@ mod tests {
         term.write(b"\x1b[?2026h\x1b[6n");
         assert!(term.render_hold());
         assert_eq!(term.take_replies(), b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn grapheme_clustering_can_be_enabled() {
+        // Without mode 2027 a ZWJ emoji sequence takes a cell per emoji; with it, one wide cell.
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.write("👩‍💻|".as_bytes());
+        let text = terminal.screen_text().expect("text");
+        assert!(text.starts_with("👩‍💻|"), "{text:?}");
+        assert_eq!(terminal.cursor().x, 3, "two cells for the emoji, one for |");
     }
 }

@@ -5,7 +5,7 @@
 
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use conch_core::{Event, Session};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
@@ -13,9 +13,12 @@ use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
     RenderThread, Surface, grid_for, render_channel, sane_scale,
 };
+use conch_vt::{Key, KeyAction, KeyEvent, Mods};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
+
+use crate::ffi::CursorRect;
 
 /// The font until settings exist (M2).
 const FONT_FAMILY: &str = "Menlo";
@@ -29,6 +32,8 @@ struct Stats {
     frames_presented: AtomicU64,
     columns: AtomicU16,
     rows: AtomicU16,
+    /// The cursor cell's `[x, y, width, height]` in pixels (as `f32` bits) in the last frame.
+    cursor_cell: [AtomicU32; 4],
 }
 
 /// A [`LayerSurface`] that counts presented frames (for the app's smoke test and diagnostics).
@@ -50,6 +55,11 @@ impl Surface for CountingSurface {
         let drawn = self.inner.draw(frame, glyphs)?;
         if drawn {
             self.stats.frames_presented.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(cell) = frame.cursor_cell {
+            for (slot, value) in self.stats.cursor_cell.iter().zip(cell) {
+                slot.store(value.to_bits(), Ordering::Relaxed);
+            }
         }
         Ok(drawn)
     }
@@ -175,6 +185,83 @@ impl TerminalSurface {
             }
         }
         running.exit_code
+    }
+
+    /// A key press, repeat or release from the view, with `AppKit`'s raw values: `action` 0 press,
+    /// 1 repeat, 2 release; `keycode` is `NSEvent.keyCode`; `modifier_flags` is
+    /// `NSEvent.modifierFlags.rawValue`; `text` is the text the key produced (`characters`, or
+    /// what the input method inserted); `unshifted` is the character without modifiers
+    /// (`charactersIgnoringModifiers`, 0 for none); `composing` while an input method is
+    /// composing. Encoded on the session's IO thread for the program's current keyboard modes.
+    pub fn key_event(
+        &self,
+        action: u8,
+        keycode: u16,
+        modifier_flags: u64,
+        text: String,
+        unshifted: u32,
+        composing: bool,
+    ) {
+        let Ok(running) = &self.running else { return };
+        let mods = Mods::from_macos_flags(modifier_flags);
+        // When a key produced printable text, the layout used Shift and Option to make it ("A",
+        // "∫"); the encoder must not apply them again.
+        let printable = !text.is_empty() && !text.chars().any(char::is_control);
+        let consumed_mods = if printable {
+            mods.intersection(Mods::SHIFT | Mods::ALT)
+        } else {
+            Mods::NONE
+        };
+        let event = KeyEvent {
+            action: match action {
+                1 => KeyAction::Repeat,
+                2 => KeyAction::Release,
+                _ => KeyAction::Press,
+            },
+            key: Key::from_macos_keycode(keycode),
+            mods,
+            consumed_mods,
+            text,
+            unshifted: char::from_u32(unshifted).filter(|&c| c != '\0'),
+            composing,
+        };
+        // Fails only once the session has stopped.
+        let _ = running.session.send_key(event);
+    }
+
+    /// Text inserted without a key press: an input method committing its composition outside a
+    /// key event, the emoji picker, dictation. Sent to the program as typed text.
+    pub fn insert_text(&self, text: String) {
+        if let Ok(running) = &self.running {
+            let _ = running.session.write_input(text.into_bytes());
+        }
+    }
+
+    /// The input method's composition text, drawn at the cursor; empty when composition ends.
+    pub fn set_preedit(&self, text: String) {
+        self.send(RenderMsg::Preedit((!text.is_empty()).then_some(text)));
+    }
+
+    /// Where the cursor's cell was in the last frame, in pixels from the view's top-left (zero
+    /// before the first frame): the input method's candidate window goes there.
+    pub fn cursor_rect(&self) -> CursorRect {
+        let [x, y, width, height] = self
+            .stats
+            .cursor_cell
+            .each_ref()
+            .map(|slot| f64::from(f32::from_bits(slot.load(Ordering::Relaxed))));
+        CursorRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// The visible screen as text (tests and diagnostics), or `None` if the terminal isn't
+    /// running.
+    pub fn screen_text(&self) -> Option<String> {
+        self.running.as_ref().ok()?.session.screen_text().ok()
     }
 
     /// Frames drawn into the layer so far.

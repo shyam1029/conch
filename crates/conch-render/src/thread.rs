@@ -115,8 +115,8 @@ pub enum RenderMsg {
     Visible(bool),
     /// Whether the window has keyboard focus (unfocused: hollow, steady cursor).
     Focus(bool),
-    /// Text being composed with an input method, or `None` when composition ends. Stored for
-    /// the preedit overlay (M1 T10); not drawn yet.
+    /// Text being composed with an input method (drawn at the cursor, underlined), or `None` when
+    /// composition ends.
     Preedit(Option<String>),
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
@@ -396,6 +396,10 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 self.dirty = true;
             }
             RenderMsg::Preedit(text) => {
+                let text = text.filter(|text| !text.is_empty());
+                if let Some(builder) = &mut self.builder {
+                    builder.set_preedit(text.clone());
+                }
                 self.preedit = text;
                 self.dirty = true;
             }
@@ -411,9 +415,12 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
         if self.scale != Some(scale) || self.glyphs.is_none() {
             let (source, cell) = (self.config.fonts)(scale);
             self.glyphs = Some(GlyphCache::new(source));
-            match &mut self.builder {
-                Some(builder) => builder.set_cell_metrics(cell),
-                None => self.builder = Some(FrameBuilder::new(cell)),
+            if let Some(builder) = &mut self.builder {
+                builder.set_cell_metrics(cell);
+            } else {
+                let mut builder = FrameBuilder::new(cell);
+                builder.set_preedit(self.preedit.clone());
+                self.builder = Some(builder);
             }
             self.scale = Some(scale);
         }

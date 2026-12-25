@@ -189,6 +189,9 @@ impl Session {
         sink: Option<FrameSink>,
     ) -> Result<Self, SessionError> {
         let mut terminal = Terminal::new(size.cols, size.rows)?;
+        // Wide characters made of several codepoints (emoji sequences) take the cells they show
+        // in; the input method's preedit overlay measures text the same way.
+        terminal.enable_grapheme_clustering();
         let renderer = sink.map(|sink| Renderer::new(sink, &mut terminal));
         let pty = Pty::spawn(command, window_size(size))?;
         let reader = pty.reader()?;

@@ -63,6 +63,10 @@ pub struct Frame {
     pub glyphs: Vec<GlyphInstance>,
     /// Some glyphs were skipped (a full atlas): draw another frame soon even if nothing changes.
     pub needs_redraw: bool,
+    /// Where the cursor's cell is (`[x, y, width, height]` in pixels, two cells wide on a wide
+    /// character), whether or not the cursor is drawn: the input method places its candidate
+    /// window there.
+    pub cursor_cell: Option<[f32; 4]>,
 }
 
 /// Per-frame drawing options.
@@ -92,6 +96,8 @@ impl Default for FrameOptions {
 pub struct FrameBuilder {
     cell: CellMetrics,
     frame: Frame,
+    /// Text being composed with an input method, drawn over the cells at the cursor.
+    preedit: String,
 }
 
 /// Where the cursor is drawn this frame.
@@ -110,6 +116,7 @@ impl FrameBuilder {
         Self {
             cell,
             frame: Frame::default(),
+            preedit: String::new(),
         }
     }
 
@@ -121,6 +128,12 @@ impl FrameBuilder {
     /// The cell metrics in use.
     pub fn cell_metrics(&self) -> CellMetrics {
         self.cell
+    }
+
+    /// Sets the input method's composition text (`None` or empty when not composing). It's drawn
+    /// at the cursor, underlined, over whatever is there, and the cursor itself is hidden.
+    pub fn set_preedit(&mut self, text: Option<String>) {
+        self.preedit = text.unwrap_or_default();
     }
 
     /// Builds the frame for `grid`. Starts a new glyph-cache frame (see
@@ -135,7 +148,15 @@ impl FrameBuilder {
         let colors = grid.colors();
         let (default_foreground, default_background) = (colors.foreground, colors.background);
         let cursor_color = colors.cursor.unwrap_or(default_foreground);
-        let cursor = cursor_target(grid, options);
+        let cursor_cell = cursor_cell(grid);
+        let preedit = cursor_cell
+            .map_or_default(|(x, y, _)| layout_preedit(&self.preedit, x, y, grid.size().cols));
+        // While composing, the preedit text shows where typing goes; the cursor would cover it.
+        let cursor = if preedit.is_empty() {
+            cursor_target(grid, options)
+        } else {
+            None
+        };
 
         let frame = &mut self.frame;
         frame.rects.clear();
@@ -145,53 +166,28 @@ impl FrameBuilder {
         // Whole pixels, so glyphs stay sharp even if the padding × scale is fractional.
         let [ox, oy] = options.origin.map(f32::round);
         let size = grid.size();
+        frame.cursor_cell = cursor_cell.map(|(x, y, wide)| {
+            let width = if wide { 2.0 * cw } else { cw };
+            [ox + f32::from(x) * cw, oy + f32::from(y) * ch, width, ch]
+        });
 
-        // Backgrounds, merged into runs of equal colour per row.
-        for y in 0..size.rows {
-            let mut run_start = 0;
-            let mut run_color: Option<Rgb> = None;
-            for x in 0..=size.cols {
-                let bg = (x < size.cols)
-                    .then(|| resolve(grid.cell(x, y), default_foreground, default_background).1)
-                    .filter(|&bg| bg != default_background);
-                if bg != run_color {
-                    if let Some(color) = run_color {
-                        frame.rects.push(RectInstance {
-                            origin: [ox + f32::from(run_start) * cw, oy + f32::from(y) * ch],
-                            size: [f32::from(x - run_start) * cw, ch],
-                            color: rgba(color, 1.0),
-                        });
-                    }
-                    run_start = x;
-                    run_color = bg;
-                }
-            }
-        }
+        push_backgrounds(
+            &mut frame.rects,
+            grid,
+            [ox, oy],
+            [cw, ch],
+            default_foreground,
+            default_background,
+        );
 
-        // The block cursor is a background; other shapes are drawn below the glyphs too.
         if let Some(target) = cursor {
-            let (x, y) = (ox + f32::from(target.x) * cw, oy + f32::from(target.y) * ch);
-            let width = if target.wide { 2.0 * cw } else { cw };
-            let color = rgba(cursor_color, 1.0);
-            let thin = 2.0_f32.min(cw).min(ch);
-            let rects: &[([f32; 2], [f32; 2])] = match target.style {
-                CursorStyle::Block => &[([x, y], [width, ch])],
-                CursorStyle::Bar => &[([x, y], [thin, ch])],
-                CursorStyle::Underline => &[([x, y + ch - thin], [width, thin])],
-                CursorStyle::BlockHollow => &[
-                    ([x, y], [width, 1.0]),
-                    ([x, y + ch - 1.0], [width, 1.0]),
-                    ([x, y], [1.0, ch]),
-                    ([x + width - 1.0, y], [1.0, ch]),
-                ],
-            };
-            frame
-                .rects
-                .extend(rects.iter().map(|&(origin, size)| RectInstance {
-                    origin,
-                    size,
-                    color,
-                }));
+            push_cursor(
+                &mut frame.rects,
+                target,
+                [ox, oy],
+                [cw, ch],
+                rgba(cursor_color, 1.0),
+            );
         }
 
         // Glyphs and decorations.
@@ -199,6 +195,9 @@ impl FrameBuilder {
             for x in 0..size.cols {
                 let cell = grid.cell(x, y);
                 if cell.width == CellWidth::SpacerTail || cell.width == CellWidth::SpacerHead {
+                    continue;
+                }
+                if preedit.covers(x, y) {
                     continue;
                 }
                 let (mut fg, bg) = resolve(cell, default_foreground, default_background);
@@ -229,8 +228,64 @@ impl FrameBuilder {
                 }
             }
         }
+        self.draw_preedit(
+            &preedit,
+            glyphs,
+            [ox, oy],
+            default_foreground,
+            default_background,
+        );
         self.frame.needs_redraw = glyphs.needs_reset();
         &self.frame
+    }
+
+    /// The composition text: a background over its cells (hiding what's under them), its glyphs,
+    /// and an underline along all of it, in the default colours.
+    fn draw_preedit<S: GlyphSource>(
+        &mut self,
+        preedit: &PreeditLayout,
+        glyphs: &mut GlyphCache<S>,
+        [ox, oy]: [f32; 2],
+        foreground: Rgb,
+        background: Rgb,
+    ) {
+        let Some(&(_, first_x, _)) = preedit.clusters.first() else {
+            return;
+        };
+        let (cw, ch) = (self.cell.width as f32, self.cell.height as f32);
+        let origin = [ox + f32::from(first_x) * cw, oy + f32::from(preedit.y) * ch];
+        let width = f32::from(preedit.cells()) * cw;
+        let color = rgba(foreground, 1.0);
+        self.frame.rects.push(RectInstance {
+            origin,
+            size: [width, ch],
+            color: rgba(background, 1.0),
+        });
+        let thickness = self
+            .cell
+            .underline_thickness
+            .clamp(1, self.cell.height.max(1));
+        let top = self
+            .cell
+            .underline_position
+            .min(self.cell.height.saturating_sub(thickness));
+        self.frame.rects.push(RectInstance {
+            origin: [origin[0], origin[1] + top as f32],
+            size: [width, thickness as f32],
+            color,
+        });
+        for (text, x, cells) in &preedit.clusters {
+            let wide = *cells == 2;
+            let span = Span {
+                origin: [ox + f32::from(*x) * cw, origin[1]],
+                width: f32::from(*cells) * cw,
+                height: ch,
+                wide,
+            };
+            if let Some(glyph) = glyphs.glyph(text, FontStyle::Regular) {
+                self.frame.glyphs.push(place(glyph, span, color));
+            }
+        }
     }
 
     /// Underline(s) and strikethrough for a cell `width` pixels wide at `origin`, kept inside the
@@ -272,14 +327,117 @@ impl FrameBuilder {
     }
 }
 
-/// The cursor to draw this frame, if any: visible, in the blink-on phase and inside the grid.
-/// A cursor on a wide character's second cell moves to its first, and covers both.
-fn cursor_target(grid: &CellGrid, options: &FrameOptions) -> Option<CursorTarget> {
-    let cursor = grid.cursor();
-    if !cursor.visible || !options.cursor_blink_on {
-        return None;
+/// Cell backgrounds, merged into runs of equal colour per row (the default background is the
+/// clear colour, so it needs no rectangles).
+fn push_backgrounds(
+    rects: &mut Vec<RectInstance>,
+    grid: &CellGrid,
+    [ox, oy]: [f32; 2],
+    [cw, ch]: [f32; 2],
+    default_foreground: Rgb,
+    default_background: Rgb,
+) {
+    let size = grid.size();
+    for y in 0..size.rows {
+        let mut run_start = 0;
+        let mut run_color: Option<Rgb> = None;
+        for x in 0..=size.cols {
+            let bg = (x < size.cols)
+                .then(|| resolve(grid.cell(x, y), default_foreground, default_background).1)
+                .filter(|&bg| bg != default_background);
+            if bg != run_color {
+                if let Some(color) = run_color {
+                    rects.push(RectInstance {
+                        origin: [ox + f32::from(run_start) * cw, oy + f32::from(y) * ch],
+                        size: [f32::from(x - run_start) * cw, ch],
+                        color: rgba(color, 1.0),
+                    });
+                }
+                run_start = x;
+                run_color = bg;
+            }
+        }
     }
-    let position = cursor.position?;
+}
+
+/// The cursor's rectangles. The block cursor is a background; other shapes are drawn below the
+/// glyphs too.
+fn push_cursor(
+    rects: &mut Vec<RectInstance>,
+    target: CursorTarget,
+    [ox, oy]: [f32; 2],
+    [cw, ch]: [f32; 2],
+    color: [f32; 4],
+) {
+    let (x, y) = (ox + f32::from(target.x) * cw, oy + f32::from(target.y) * ch);
+    let width = if target.wide { 2.0 * cw } else { cw };
+    let thin = 2.0_f32.min(cw).min(ch);
+    let shape: &[([f32; 2], [f32; 2])] = match target.style {
+        CursorStyle::Block => &[([x, y], [width, ch])],
+        CursorStyle::Bar => &[([x, y], [thin, ch])],
+        CursorStyle::Underline => &[([x, y + ch - thin], [width, thin])],
+        CursorStyle::BlockHollow => &[
+            ([x, y], [width, 1.0]),
+            ([x, y + ch - 1.0], [width, 1.0]),
+            ([x, y], [1.0, ch]),
+            ([x + width - 1.0, y], [1.0, ch]),
+        ],
+    };
+    rects.extend(shape.iter().map(|&(origin, size)| RectInstance {
+        origin,
+        size,
+        color,
+    }));
+}
+
+/// The composition text laid out on one row from the cursor: each grapheme with its column and
+/// width in cells. Text that doesn't fit before the right edge is cut off.
+#[derive(Debug, Default)]
+struct PreeditLayout {
+    y: u16,
+    clusters: Vec<(String, u16, u16)>,
+}
+
+impl PreeditLayout {
+    fn is_empty(&self) -> bool {
+        self.clusters.is_empty()
+    }
+
+    /// Total width in cells.
+    fn cells(&self) -> u16 {
+        self.clusters.iter().map(|&(_, _, cells)| cells).sum()
+    }
+
+    /// Whether the cell at (`x`, `y`) is under the composition text.
+    fn covers(&self, x: u16, y: u16) -> bool {
+        match (self.clusters.first(), self.clusters.last()) {
+            (Some(&(_, start, _)), Some(&(_, last, cells))) => {
+                y == self.y && x >= start && x < last + cells
+            }
+            _ => false,
+        }
+    }
+}
+
+fn layout_preedit(text: &str, x: u16, y: u16, cols: u16) -> PreeditLayout {
+    let mut clusters = Vec::new();
+    let mut column = x;
+    for (grapheme, width) in conch_vt::unicode::graphemes(text) {
+        // A zero-width cluster (a lone combining mark) still needs a cell to be seen.
+        let cells = u16::from(width.max(1));
+        if column + cells > cols {
+            break;
+        }
+        clusters.push((grapheme.to_owned(), column, cells));
+        column += cells;
+    }
+    PreeditLayout { y, clusters }
+}
+
+/// The cursor's cell, if the cursor is on screen: column, row and whether it's on a wide
+/// character (moved to the character's first cell), whether or not it's visible.
+fn cursor_cell(grid: &CellGrid) -> Option<(u16, u16, bool)> {
+    let position = grid.cursor().position?;
     let size = grid.size();
     if position.x >= size.cols || position.y >= size.rows {
         return None;
@@ -289,10 +447,25 @@ fn cursor_target(grid: &CellGrid, options: &FrameOptions) -> Option<CursorTarget
     if on_tail && x > 0 {
         x -= 1;
     }
+    Some((
+        x,
+        position.y,
+        grid.cell(x, position.y).width == CellWidth::Wide,
+    ))
+}
+
+/// The cursor to draw this frame, if any: visible, in the blink-on phase and inside the grid.
+/// A cursor on a wide character's second cell moves to its first, and covers both.
+fn cursor_target(grid: &CellGrid, options: &FrameOptions) -> Option<CursorTarget> {
+    let cursor = grid.cursor();
+    if !cursor.visible || !options.cursor_blink_on {
+        return None;
+    }
+    let (x, y, wide) = cursor_cell(grid)?;
     Some(CursorTarget {
         x,
-        y: position.y,
-        wide: grid.cell(x, position.y).width == CellWidth::Wide,
+        y,
+        wide,
         style: if options.focused {
             cursor.style
         } else {
@@ -745,5 +918,65 @@ mod tests {
         let (frame, _) = frame_for(b"ab");
         let bytes: &[u8] = bytemuck::cast_slice(&frame.glyphs);
         assert_eq!(bytes.len(), 128);
+    }
+
+    /// Builds a frame for `input` with `preedit` composing (cursor visible unless hidden).
+    fn with_preedit(input: &[u8], preedit: &str) -> Frame {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, input);
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_preedit(Some(preedit.to_owned()));
+        builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone()
+    }
+
+    #[test]
+    fn preedit_is_drawn_underlined_at_the_cursor_instead_of_the_cursor() {
+        let frame = with_preedit(b"", "\u{306b}\u{307b}"); // にほ: two wide characters
+        assert_eq!(
+            frame.rects,
+            vec![
+                rect(0.0, 0.0, 32.0, 16.0, BLACK), // background over its 4 cells
+                rect(0.0, 13.0, 32.0, 1.0, WHITE), // underline
+            ],
+            "no cursor rect"
+        );
+        assert_eq!(frame.glyphs.len(), 2);
+        assert!(frame.glyphs.iter().all(|g| g.color == WHITE));
+    }
+
+    #[test]
+    fn preedit_hides_the_text_under_it() {
+        // Cursor on "b": the composition covers it; a, c and d stay.
+        let frame = with_preedit(b"abcd\x1b[2G", "x");
+        assert_eq!(frame.glyphs.len(), 4, "a, x, c, d");
+        assert_eq!(frame.rects[0], rect(8.0, 0.0, 8.0, 16.0, BLACK));
+    }
+
+    #[test]
+    fn preedit_past_the_right_edge_is_cut_off() {
+        // Cursor at column 9 of 10: one narrow character fits, a wide one doesn't.
+        let frame = with_preedit(b"\x1b[10G", "a\u{4e16}");
+        assert_eq!(frame.glyphs.len(), 1);
+        assert_eq!(frame.rects[0], rect(72.0, 0.0, 8.0, 16.0, BLACK));
+    }
+
+    #[test]
+    fn no_preedit_draws_the_cursor_as_usual() {
+        let frame = with_preedit(b"", "");
+        assert_eq!(frame.rects, vec![rect(0.0, 0.0, 8.0, 16.0, WHITE)]);
+    }
+
+    #[test]
+    fn the_cursor_cell_is_reported_even_when_hidden() {
+        let (frame, _) = frame_for(b"ab"); // cursor hidden by frame_for
+        assert_eq!(frame.cursor_cell, Some([16.0, 0.0, 8.0, 16.0]));
+        let wide = with_cursor("\u{4e16}\x1b[1G".as_bytes(), false);
+        assert_eq!(
+            wide.cursor_cell,
+            Some([0.0, 0.0, 16.0, 16.0]),
+            "two cells on a wide character"
+        );
     }
 }

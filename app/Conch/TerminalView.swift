@@ -2,7 +2,8 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// A view showing one terminal running the user's login shell.
+/// A view showing one terminal running the user's login shell, and taking its keyboard and
+/// input-method input.
 ///
 /// The view owns a `CAMetalLayer` and hands it to Rust (`TerminalSurface`, crates/conch-ffi),
 /// which starts the shell and a render thread drawing into the layer. The view's only jobs are
@@ -26,6 +27,11 @@ final class TerminalView: NSView {
     private var ended = false
     /// The visibility last sent (the render thread starts out assuming visible).
     private var lastVisible = true
+    /// Text the input method inserted during the current `keyDown` (`nil` outside one).
+    private var keyText: [String]?
+    /// The input method's composition text (dead key, Japanese input…), shown by Rust at the
+    /// cursor.
+    private var markedText = ""
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -49,8 +55,6 @@ final class TerminalView: NSView {
         return layer
     }
 
-    /// Keyboard input arrives in M1 T10; accepting first responder already lets the window's
-    /// focus be tracked properly.
     override var acceptsFirstResponder: Bool { true }
 
     override func viewDidMoveToWindow() {
@@ -103,6 +107,7 @@ final class TerminalView: NSView {
         // thread assumes visible; `poll()` and occlusion notifications keep it up to date.
         lastVisible = true
         observe(window)
+        window.makeFirstResponder(self)
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -124,6 +129,8 @@ final class TerminalView: NSView {
         observers = []
         surface = nil
         lastSize = nil
+        markedText = ""
+        keyText = nil
     }
 
     /// Stops the terminal for good: no later resize starts another one.
@@ -219,6 +226,153 @@ final class TerminalView: NSView {
 
     private func log(_ line: String) {
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
+    }
+}
+
+// MARK: - Keyboard
+
+extension TerminalView {
+    override func keyDown(with event: NSEvent) {
+        guard surface != nil else {
+            super.keyDown(with: event)
+            return
+        }
+        // The input method sees every key first: it may insert text, start or update a
+        // composition (dead keys, Japanese input…), or leave the key alone.
+        let wasComposing = hasMarkedText()
+        keyText = []
+        interpretKeyEvents([event])
+        let inserted = keyText ?? []
+        keyText = nil
+
+        if !inserted.isEmpty {
+            for text in inserted {
+                if wasComposing {
+                    // A composition was committed: send its text, not the key that committed it
+                    // (Return confirming Japanese input mustn't also send Return).
+                    surface?.insertText(text)
+                } else {
+                    send(event, action: event.isARepeat ? 1 : 0, text: text)
+                }
+            }
+        } else if !wasComposing && !hasMarkedText() {
+            // Not text (arrows, Return, Ctrl+C…): Rust encodes it from the key itself.
+            send(event, action: event.isARepeat ? 1 : 0, text: event.characters ?? "")
+        }
+        // Otherwise the input method used the key for its composition.
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard surface != nil else {
+            super.keyUp(with: event)
+            return
+        }
+        // Releases matter only to programs using the kitty keyboard protocol; Rust decides.
+        if !hasMarkedText() {
+            send(event, action: 2, text: "")
+        }
+    }
+
+    /// AppKit offers key equivalents to views before the menus. ⌘ shortcuts go to the menus
+    /// (Quit, Close…); Control combinations AppKit would otherwise keep (Ctrl+Tab,
+    /// Ctrl+Return…) go to the terminal.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, window?.firstResponder === self, surface != nil else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.control) && !flags.contains(.command) {
+            keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// Commands the input system derives from keys (moveLeft:, insertNewline:…) aren't used:
+    /// the key itself is sent to the program. Overridden so AppKit doesn't beep.
+    override func doCommand(by selector: Selector) {}
+
+    private func send(_ event: NSEvent, action: UInt8, text: String) {
+        let unshifted = event.charactersIgnoringModifiers?.unicodeScalars.first?.value ?? 0
+        surface?.keyEvent(
+            action, event.keyCode, UInt64(event.modifierFlags.rawValue), text, unshifted, false)
+    }
+}
+
+// MARK: - Input methods
+
+// AppKit calls the input-method protocol on the main thread only; `@preconcurrency` checks that
+// at run time instead of at compile time (the SDK protocol predates Swift concurrency).
+extension TerminalView: @preconcurrency NSTextInputClient {
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = Self.plainText(string)
+        unmarkText()
+        guard !text.isEmpty else { return }
+        if keyText != nil {
+            // During keyDown: sent (as a key event or committed text) once it returns.
+            keyText?.append(text)
+        } else {
+            // Without a key: the emoji picker, dictation, a composition committed by a click.
+            surface?.insertText(text)
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        markedText = Self.plainText(string)
+        surface?.setPreedit(markedText)
+    }
+
+    func unmarkText() {
+        guard !markedText.isEmpty else { return }
+        markedText = ""
+        surface?.setPreedit("")
+    }
+
+    func selectedRange() -> NSRange {
+        NSRange(location: NSNotFound, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: (markedText as NSString).length)
+    }
+
+    func hasMarkedText() -> Bool {
+        !markedText.isEmpty
+    }
+
+    func attributedSubstring(
+        forProposedRange range: NSRange, actualRange: NSRangePointer?
+    ) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    /// Where the input method puts its candidate window: under the cursor's cell, in screen
+    /// coordinates.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        guard let surface, let window else { return .zero }
+        let pixels = surface.cursorRect()
+        let scale = window.backingScaleFactor
+        // Rust measures in pixels from the top-left; the view's points start at the bottom-left.
+        let width = pixels.width / scale
+        let height = pixels.height / scale
+        let local = NSRect(
+            x: pixels.x / scale, y: bounds.height - pixels.y / scale - height,
+            width: width, height: height)
+        return window.convertToScreen(convert(local, to: nil))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        NSNotFound
+    }
+
+    private static func plainText(_ string: Any) -> String {
+        (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
     }
 }
 

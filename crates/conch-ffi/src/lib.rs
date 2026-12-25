@@ -10,7 +10,7 @@
 //! `libconch_ffi.a` (which also contains libghostty-vt).
 //!
 //! It exports version information and [`TerminalSurface`]: one terminal drawn into a view's
-//! `CAMetalLayer` (M1). Keyboard input follows in T10.
+//! `CAMetalLayer`, with keyboard and input-method input (M1).
 //!
 //! [swift-bridge]: https://github.com/chinedufn/swift-bridge
 
@@ -26,6 +26,15 @@
 // at its Rust implementation below.
 #[swift_bridge::bridge]
 mod ffi {
+    // A rectangle in pixels from the view's top-left (see `TerminalSurface::cursor_rect`).
+    #[swift_bridge(swift_repr = "struct")]
+    struct CursorRect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+
     extern "Rust" {
         #[swift_bridge(swift_name = "conchVersion")]
         fn conch_version() -> String;
@@ -55,11 +64,28 @@ mod ffi {
         fn rows(&self) -> u16;
         #[swift_bridge(swift_name = "isRendering")]
         fn is_rendering(&self) -> bool;
+        #[swift_bridge(swift_name = "keyEvent")]
+        fn key_event(
+            &self,
+            action: u8,
+            keycode: u16,
+            modifier_flags: u64,
+            text: String,
+            unshifted: u32,
+            composing: bool,
+        );
+        #[swift_bridge(swift_name = "insertText")]
+        fn insert_text(&self, text: String);
+        #[swift_bridge(swift_name = "setPreedit")]
+        fn set_preedit(&self, text: String);
+        #[swift_bridge(swift_name = "cursorRect")]
+        fn cursor_rect(&self) -> CursorRect;
     }
 }
 
 mod surface;
 
+pub use ffi::CursorRect;
 pub use surface::TerminalSurface;
 
 impl TerminalSurface {

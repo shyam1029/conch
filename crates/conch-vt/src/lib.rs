@@ -12,6 +12,7 @@ mod key;
 mod render;
 mod screen_text;
 mod terminal;
+pub mod unicode;
 
 pub use error::Error;
 pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt};

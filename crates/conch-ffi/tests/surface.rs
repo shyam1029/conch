@@ -136,3 +136,90 @@ fn dropping_a_running_surface_is_quick() {
         started.elapsed()
     );
 }
+
+/// macOS virtual key codes (Carbon `kVK_*`).
+const KEY_H: u16 = 0x04;
+const KEY_I: u16 = 0x22;
+const KEY_RETURN: u16 = 0x24;
+const PRESS: u8 = 0;
+
+/// Waits until the program's screen contains `text`.
+fn screen_shows(surface: &TerminalSurface, text: &str) -> bool {
+    eventually(|| {
+        surface
+            .screen_text()
+            .is_some_and(|screen| screen.contains(text))
+    })
+}
+
+#[test]
+fn typed_keys_reach_the_program() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:$line\"; sleep 5"),
+    );
+    surface.key_event(PRESS, KEY_H, 0, "h".to_owned(), u32::from('h'), false);
+    surface.key_event(PRESS, KEY_I, 0, "i".to_owned(), u32::from('i'), false);
+    // Return's text is "\r", a control character: the encoder produces it from the key.
+    surface.key_event(PRESS, KEY_RETURN, 0, "\r".to_owned(), 0, false);
+    assert!(
+        screen_shows(&surface, "got:hi"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn committed_input_method_text_reaches_the_program() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:$line\"; sleep 5"),
+    );
+    surface.set_preedit("\u{306b}".to_owned()); // composing に…
+    surface.set_preedit(String::new()); // …committed:
+    surface.insert_text("\u{65e5}\u{672c}".to_owned()); // 日本
+    surface.key_event(PRESS, KEY_RETURN, 0, "\r".to_owned(), 0, false);
+    assert!(
+        screen_shows(&surface, "got:\u{65e5}\u{672c}"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn the_cursor_rect_is_reported_in_pixels() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf abc; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "abc"));
+    assert!(
+        eventually(|| surface.cursor_rect().x > 0.0),
+        "moved past abc"
+    );
+    let rect = surface.cursor_rect();
+    assert!(
+        rect.width > 0.0 && rect.height > rect.width,
+        "{} x {}",
+        rect.width,
+        rect.height
+    );
+}
