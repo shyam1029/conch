@@ -198,6 +198,14 @@
 				OTHER_LDFLAGS = (
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
 					"-liconv",
+					"-framework",
+					Metal,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					CoreGraphics,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -227,6 +235,14 @@
 				OTHER_LDFLAGS = (
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
 					"-liconv",
+					"-framework",
+					Metal,
+					"-framework",
+					QuartzCore,
+					"-framework",
+					CoreText,
+					"-framework",
+					CoreGraphics,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch;
 				PRODUCT_NAME = "$(TARGET_NAME)";

@@ -44,6 +44,34 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// state instead of giving it back, the session takes a new one at the next change.
 pub type FrameSink = Box<dyn FnMut(UpdatingRenderState) + Send>;
 
+/// Resizes a session from any thread. Cheap to clone; see [`Session::resizer`].
+#[derive(Clone)]
+pub struct SessionResizer(Sender<Message>);
+
+impl std::fmt::Debug for SessionResizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionResizer").finish_non_exhaustive()
+    }
+}
+
+impl SessionResizer {
+    /// Resizes the terminal and the pseudo-terminal; the program gets `SIGWINCH`.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Vt`] with [`conch_vt::Error::InvalidValue`] if a dimension is zero;
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn resize(&self, size: GridSize) -> Result<(), SessionError> {
+        // Checked here so the caller gets the error directly instead of as a later event.
+        if size.cols == 0 || size.rows == 0 {
+            return Err(SessionError::Vt(conch_vt::Error::InvalidValue));
+        }
+        self.0
+            .send(Message::Resize(size))
+            .map_err(|_| SessionError::Closed)
+    }
+}
+
 /// Hands a render state back to its session's IO thread, so the next frame can be prepared.
 /// Cheap to clone; giving a state back after the session has stopped does nothing.
 #[derive(Clone)]
@@ -226,11 +254,13 @@ impl Session {
     /// [`SessionError::Vt`] with [`conch_vt::Error::InvalidValue`] if a dimension is zero;
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn resize(&self, size: GridSize) -> Result<(), SessionError> {
-        // Checked here so the caller gets the error directly instead of as a later event.
-        if size.cols == 0 || size.rows == 0 {
-            return Err(SessionError::Vt(conch_vt::Error::InvalidValue));
-        }
-        self.send(Message::Resize(size))
+        self.resizer().resize(size)
+    }
+
+    /// A handle that resizes this session from any thread (the render thread reports new grid
+    /// sizes; `Session` itself stays on its owner's thread).
+    pub fn resizer(&self) -> SessionResizer {
+        SessionResizer(self.messages.clone())
     }
 
     /// The visible screen as plain text (see [`Terminal::screen_text`]), including all output
@@ -1155,5 +1185,32 @@ mod key_tests {
         session.send_key(key(0x00, 0, "a")).expect("key"); // kVK_ANSI_A
         session.write_input(b"y".to_vec()).expect("input");
         wait_for_text(&session, "78 61 79"); // x a y
+    }
+
+    #[test]
+    fn a_resizer_resizes_from_another_thread() {
+        let session =
+            Session::spawn(sh("sleep 5"), GridSize { cols: 80, rows: 24 }).expect("spawn");
+        let resizer = session.resizer();
+        std::thread::spawn(move || {
+            resizer.resize(GridSize {
+                cols: 100,
+                rows: 30,
+            })
+        })
+        .join()
+        .expect("thread")
+        .expect("resize");
+        let resizer = session.resizer();
+        assert!(
+            resizer.resize(GridSize { cols: 0, rows: 5 }).is_err(),
+            "zero is rejected"
+        );
+        drop(session);
+        // After the session is gone, resizing just reports it.
+        assert!(matches!(
+            resizer.resize(GridSize { cols: 10, rows: 5 }),
+            Err(crate::SessionError::Closed)
+        ));
     }
 }

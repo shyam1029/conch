@@ -1,6 +1,6 @@
 [package]
 name = "conch-ffi"
-description = "The Rust API the Swift app calls, exported with UniFFI (ADR-0007). Control API only."
+description = "The Rust API the Swift app calls, bridged with swift-bridge (ADR-0007). Control API only."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,5 +17,9 @@ workspace = true
 
 [dependencies]
 conch-core = { path = "../conch-core" }
+conch-font = { path = "../conch-font" }
+conch-render = { path = "../conch-render" }
 conch-vt = { path = "../conch-vt" }
+objc2 = "0.6.5"
+objc2-quartz-core = "0.3.2"
 swift-bridge = "0.1.59"

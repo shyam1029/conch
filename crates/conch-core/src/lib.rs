@@ -22,9 +22,11 @@
 
 mod error;
 mod session;
+mod shell;
 
 pub use error::SessionError;
-pub use session::{Event, FrameSink, RenderStateReturn, Session};
+pub use session::{Event, FrameSink, RenderStateReturn, Session, SessionResizer};
+pub use shell::{login_shell, login_shell_with};
 
 /// The version of the Conch core crate, taken from `Cargo.toml` at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

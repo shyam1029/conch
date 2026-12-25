@@ -166,7 +166,11 @@ name = "conch-ffi"
 version = "0.0.0"
 dependencies = [
  "conch-core",
+ "conch-font",
+ "conch-render",
  "conch-vt",
+ "objc2",
+ "objc2-quartz-core",
  "swift-bridge",
 ]
 
