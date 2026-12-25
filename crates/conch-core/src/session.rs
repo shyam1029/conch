@@ -167,6 +167,8 @@ enum Message {
     Paste(String, bool, Sender<PasteOutcome>),
     /// The window gained or lost keyboard focus.
     Focus(bool),
+    /// A request for the selected text.
+    SelectionText(Sender<Option<String>>),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -353,6 +355,18 @@ impl Session {
     pub fn paste(&self, text: String, allow_unsafe: bool) -> Result<PasteOutcome, SessionError> {
         let (reply, answer) = mpsc::channel();
         self.send(Message::Paste(text, allow_unsafe, reply))?;
+        answer.recv().map_err(|_| SessionError::Closed)
+    }
+
+    /// The selected text, if anything is selected (wrapped lines joined, trailing spaces
+    /// trimmed). Waits for the IO thread's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn selection_text(&self) -> Result<Option<String>, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::SelectionText(reply))?;
         answer.recv().map_err(|_| SessionError::Closed)
     }
 
@@ -648,6 +662,35 @@ fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Se
     }
 }
 
+/// Turns a left-button event into a selection change. Returns whether the selection may have
+/// changed (so a new frame is needed).
+fn select(
+    terminal: &mut Terminal,
+    selecting: &mut bool,
+    event: &MouseEvent,
+    geometry: MouseGeometry,
+    started: Instant,
+) -> bool {
+    if event.button != Some(MouseButton::Left) {
+        return false;
+    }
+    match event.action {
+        MouseAction::Press => {
+            // Nanoseconds since the session started; wraps after centuries.
+            let now = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            terminal.select_press(geometry, event.x, event.y, now);
+            *selecting = true;
+        }
+        MouseAction::Motion if *selecting => terminal.select_drag(geometry, event.x, event.y),
+        MouseAction::Release if *selecting => {
+            terminal.select_release(geometry, event.x, event.y);
+            *selecting = false;
+        }
+        MouseAction::Motion | MouseAction::Release => return false,
+    }
+    true
+}
+
 /// Writes a paste the way the program expects (see [`Session::paste`]).
 fn paste(
     terminal: &mut Terminal,
@@ -673,15 +716,23 @@ fn paste(
     }
 }
 
-/// Typing returns the view to the live screen, as in every terminal.
+/// Typing returns the view to the live screen, as in every terminal, and clears the selection
+/// (as in Ghostty).
 fn scroll_to_bottom(
     terminal: &mut Terminal,
     renderer: &mut Option<Renderer>,
     events: &Sender<Event>,
 ) {
     let bar = terminal.scrollbar();
-    if bar.offset + bar.len < bar.total {
+    let scrolled = bar.offset + bar.len < bar.total;
+    if scrolled {
         terminal.scroll_viewport(ScrollTo::Bottom);
+    }
+    let selected = terminal.has_selection();
+    if selected {
+        terminal.clear_selection();
+    }
+    if scrolled || selected {
         changed(renderer, terminal, events);
     }
 }
@@ -789,6 +840,10 @@ fn io_loop(
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
     let mut last_focus: Option<bool> = None;
+    // Whether the left button is down for a selection (drags extend it).
+    let mut selecting = false;
+    // The clock for telling double and triple clicks apart.
+    let started = Instant::now();
     let mut key_bytes = Vec::new();
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
@@ -850,11 +905,25 @@ fn io_loop(
             }
             Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
             Message::Mouse(event, geometry) => {
-                key_bytes.clear();
-                mouse.encode(&terminal, geometry, &event, &mut key_bytes);
-                writer.send_droppable(&key_bytes);
+                // Programs that track the mouse get it, unless Shift is held (Shift-drag
+                // selects in every terminal); otherwise the left button selects text.
+                if terminal.mouse_tracking() && !event.mods.contains(Mods::SHIFT) {
+                    key_bytes.clear();
+                    mouse.encode(&terminal, geometry, &event, &mut key_bytes);
+                    writer.send_droppable(&key_bytes);
+                } else if select(&mut terminal, &mut selecting, &event, geometry, started) {
+                    changed(&mut renderer, &mut terminal, events);
+                }
             }
-            Message::ResetMouse => mouse.reset_buttons(),
+            Message::ResetMouse => {
+                mouse.reset_buttons();
+                terminal.select_reset();
+                selecting = false;
+            }
+            Message::SelectionText(reply) => {
+                // The requester may have given up waiting; then the answer is simply dropped.
+                let _ = reply.send(terminal.selection_text().ok().flatten());
+            }
             Message::Paste(text, allow_unsafe, reply) => {
                 let outcome = paste(&mut terminal, writer, &text, allow_unsafe, events);
                 if outcome == PasteOutcome::Pasted {
@@ -1869,5 +1938,71 @@ mod key_tests {
             .count();
         assert!(accepted < WRITE_QUEUE_CHUNKS * 2, "the queue never filled");
         assert!(!writer.send(&chunk, &mpsc::channel().0), "still full");
+    }
+
+    fn left(action: MouseAction, x: f32, y: f32, mods: conch_vt::Mods) -> MouseEvent {
+        MouseEvent {
+            action,
+            button: Some(MouseButton::Left),
+            mods,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn dragging_selects_text_when_the_program_does_not_track_the_mouse() {
+        let session = Session::spawn(sh("printf 'hello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let none = conch_vt::Mods::NONE;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
+        // Typing clears it.
+        session.write_input(b"x".to_vec()).expect("input");
+        assert_eq!(session.selection_text().expect("text"), None);
+    }
+
+    #[test]
+    fn shift_selects_even_when_the_program_tracks_the_mouse() {
+        let session =
+            Session::spawn(sh("printf '\\033[?1000hhello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let none = conch_vt::Mods::NONE;
+        // Without Shift the program gets the clicks: nothing is selected.
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(session.selection_text().expect("text"), None);
+        let shift = conch_vt::Mods::SHIFT;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
     }
 }

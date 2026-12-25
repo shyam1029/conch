@@ -110,6 +110,9 @@ pub struct Terminal {
     grapheme_clustering: bool,
     /// The last byte written was ESC, so a following `c` completes a reset (RIS).
     after_esc: bool,
+    /// The mouse selection gesture, created on first use and freed with the terminal (it
+    /// holds tracked references into the terminal's pages).
+    pub(crate) selector: Option<crate::selection::Selector>,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
@@ -159,6 +162,7 @@ impl Terminal {
             render_state_out: Arc::new(AtomicBool::new(false)),
             grapheme_clustering: false,
             after_esc: false,
+            selector: None,
         };
         terminal.install_callbacks()?;
         Ok(terminal)
@@ -478,6 +482,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // The selection gesture first, while the terminal it tracks is still alive.
+        if let Some(selector) = self.selector.take() {
+            selector.free(self.raw.as_ptr());
+        }
         // SAFETY: `self.raw` came from a successful `ghostty_terminal_new` and has not been freed:
         // this is the only place that frees it, `drop` runs at most once, and the handle is never
         // used again afterwards.

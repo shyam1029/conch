@@ -334,7 +334,7 @@ extension TerminalView {
     }
 }
 
-// MARK: - Paste
+// MARK: - Copy and paste
 
 extension TerminalView: NSMenuItemValidation {
     /// Edit > Paste (⌘V): pasted the way the program expects (marked as a paste if it asked,
@@ -351,7 +351,22 @@ extension TerminalView: NSMenuItemValidation {
         }
     }
 
+    /// Edit > Copy (⌘C): the selection to the pasteboard.
+    @objc func copy(_ sender: Any?) {
+        copySelection()
+    }
+
+    /// Puts the selected text on the general pasteboard; nothing happens without a selection.
+    func copySelection() {
+        guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) {
+            return surface?.selectionText() != nil
+        }
         if menuItem.action == #selector(paste(_:)) {
             // Asks whether there's text without reading it (it may be large or provided lazily).
             return surface != nil && !confirmingPaste
@@ -461,6 +476,10 @@ extension TerminalView {
         let position = pixelPosition(of: event)
         surface.mouseEvent(
             action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
+        // Copy-on-select: whatever the left button selected goes to the pasteboard on release.
+        if action == 1, button == 1 {
+            copySelection()
+        }
     }
 
     /// The event's position in pixels from the view's top-left, as Rust measures.

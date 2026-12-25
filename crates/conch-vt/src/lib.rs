@@ -13,6 +13,7 @@ mod mouse;
 mod paste;
 mod render;
 mod screen_text;
+mod selection;
 mod terminal;
 pub mod unicode;
 
