@@ -23,6 +23,8 @@ void __swift_bridge__$TerminalSurface$resize(void* self, uint32_t width_px, uint
 void __swift_bridge__$TerminalSurface$set_visible(void* self, bool visible);
 void __swift_bridge__$TerminalSurface$set_focused(void* self, bool focused);
 struct __private__OptionI32 __swift_bridge__$TerminalSurface$poll_exit_code(void* self);
+void* __swift_bridge__$TerminalSurface$selection_text(void* self);
+bool __swift_bridge__$TerminalSurface$has_selection(void* self);
 uint64_t __swift_bridge__$TerminalSurface$frames_presented(void* self);
 uint16_t __swift_bridge__$TerminalSurface$columns(void* self);
 uint16_t __swift_bridge__$TerminalSurface$rows(void* self);

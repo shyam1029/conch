@@ -414,6 +414,25 @@ impl TerminalSurface {
         self.running.as_ref().ok()?.session.screen_text().ok()
     }
 
+    /// The selected text, for the pasteboard (copy-on-select and Edit > Copy), or `None` if
+    /// nothing is selected or the terminal isn't running.
+    pub fn selection_text(&self) -> Option<String> {
+        self.running
+            .as_ref()
+            .ok()?
+            .session
+            .selection_text()
+            .ok()
+            .flatten()
+    }
+
+    /// Whether anything is selected, without waiting (for enabling Edit > Copy).
+    pub fn has_selection(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.has_selection())
+    }
+
     /// Frames drawn into the layer so far.
     pub fn frames_presented(&self) -> u64 {
         self.stats.frames_presented.load(Ordering::Relaxed)
