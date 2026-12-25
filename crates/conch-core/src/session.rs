@@ -1127,9 +1127,9 @@ mod key_tests {
 
     #[test]
     fn option_as_alt_applies_to_typed_keys() {
-        // `od -c` shows the raw bytes a key produced.
+        // `od -tx1` shows the raw bytes a key produced, in hex.
         let session = Session::spawn(
-            sh("stty raw -echo; echo ready; dd bs=1 count=2 2>/dev/null | od -An -c"),
+            sh("stty raw -echo; echo ready; dd bs=1 count=2 2>/dev/null | od -An -tx1 | tr -s ' '"),
             GridSize { cols: 80, rows: 24 },
         )
         .expect("spawn");
@@ -1140,6 +1140,20 @@ mod key_tests {
         let mut alt_b = key(0x0B, 1 << 19, "b"); // kVK_ANSI_B + Option
         alt_b.unshifted = Some('b');
         session.send_key(alt_b).expect("alt-b");
-        wait_for_text(&session, "033   b");
+        wait_for_text(&session, "1b 62"); // ESC b
+    }
+
+    #[test]
+    fn keys_and_raw_input_arrive_in_the_order_sent() {
+        let session = Session::spawn(
+            sh("stty raw -echo; echo ready; dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -s ' '"),
+            GridSize { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        wait_for_text(&session, "ready");
+        session.write_input(b"x".to_vec()).expect("input");
+        session.send_key(key(0x00, 0, "a")).expect("key"); // kVK_ANSI_A
+        session.write_input(b"y".to_vec()).expect("input");
+        wait_for_text(&session, "78 61 79"); // x a y
     }
 }

@@ -25,7 +25,7 @@
 //! ```
 
 use std::fmt;
-use std::ops::BitOr;
+use std::ops::{BitOr, BitOrAssign};
 use std::ptr::{self, NonNull};
 
 use conch_vt_sys as sys;
@@ -44,8 +44,24 @@ impl Key {
     pub const A: Key = Key(sys::GHOSTTY_KEY_A);
     /// Return.
     pub const ENTER: Key = Key(sys::GHOSTTY_KEY_ENTER);
+    /// Tab.
+    pub const TAB: Key = Key(sys::GHOSTTY_KEY_TAB);
+    /// Space bar.
+    pub const SPACE: Key = Key(sys::GHOSTTY_KEY_SPACE);
+    /// Backspace (labelled "delete" on Mac keyboards).
+    pub const BACKSPACE: Key = Key(sys::GHOSTTY_KEY_BACKSPACE);
+    /// Forward delete.
+    pub const DELETE: Key = Key(sys::GHOSTTY_KEY_DELETE);
+    /// Escape.
+    pub const ESCAPE: Key = Key(sys::GHOSTTY_KEY_ESCAPE);
     /// Up arrow.
     pub const ARROW_UP: Key = Key(sys::GHOSTTY_KEY_ARROW_UP);
+    /// Down arrow.
+    pub const ARROW_DOWN: Key = Key(sys::GHOSTTY_KEY_ARROW_DOWN);
+    /// Left arrow.
+    pub const ARROW_LEFT: Key = Key(sys::GHOSTTY_KEY_ARROW_LEFT);
+    /// Right arrow.
+    pub const ARROW_RIGHT: Key = Key(sys::GHOSTTY_KEY_ARROW_RIGHT);
     /// F1.
     pub const F1: Key = Key(sys::GHOSTTY_KEY_F1);
     /// Enter on the numeric keypad.
@@ -179,7 +195,8 @@ impl Key {
             0x7C => GHOSTTY_KEY_ARROW_RIGHT,
             0x7D => GHOSTTY_KEY_ARROW_DOWN,
             0x7E => GHOSTTY_KEY_ARROW_UP,
-            // JIS Eisu/Kana and unused codes.
+            // Unused codes, and JIS Eisu (0x66) / Kana (0x68): libghostty-vt 1.1.0 has no
+            // Lang1/Lang2 keys, and they send nothing anyway.
             _ => GHOSTTY_KEY_UNIDENTIFIED,
         })
     }
@@ -224,8 +241,13 @@ impl Mods {
         self.0 & other.0 == other.0
     }
 
+    /// Whether no modifier is set.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     /// Maps raw `NSEvent.ModifierFlags` bits, including the device-dependent bits that tell left
-    /// from right.
+    /// from right. With both keys of a pair held, the right one is reported (as Ghostty does).
     pub fn from_macos_flags(flags: u64) -> Mods {
         // NSEvent.ModifierFlags (device-independent).
         const CAPS_LOCK: u64 = 1 << 16;
@@ -247,14 +269,14 @@ impl Mods {
             (COMMAND, RIGHT_COMMAND, Mods::SUPER, Mods::SUPER_SIDE),
         ] {
             if flags & modifier != 0 {
-                mods = mods | mod_bit;
+                mods |= mod_bit;
                 if flags & right != 0 {
-                    mods = mods | side_bit;
+                    mods |= side_bit;
                 }
             }
         }
         if flags & CAPS_LOCK != 0 {
-            mods = mods | Mods::CAPS_LOCK;
+            mods |= Mods::CAPS_LOCK;
         }
         mods
     }
@@ -264,6 +286,12 @@ impl BitOr for Mods {
     type Output = Mods;
     fn bitor(self, rhs: Mods) -> Mods {
         Mods(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Mods {
+    fn bitor_assign(&mut self, rhs: Mods) {
+        self.0 |= rhs.0;
     }
 }
 
@@ -297,8 +325,10 @@ pub struct KeyEvent {
     /// Modifiers the keyboard layout used to produce `text` (for example Shift for "A"), so the
     /// encoder doesn't apply them again.
     pub consumed_mods: Mods,
-    /// The text the key produced on the current layout (`NSEvent.characters`). Control
-    /// characters and macOS's private-use function-key characters are ignored automatically.
+    /// The text the key produced on the current layout (`NSEvent.characters`). Text containing
+    /// control characters (C0, DEL, C1) or macOS's private-use function-key characters is ignored
+    /// automatically; the key is then encoded from [`key`](Self::key) and the modifiers (so
+    /// Ctrl+letter works on any layout).
     pub text: String,
     /// The character the key produces without modifiers (for the kitty protocol and
     /// option-as-alt).
@@ -336,7 +366,7 @@ pub struct KeyEncoder {
 // SAFETY: both handles are owned exclusively by this value; libghostty-vt creates no threads and
 // keeps no thread-local state, so they may move between threads. All calls on them take
 // `&mut self` (or `self` in `Drop`), so only one thread uses them at a time. The event never keeps
-// a pointer to caller text past `encode` (it's cleared before returning).
+// a pointer to caller text past `encode`: a guard clears it on every path, including panics.
 unsafe impl Send for KeyEncoder {}
 
 impl KeyEncoder {
@@ -416,6 +446,8 @@ impl KeyEncoder {
                 },
             ));
         }
+        // From here until it's dropped (on return or unwind), the event points into `event.text`.
+        let _clear_text = ClearText(self.event);
 
         let mut buf = [0_u8; 128];
         let mut written = 0;
@@ -445,17 +477,6 @@ impl KeyEncoder {
                 out.truncate(start + again.min(written));
             }
             Err(err) => panic!("libghostty-vt rejected key encoding: {err}"),
-        }
-
-        // SAFETY: as above. A zero-length string clears the text; its pointer isn't read.
-        unsafe {
-            check(sys::ghostty_key_event_set_utf8(
-                ev,
-                sys::GhosttyString {
-                    ptr: ptr::null(),
-                    len: 0,
-                },
-            ));
         }
     }
 
@@ -510,6 +531,26 @@ impl fmt::Debug for KeyEncoder {
     }
 }
 
+/// Clears a key event's text when dropped, so the event never keeps pointing at caller memory.
+struct ClearText(NonNull<sys::GhosttyKeyEventImpl>);
+
+impl Drop for ClearText {
+    fn drop(&mut self) {
+        // SAFETY: the event handle is live (owned by the `KeyEncoder` that created this guard and
+        // outlives it). A zero-length string clears the text; its pointer isn't read. The result
+        // is ignored: it fails only for a NULL handle, and panicking in `drop` could abort.
+        let _ = unsafe {
+            sys::ghostty_key_event_set_utf8(
+                self.0.as_ptr(),
+                sys::GhosttyString {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+            )
+        };
+    }
+}
+
 fn action(action: KeyAction) -> sys::GhosttyKeyAction {
     match action {
         KeyAction::Press => sys::GHOSTTY_KEY_ACTION_PRESS,
@@ -518,10 +559,11 @@ fn action(action: KeyAction) -> sys::GhosttyKeyAction {
     }
 }
 
-/// libghostty-vt wants no C0 controls, DEL or macOS function-key characters (U+F700–U+F8FF) as
-/// key text: for those keys it encodes from the physical key instead.
+/// libghostty-vt wants no control characters or macOS function-key characters (U+F700–U+F8FF) as
+/// key text: for those keys it encodes from the physical key instead. C1 controls are dropped too,
+/// since some programs treat them as escape sequences.
 fn sendable_text(text: &str) -> &str {
-    let unsendable = |c: char| c < ' ' || c == '\u{7f}' || ('\u{F700}'..='\u{F8FF}').contains(&c);
+    let unsendable = |c: char| c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c);
     if text.chars().any(unsendable) {
         ""
     } else {
@@ -721,6 +763,50 @@ mod tests {
         encoder.encode(&terminal, &press(VK_A, 0, "a"), &mut out);
         encoder.encode(&terminal, &press(VK_B, 0, "b"), &mut out);
         assert_eq!(out, b"xab");
+    }
+
+    #[test]
+    fn both_shift_keys_report_the_right_one() {
+        let mods = Mods::from_macos_flags(NS_SHIFT | NX_LEFT_SHIFT | NX_RIGHT_SHIFT);
+        assert!(mods.contains(Mods::SHIFT | Mods::SHIFT_SIDE));
+    }
+
+    #[test]
+    fn modified_special_keys() {
+        let up = |flags| encode_one(&press(VK_UP, flags, ""));
+        assert_eq!(up(NS_SHIFT), b"\x1b[1;2A");
+        assert_eq!(up(NS_CONTROL), b"\x1b[1;5A");
+    }
+
+    #[test]
+    fn repeats_send_like_presses() {
+        let mut repeat = press(VK_A, 0, "a");
+        repeat.action = KeyAction::Repeat;
+        assert_eq!(encode_one(&repeat), b"a");
+    }
+
+    #[test]
+    fn kitty_report_events_sends_releases() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        let mut encoder = KeyEncoder::new();
+        terminal.write(b"\x1b[>3u"); // disambiguate + report event types
+        let mut release = press(VK_A, 0, "a");
+        release.action = KeyAction::Release;
+        release.unshifted = Some('a');
+        assert_eq!(encode(&terminal, &mut encoder, &release), b"\x1b[97;1:3u");
+    }
+
+    #[test]
+    fn c1_control_text_is_not_sent() {
+        // U+009B is a C1 "CSI"; it must never reach the program as text.
+        let out = encode_one(&press(VK_A, 0, "\u{9b}"));
+        assert!(!out.windows(2).any(|w| w == [0xC2, 0x9B]), "{out:?}");
+    }
+
+    #[test]
+    fn long_text_uses_the_retry_path() {
+        let text = "é".repeat(150); // 300 bytes: more than the 128-byte first buffer
+        assert_eq!(encode_one(&press(VK_A, 0, &text)), text.as_bytes());
     }
 
     #[test]
