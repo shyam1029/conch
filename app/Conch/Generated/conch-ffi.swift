@@ -108,6 +108,10 @@ extension TerminalSurfaceRef {
         { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
     }
 
+    public func hasSelection() -> Bool {
+        __swift_bridge__$TerminalSurface$has_selection(ptr)
+    }
+
     public func framesPresented() -> UInt64 {
         __swift_bridge__$TerminalSurface$frames_presented(ptr)
     }

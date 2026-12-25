@@ -64,6 +64,10 @@ impl Terminal {
         let formatter = Formatter::new(self)?;
         formatter.select(&selection)?;
         let bytes = formatter.format()?;
+        // Only blank cells selected: nothing to copy (an empty copy would wipe the clipboard).
+        if bytes.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 }

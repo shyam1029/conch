@@ -301,6 +301,8 @@ impl Terminal {
     /// Resets the terminal to its initial state (like the `RIS` escape sequence): clears the
     /// screen and scrollback and resets modes. The size is kept.
     pub fn reset(&mut self) {
+        // A selection gesture in progress doesn't survive a reset.
+        self.select_reset();
         // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe { sys::ghostty_terminal_reset(self.raw.as_ptr()) }
         self.after_esc = false;

@@ -426,6 +426,13 @@ impl TerminalSurface {
             .flatten()
     }
 
+    /// Whether anything is selected, without waiting (for enabling Edit > Copy).
+    pub fn has_selection(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.has_selection())
+    }
+
     /// Frames drawn into the layer so far.
     pub fn frames_presented(&self) -> u64 {
         self.stats.frames_presented.load(Ordering::Relaxed)

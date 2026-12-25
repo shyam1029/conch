@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -198,6 +200,8 @@ pub struct Session {
     messages: Sender<Message>,
     events: Receiver<Event>,
     io_thread: Option<JoinHandle<()>>,
+    /// Whether anything is selected, kept current by the IO thread (read without waiting).
+    selected: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -248,6 +252,7 @@ impl Session {
         let (messages, inbox) = mpsc::channel();
         let (event_sender, events) = mpsc::channel();
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
+        let selected = Arc::new(AtomicBool::new(false));
 
         let reader_messages = messages.clone();
         // The reader thread is detached on purpose: it stops by itself once the program side of
@@ -257,14 +262,26 @@ impl Session {
             .name("conch-pty-reader".into())
             .spawn(move || read_loop(reader, &reader_messages))?;
 
-        let io_thread = thread::Builder::new()
-            .name("conch-io".into())
-            .spawn(move || io_loop(terminal, pty, &writer, renderer, &inbox, &event_sender))?;
+        let io_thread = thread::Builder::new().name("conch-io".into()).spawn({
+            let selected = Arc::clone(&selected);
+            move || {
+                io_loop(
+                    terminal,
+                    pty,
+                    &writer,
+                    renderer,
+                    &inbox,
+                    &event_sender,
+                    &selected,
+                );
+            }
+        })?;
 
         Ok(Self {
             messages,
             events,
             io_thread: Some(io_thread),
+            selected,
         })
     }
 
@@ -367,7 +384,19 @@ impl Session {
     pub fn selection_text(&self) -> Result<Option<String>, SessionError> {
         let (reply, answer) = mpsc::channel();
         self.send(Message::SelectionText(reply))?;
-        answer.recv().map_err(|_| SessionError::Closed)
+        // Bounded: under a flood of output the IO thread may be far behind, and the caller is
+        // usually the main thread. No answer in time means nothing to copy this time.
+        match answer.recv_timeout(SELECTION_WAIT) {
+            Ok(text) => Ok(text),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
+        }
+    }
+
+    /// Whether anything is selected, without waiting for the IO thread (for enabling Edit >
+    /// Copy). Current as of the last message the IO thread handled.
+    pub fn has_selection(&self) -> bool {
+        self.selected.load(Ordering::Relaxed)
     }
 
     /// Tells programs that asked for focus reports (mode 1004) that the window gained or lost
@@ -470,6 +499,9 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
 fn send_replies(terminal: &mut Terminal, writer: &Writer, events: &Sender<Event>) {
     let _ = writer.send(&terminal.take_replies(), events);
 }
+
+/// How long `Session::selection_text` waits for the IO thread.
+const SELECTION_WAIT: Duration = Duration::from_millis(500);
 
 /// Chunks of input waiting for the program; beyond this, more input is dropped.
 const WRITE_QUEUE_CHUNKS: usize = 256;
@@ -662,33 +694,69 @@ fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Se
     }
 }
 
-/// Turns a left-button event into a selection change. Returns whether the selection may have
-/// changed (so a new frame is needed).
-fn select(
-    terminal: &mut Terminal,
-    selecting: &mut bool,
-    event: &MouseEvent,
-    geometry: MouseGeometry,
-    started: Instant,
-) -> bool {
-    if event.button != Some(MouseButton::Left) {
-        return false;
+/// Where the left button's press went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    None,
+    Program,
+    Select,
+}
+
+/// Where a mouse event goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Program,
+    Select,
+    Nowhere,
+}
+
+/// Programs that track the mouse get it, unless Shift is held at the press (Shift-drag selects
+/// in every terminal); otherwise the left button selects text. A left drag and release follow
+/// their press.
+fn route_mouse(terminal: &Terminal, grab: &mut Grab, event: &MouseEvent) -> Route {
+    let program = terminal.mouse_tracking();
+    let left = event.button == Some(MouseButton::Left);
+    match (event.action, left) {
+        (MouseAction::Press, true) => {
+            *grab = if program && !event.mods.contains(Mods::SHIFT) {
+                Grab::Program
+            } else {
+                Grab::Select
+            };
+        }
+        (MouseAction::Motion | MouseAction::Release, true) if *grab != Grab::None => {}
+        // Other buttons, plain motion, or a left event without its press: the program's, if
+        // it tracks the mouse.
+        _ => {
+            return if program {
+                Route::Program
+            } else {
+                Route::Nowhere
+            };
+        }
     }
+    let route = if *grab == Grab::Program {
+        Route::Program
+    } else {
+        Route::Select
+    };
+    if event.action == MouseAction::Release {
+        *grab = Grab::None;
+    }
+    route
+}
+
+/// Applies a left-button event (already routed to selection) to the selection.
+fn select(terminal: &mut Terminal, event: &MouseEvent, geometry: MouseGeometry, started: Instant) {
     match event.action {
         MouseAction::Press => {
             // Nanoseconds since the session started; wraps after centuries.
             let now = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             terminal.select_press(geometry, event.x, event.y, now);
-            *selecting = true;
         }
-        MouseAction::Motion if *selecting => terminal.select_drag(geometry, event.x, event.y),
-        MouseAction::Release if *selecting => {
-            terminal.select_release(geometry, event.x, event.y);
-            *selecting = false;
-        }
-        MouseAction::Motion | MouseAction::Release => return false,
+        MouseAction::Motion => terminal.select_drag(geometry, event.x, event.y),
+        MouseAction::Release => terminal.select_release(geometry, event.x, event.y),
     }
-    true
 }
 
 /// Writes a paste the way the program expects (see [`Session::paste`]).
@@ -834,14 +902,16 @@ fn io_loop(
     mut renderer: Option<Renderer>,
     inbox: &Receiver<Message>,
     events: &Sender<Event>,
+    selected: &AtomicBool,
 ) {
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
     let mut last_focus: Option<bool> = None;
-    // Whether the left button is down for a selection (drags extend it).
-    let mut selecting = false;
+    // Where the left button's press went, so its drags and release follow it whatever Shift or
+    // the program's mouse mode do meanwhile.
+    let mut grab = Grab::None;
     // The clock for telling double and triple clicks apart.
     let started = Instant::now();
     let mut key_bytes = Vec::new();
@@ -849,6 +919,7 @@ fn io_loop(
         renderer.publish_if_due(&mut terminal, events); // the first frame
     }
     loop {
+        selected.store(terminal.has_selection(), Ordering::Relaxed);
         // Normally wait for the next message; while a frame waits only for time (a render hold to
         // time out, a retry), wake up then.
         let deadline = renderer.as_ref().and_then(Renderer::deadline);
@@ -904,21 +975,28 @@ fn io_loop(
                 let _ = writer.send(&key_bytes, events);
             }
             Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
-            Message::Mouse(event, geometry) => {
-                // Programs that track the mouse get it, unless Shift is held (Shift-drag
-                // selects in every terminal); otherwise the left button selects text.
-                if terminal.mouse_tracking() && !event.mods.contains(Mods::SHIFT) {
+            Message::Mouse(event, geometry) => match route_mouse(&terminal, &mut grab, &event) {
+                Route::Program => {
+                    // A click for the program ends any selection (so releasing it doesn't copy
+                    // an old one again).
+                    if event.action == MouseAction::Press && terminal.has_selection() {
+                        terminal.clear_selection();
+                        changed(&mut renderer, &mut terminal, events);
+                    }
                     key_bytes.clear();
                     mouse.encode(&terminal, geometry, &event, &mut key_bytes);
                     writer.send_droppable(&key_bytes);
-                } else if select(&mut terminal, &mut selecting, &event, geometry, started) {
+                }
+                Route::Select => {
+                    select(&mut terminal, &event, geometry, started);
                     changed(&mut renderer, &mut terminal, events);
                 }
-            }
+                Route::Nowhere => {}
+            },
             Message::ResetMouse => {
                 mouse.reset_buttons();
                 terminal.select_reset();
-                selecting = false;
+                grab = Grab::None;
             }
             Message::SelectionText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
@@ -2004,5 +2082,61 @@ mod key_tests {
             session.selection_text().expect("text").as_deref(),
             Some("hello")
         );
+    }
+
+    #[test]
+    fn a_release_follows_the_press_whatever_shift_does_meanwhile() {
+        // Press without Shift goes to the program, so its release must too (even with Shift).
+        let session =
+            Session::spawn(hex_reader("\\033[?1000h\\033[?1006h", 18), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        let none = conch_vt::Mods::NONE;
+        let shift = conch_vt::Mods::SHIFT;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        // ESC [ < 0 ; 1 ; 1 M  then  ESC [ < 4 ; 1 ; 1 m (4 = Shift held on release).
+        let screen = wait_for_screen(&session, "6d");
+        assert!(
+            screen.contains("4d") && screen.contains("6d"),
+            "press and release: {screen}"
+        );
+        assert_eq!(session.selection_text().expect("text"), None);
+    }
+
+    #[test]
+    fn a_click_for_the_program_clears_an_old_selection() {
+        let session =
+            Session::spawn(sh("printf '\\033[?1000hhello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let shift = conch_vt::Mods::SHIFT;
+        let none = conch_vt::Mods::NONE;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        // Shift let go before the button: the selection still ends normally.
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
+        assert!(session.has_selection());
+        // A later plain click goes to the program; the old selection mustn't be copied again.
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(session.selection_text().expect("text"), None);
+        assert!(!session.has_selection());
     }
 }

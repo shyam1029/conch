@@ -449,4 +449,56 @@ mod tests {
         terminal.clear_selection();
         assert_eq!(terminal.selection_text().expect("text"), None);
     }
+
+    #[test]
+    fn a_blank_selection_has_no_text() {
+        let mut terminal = terminal();
+        let (x, y) = at(0, 5);
+        terminal.select_press(GEOMETRY, x, y, 0);
+        let (x, y) = end_of(10, 5);
+        terminal.select_drag(GEOMETRY, x, y);
+        terminal.select_release(GEOMETRY, x, y);
+        assert_eq!(
+            terminal.selection_text().expect("text"),
+            None,
+            "nothing to copy"
+        );
+    }
+
+    #[test]
+    fn dragging_back_to_the_start_leaves_no_stale_selection() {
+        let mut terminal = terminal();
+        let (x, y) = at(0, 0);
+        terminal.select_press(GEOMETRY, x, y, 0);
+        let (dx, dy) = end_of(5, 0);
+        terminal.select_drag(GEOMETRY, dx, dy);
+        terminal.select_drag(GEOMETRY, x, y);
+        terminal.select_release(GEOMETRY, x, y);
+        let text = terminal.selection_text().expect("text");
+        assert!(
+            text.as_deref() != Some("hello "),
+            "stale selection kept: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_reset_clears_the_selection() {
+        let mut terminal = terminal();
+        let (x, y) = at(8, 0);
+        terminal.select_press(GEOMETRY, x, y, 0);
+        terminal.select_release(GEOMETRY, x, y);
+        terminal.select_press(GEOMETRY, x, y, 100_000_000);
+        assert!(terminal.has_selection());
+        terminal.reset();
+        assert!(!terminal.has_selection());
+        terminal.write(b"again");
+        let (x, y) = at(0, 0);
+        terminal.select_press(GEOMETRY, x, y, 5_000_000_000);
+        let (x, y) = end_of(4, 0);
+        terminal.select_drag(GEOMETRY, x, y);
+        assert_eq!(
+            terminal.selection_text().expect("text").as_deref(),
+            Some("again")
+        );
+    }
 }

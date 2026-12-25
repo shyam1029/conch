@@ -60,6 +60,8 @@ mod ffi {
         fn poll_exit_code(&mut self) -> Option<i32>;
         #[swift_bridge(swift_name = "selectionText")]
         fn selection_text(&self) -> Option<String>;
+        #[swift_bridge(swift_name = "hasSelection")]
+        fn has_selection(&self) -> bool;
         #[swift_bridge(swift_name = "framesPresented")]
         fn frames_presented(&self) -> u64;
         fn columns(&self) -> u16;

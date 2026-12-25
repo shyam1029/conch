@@ -358,14 +358,19 @@ extension TerminalView: NSMenuItemValidation {
 
     /// Puts the selected text on the general pasteboard; nothing happens without a selection.
     func copySelection() {
+        // Asks for the text directly: `hasSelection()` can lag the mouse events just sent (a fast
+        // double click), while this request is queued behind them. It waits at most 500 ms.
         guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pasteboard = NSPasteboard.general
+        // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
+        guard pasteboard.string(forType: .string) != text else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(copy(_:)) {
-            return surface?.selectionText() != nil
+            return surface?.hasSelection() == true
         }
         if menuItem.action == #selector(paste(_:)) {
             // Asks whether there's text without reading it (it may be large or provided lazily).
