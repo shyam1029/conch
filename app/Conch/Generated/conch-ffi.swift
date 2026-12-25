@@ -76,8 +76,8 @@ extension TerminalSurfaceRefMut {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
 
-    public func scroll(_ delta_y: Double, _ precise: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
-        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, modifier_flags, x_px, y_px)
+    public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
     }
 }
 public class TerminalSurfaceRef {

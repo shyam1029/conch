@@ -34,6 +34,8 @@ final class TerminalView: NSView {
     private var markedText = ""
     /// Keys whose press was sent to the program, so only those get a release.
     private var keysDown: Set<UInt16> = []
+    /// This view's own tracking area (for mouse-moved events), replaced when it updates.
+    private var mouseArea: NSTrackingArea?
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -337,24 +339,31 @@ extension TerminalView {
     /// events while its window is key.
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        for area in trackingAreas {
-            removeTrackingArea(area)
+        // Only this view's own area is replaced; AppKit may keep others on the view.
+        if let mouseArea {
+            removeTrackingArea(mouseArea)
         }
-        addTrackingArea(
-            NSTrackingArea(
-                rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
-                owner: self))
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self)
+        addTrackingArea(area)
+        mouseArea = area
     }
 
     override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
     override func mouseUp(with event: NSEvent) { mouse(event, action: 1, button: 1) }
     override func mouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 1) }
+    // Right-click (and Control-click, which AppKit turns into one) goes to programs that track
+    // the mouse; there's no context menu yet. If one is added, show it only when the program
+    // doesn't track the mouse.
     override func rightMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 2) }
     override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }
     override func rightMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 2) }
-    override func otherMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 3) }
-    override func otherMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 3) }
-    override func otherMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 3) }
+    // AppKit reports every other button as `otherMouse…`; only the middle one (button 2) is
+    // reported. Back and forward buttons aren't terminal mouse buttons.
+    override func otherMouseDown(with event: NSEvent) { middleMouse(event, action: 0) }
+    override func otherMouseUp(with event: NSEvent) { middleMouse(event, action: 1) }
+    override func otherMouseDragged(with event: NSEvent) { middleMouse(event, action: 2) }
     override func mouseMoved(with event: NSEvent) { mouse(event, action: 2, button: 0) }
 
     override func scrollWheel(with event: NSEvent) {
@@ -362,18 +371,32 @@ extension TerminalView {
             super.scrollWheel(with: event)
             return
         }
+        // Only vertical scrolling for now (Shift+wheel on a mouse arrives as horizontal).
+        guard event.scrollingDeltaY != 0 else { return }
         let position = pixelPosition(of: event)
+        let momentum = !event.momentumPhase.isEmpty
+        let began = event.phase.contains(.began) || event.phase.contains(.mayBegin)
         surface.scroll(
-            event.scrollingDeltaY, event.hasPreciseScrollingDeltas,
+            event.scrollingDeltaY, event.hasPreciseScrollingDeltas, momentum, began,
             UInt64(event.modifierFlags.rawValue), position.x, position.y)
+    }
+
+    private func middleMouse(_ event: NSEvent, action: UInt8) {
+        if event.buttonNumber == 2 {
+            mouse(event, action: action, button: 3)
+        }
     }
 
     /// Sends a mouse event to Rust (`action` 0 press, 1 release, 2 motion; `button` 0 none,
     /// 1 left, 2 right, 3 middle), which reports it to the program if it tracks the mouse.
     private func mouse(_ event: NSEvent, action: UInt8, button: UInt8) {
         guard let surface else { return }
-        if action == 0, window?.firstResponder !== self {
-            window?.makeFirstResponder(self)
+        if action == 0 {
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            // A click ends any composition in progress (the preedit would stay stuck otherwise).
+            cancelComposition()
         }
         let position = pixelPosition(of: event)
         surface.mouseEvent(

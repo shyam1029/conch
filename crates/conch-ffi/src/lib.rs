@@ -86,6 +86,8 @@ mod ffi {
             &mut self,
             delta_y: f64,
             precise: bool,
+            momentum: bool,
+            began: bool,
             modifier_flags: u64,
             x_px: f64,
             y_px: f64,

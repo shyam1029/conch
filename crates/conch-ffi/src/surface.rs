@@ -196,9 +196,13 @@ impl TerminalSurface {
         self.send(RenderMsg::Visible(visible));
     }
 
-    /// Whether the window has keyboard focus.
+    /// Whether the window has keyboard focus. Losing it also forgets held mouse buttons (their
+    /// releases go to another window).
     pub fn set_focused(&self, focused: bool) {
         self.send(RenderMsg::Focus(focused));
+        if !focused && let Ok(running) = &self.running {
+            let _ = running.session.reset_mouse_buttons();
+        }
     }
 
     /// The program's exit code once it has exited (128 + signal number if a signal stopped it),
@@ -314,33 +318,50 @@ impl TerminalSurface {
     /// the mouse (selection, for programs that don't, comes with M1 T13).
     pub fn mouse_event(&self, action: u8, button: u8, modifier_flags: u64, x_px: f64, y_px: f64) {
         let Ok(running) = &self.running else { return };
-        let event = MouseEvent {
-            action: match action {
-                1 => MouseAction::Release,
-                2 => MouseAction::Motion,
-                _ => MouseAction::Press,
-            },
-            button: match button {
-                1 => Some(MouseButton::Left),
-                2 => Some(MouseButton::Right),
-                3 => Some(MouseButton::Middle),
-                _ => None,
-            },
-            mods: Mods::from_macos_flags(modifier_flags),
-            x: pixel(x_px),
-            y: pixel(y_px),
+        let action = match action {
+            0 => MouseAction::Press,
+            1 => MouseAction::Release,
+            2 => MouseAction::Motion,
+            _ => return,
         };
-        let _ = running.session.send_mouse(event, self.stats.geometry());
+        let button = match button {
+            1 => Some(MouseButton::Left),
+            2 => Some(MouseButton::Right),
+            3 => Some(MouseButton::Middle),
+            _ => None,
+        };
+        // A press or release needs a button; anything else isn't a mouse event we report.
+        if button.is_none() && action != MouseAction::Motion {
+            return;
+        }
+        let geometry = self.stats.geometry();
+        // Drags continue outside the view; the nearest edge is reported instead.
+        let event = MouseEvent {
+            action,
+            button,
+            mods: Mods::from_macos_flags(modifier_flags),
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
+        };
+        let _ = running.session.send_mouse(event, geometry);
     }
 
     /// A scroll wheel or trackpad event: `delta_y` is `NSEvent.scrollingDeltaY`, `precise` is
-    /// `hasPreciseScrollingDeltas`, the position is in pixels from the view's top-left. Added up
-    /// into whole lines, then sent where the program expects scrolling (see
+    /// `hasPreciseScrollingDeltas`, `momentum` is set for the momentum after the fingers left the
+    /// trackpad, `began` when a new gesture starts; the position is in pixels from the view's
+    /// top-left. Added up into whole lines, then sent where the program expects scrolling (see
     /// `conch_core::Session::scroll`).
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the NSEvent fields the Swift view passes through the binding"
+    )]
     pub fn scroll(
         &mut self,
         delta_y: f64,
         precise: bool,
+        momentum: bool,
+        began: bool,
         modifier_flags: u64,
         x_px: f64,
         y_px: f64,
@@ -350,15 +371,20 @@ impl TerminalSurface {
         let Ok(running) = &mut self.running else {
             return;
         };
+        if began {
+            // A new gesture: leftovers from the last one don't count.
+            running.scroll.reset();
+        }
         let lines = running.scroll.add(delta_y, precise, cell_height_points);
         if lines == 0 {
             return;
         }
         let event = ScrollEvent {
             lines,
-            x: pixel(x_px),
-            y: pixel(y_px),
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
             mods: Mods::from_macos_flags(modifier_flags),
+            momentum,
         };
         let _ = running.session.scroll(event, geometry);
     }
@@ -466,14 +492,16 @@ fn start(
     })
 }
 
-/// A position from the view as `f32`; anything not finite becomes 0.
-fn pixel(value: f64) -> f32 {
+/// A position from the view as `f32`, inside `0..size` pixels (the nearest edge for drags that
+/// left the view); anything not finite becomes 0.
+fn pixel(value: f64, size: u32) -> f32 {
+    let max = f64::from(size.max(1)) - 1.0;
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "view positions are far inside the f32 range; clamped anyway"
+        reason = "clamped to the drawable, far inside the f32 range"
     )]
     let value = if value.is_finite() {
-        value.clamp(-1e6, 1e6) as f32
+        value.clamp(0.0, max) as f32
     } else {
         0.0
     };

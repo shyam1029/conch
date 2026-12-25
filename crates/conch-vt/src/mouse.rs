@@ -151,6 +151,11 @@ impl MouseEncoder {
         out: &mut Vec<u8>,
     ) {
         self.track_buttons(event);
+        // Motion while a button is held is a drag of that button (the lowest one held).
+        let button = match (event.action, event.button) {
+            (MouseAction::Motion, None) => self.held_button(),
+            (_, button) => button,
+        };
         let size = sys::GhosttyMouseEncoderSize {
             size: size_of::<sys::GhosttyMouseEncoderSize>(),
             screen_width: geometry.width.max(1),
@@ -192,7 +197,7 @@ impl MouseEncoder {
                     MouseAction::Motion => sys::GHOSTTY_MOUSE_ACTION_MOTION,
                 },
             ));
-            match event.button {
+            match button {
                 Some(button) => check(sys::ghostty_mouse_event_set_button(ev, raw_button(button))),
                 None => check(sys::ghostty_mouse_event_clear_button(ev)),
             }
@@ -224,6 +229,23 @@ impl MouseEncoder {
         if Error::check(code).is_ok() {
             out.extend_from_slice(&buf[..written.min(buf.len())]);
         }
+    }
+
+    /// Forgets which buttons are held, for when a release can't arrive (focus lost mid-drag).
+    pub fn reset_buttons(&mut self) {
+        self.buttons_down = 0;
+    }
+
+    /// The lowest held button: Left, then Right, then Middle.
+    fn held_button(&self) -> Option<MouseButton> {
+        [
+            (1, MouseButton::Left),
+            (2, MouseButton::Right),
+            (4, MouseButton::Middle),
+        ]
+        .into_iter()
+        .find(|&(bit, _)| self.buttons_down & bit != 0)
+        .map(|(_, button)| button)
     }
 
     /// Keeps track of held buttons (the wheel doesn't count).
@@ -271,9 +293,12 @@ fn raw_button(button: MouseButton) -> sys::GhosttyMouseButton {
     }
 }
 
+/// Reports a rejected call. Only a library bug can cause one; the event is then encoded with
+/// whatever was set, which at worst reports the wrong cell. (No panic: this runs on the
+/// session's IO thread, and a lost mouse event is better than a lost session.)
 fn check(code: sys::GhosttyResult) {
     if let Err(err) = Error::check(code) {
-        panic!("libghostty-vt rejected a mouse encoder call: {err}");
+        debug_assert!(false, "libghostty-vt rejected a mouse encoder call: {err}");
     }
 }
 
@@ -346,6 +371,35 @@ mod tests {
             encode(&terminal, &mut encoder, &motion),
             b"",
             "same cell: nothing"
+        );
+    }
+
+    #[test]
+    fn a_drag_reports_the_held_button() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        terminal.write(b"\x1b[?1002h\x1b[?1006h");
+        let mut encoder = MouseEncoder::new();
+        let press = event(MouseAction::Press, Some(MouseButton::Left), 1, 1);
+        assert_eq!(encode(&terminal, &mut encoder, &press), b"\x1b[<0;2;2M");
+        // Motion with no button given, while Left is held: a left-button drag (32 = 0 + motion).
+        let drag = event(MouseAction::Motion, None, 3, 1);
+        assert_eq!(encode(&terminal, &mut encoder, &drag), b"\x1b[<32;4;2M");
+    }
+
+    #[test]
+    fn forgetting_held_buttons_stops_drag_reports() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        terminal.write(b"\x1b[?1002h\x1b[?1006h");
+        let mut encoder = MouseEncoder::new();
+        let press = event(MouseAction::Press, Some(MouseButton::Left), 1, 1);
+        encode(&terminal, &mut encoder, &press);
+        // The release never arrived (focus lost mid-drag).
+        encoder.reset_buttons();
+        let motion = event(MouseAction::Motion, None, 3, 1);
+        assert_eq!(
+            encode(&terminal, &mut encoder, &motion),
+            b"",
+            "1002 reports drags only"
         );
     }
 }

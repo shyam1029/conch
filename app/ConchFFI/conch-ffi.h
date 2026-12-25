@@ -32,6 +32,6 @@ void __swift_bridge__$TerminalSurface$insert_text(void* self, void* text);
 void __swift_bridge__$TerminalSurface$set_preedit(void* self, void* text);
 struct __swift_bridge__$CursorRect __swift_bridge__$TerminalSurface$cursor_rect(void* self);
 void __swift_bridge__$TerminalSurface$mouse_event(void* self, uint8_t action, uint8_t button, uint64_t modifier_flags, double x_px, double y_px);
-void __swift_bridge__$TerminalSurface$scroll(void* self, double delta_y, bool precise, uint64_t modifier_flags, double x_px, double y_px);
+void __swift_bridge__$TerminalSurface$scroll(void* self, double delta_y, bool precise, bool momentum, bool began, uint64_t modifier_flags, double x_px, double y_px);
 
 
