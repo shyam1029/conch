@@ -8,15 +8,18 @@ use std::time::Duration;
 use conch_core::{FrameSink, RenderStateReturn};
 use conch_font::{CellMetrics, CoreTextSource, FontSet};
 use conch_render::{
-    BlinkTimer, GpuContext, ImageHandle, ImageSurface, MAX_IMAGE_SIDE, RenderConfig, RenderMsg,
-    RenderReceiver, RenderSender, RenderThread, render_channel,
+    GpuContext, ImageHandle, ImageSurface, MAX_IMAGE_SIDE, RenderConfig, RenderMsg, RenderReceiver,
+    RenderSender, RenderThread, render_channel,
 };
 use conch_vt::GridSize;
 
 use crate::args::Options;
 
-/// How long to let the last terminal update reach the render thread before the final frame.
-const SETTLE: Duration = Duration::from_millis(50);
+/// How long the render thread must receive no terminal update before the screen counts as final.
+const QUIET: Duration = Duration::from_millis(50);
+
+/// Gives up waiting for updates to stop after this many quiet checks.
+const MAX_CHECKS: u32 = 100;
 
 /// Ready to start: the GPU is found, fonts measured, and the channel made (its sender goes to
 /// the session as a frame sink before the render thread starts).
@@ -96,7 +99,8 @@ impl Prepared {
                 // The image is sized to the terminal, so the grid already matches.
                 on_grid_size: Box::new(|_, _| {}),
                 padding_pt: 0.0,
-                blink_interval: BlinkTimer::DEFAULT_INTERVAL,
+                // Effectively never blinks: the screenshot always shows the cursor.
+                blink_interval: Duration::from_hours(24),
             },
         )
         .map_err(|err| format!("can't start the render thread: {err}"))?;
@@ -112,10 +116,17 @@ impl Prepared {
 impl Running {
     /// Waits for the final frame and writes it to `path`.
     pub(crate) fn save(self, path: &Path) -> Result<(), String> {
-        // The IO thread publishes each update as soon as it's processed; give the last one a
-        // moment to arrive, then draw everything queued.
-        std::thread::sleep(SETTLE);
-        self.thread.flush();
+        // The IO thread publishes each update as soon as the previous state comes back; wait
+        // until a quiet period passes with no new update, then the last frame is final.
+        let mut handled = self.thread.flush();
+        for _ in 0..MAX_CHECKS {
+            std::thread::sleep(QUIET);
+            let now = self.thread.flush();
+            if now == handled {
+                break;
+            }
+            handled = now;
+        }
         let image = self
             .image
             .latest()

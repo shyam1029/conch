@@ -19,11 +19,13 @@ use conch_vt::{GridSize, RenderState, UpdatingRenderState};
 
 use crate::blink::BlinkTimer;
 use crate::frame::{Frame, FrameBuilder, FrameOptions};
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, MAX_IMAGE_SIDE};
 use crate::grid::CellGrid;
 
-/// How soon to draw again after a frame skipped glyphs (a full glyph atlas).
+/// How soon to draw again after a frame wasn't drawn (no drawable, a GPU error) or skipped glyphs
+/// (a full glyph atlas). Doubles with each consecutive retry, up to [`MAX_RETRY_AFTER`].
 const RETRY_AFTER: Duration = Duration::from_millis(16);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// Where frames are drawn: a window's `CAMetalLayer`, an offscreen image, or a test recorder.
 /// Used only on the render thread.
@@ -31,16 +33,17 @@ pub trait Surface: Send + 'static {
     /// Sets the size of what's drawn, in pixels.
     fn resize(&mut self, width: u32, height: u32);
 
-    /// Draws `frame`, whose glyphs are in `glyphs`.
+    /// Draws `frame`, whose glyphs are in `glyphs`. `Ok(false)` if it was skipped (a window
+    /// layer had no drawable to give): the render thread tries again shortly.
     ///
     /// # Errors
     ///
-    /// When the GPU can't draw it; the render thread reports the error and carries on.
+    /// When the GPU can't draw it; the render thread reports the error and tries again later.
     fn draw<S: GlyphSource>(
         &mut self,
         frame: &Frame,
         glyphs: &mut GlyphCache<S>,
-    ) -> Result<(), GpuError>;
+    ) -> Result<bool, GpuError>;
 }
 
 /// A message to the render thread.
@@ -65,8 +68,9 @@ pub enum RenderMsg {
     /// Text being composed with an input method, or `None` when composition ends. Stored for
     /// the preedit overlay (M1 T10); not drawn yet.
     Preedit(Option<String>),
-    /// Draw anything pending, then signal (tests, screenshots).
-    Flush(Sender<()>),
+    /// Draw anything pending, then reply with how many terminal updates the thread has handled
+    /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
+    Flush(Sender<u64>),
     /// Stop the thread.
     Shutdown,
 }
@@ -76,16 +80,19 @@ pub enum RenderMsg {
 pub struct RenderSender(Sender<RenderMsg>);
 
 impl RenderSender {
-    /// Sends `msg`; ignored if the render thread has stopped.
-    pub fn send(&self, msg: RenderMsg) {
-        let _ = self.0.send(msg);
+    /// Sends `msg`. `false` if the render thread has stopped (the message is dropped).
+    pub fn send(&self, msg: RenderMsg) -> bool {
+        self.0.send(msg).is_ok()
     }
 
     /// A frame sink for `conch_core::Session::spawn_with_renderer`: forwards each terminal
     /// update to the render thread.
     pub fn frame_sink(&self) -> impl FnMut(UpdatingRenderState) + Send + 'static {
         let sender = self.clone();
-        move |state| sender.send(RenderMsg::Frame(state))
+        move |state| {
+            // A stopped thread drops the state; the session then makes a new one.
+            sender.send(RenderMsg::Frame(state));
+        }
     }
 }
 
@@ -166,12 +173,21 @@ impl RenderThread {
         self.sender.clone()
     }
 
-    /// Waits until every message sent so far is handled and any resulting frame is drawn.
-    /// Returns at once if the thread has stopped.
-    pub fn flush(&self) {
+    /// Waits until every message sent so far is handled and any resulting frame is drawn, and
+    /// returns how many terminal updates the thread has handled. `None` if the thread has
+    /// stopped. Don't call it from the render thread itself (a callback): it would wait forever.
+    pub fn flush(&self) -> Option<u64> {
         let (tx, rx) = mpsc::channel();
         self.sender.send(RenderMsg::Flush(tx));
-        let _ = rx.recv();
+        rx.recv().ok()
+    }
+
+    /// Whether the thread is still running. `false` after a panic in it (a bug, already reported
+    /// on stderr): the owner should report it, and may start a new render thread.
+    pub fn is_running(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
     }
 
     /// Stops the thread and waits for it.
@@ -179,6 +195,8 @@ impl RenderThread {
         self.stop();
     }
 
+    /// Blocks until the thread ends, which may take as long as the frame being drawn (waiting
+    /// for a drawable can take up to a second).
     fn stop(&mut self) {
         if let Some(handle) = self.handle.take() {
             self.sender.send(RenderMsg::Shutdown);
@@ -205,6 +223,12 @@ struct Loop<P, S> {
     builder: Option<FrameBuilder>,
     glyphs: Option<GlyphCache<S>>,
     scale: Option<f64>,
+    /// The latest `Resize`, applied once all queued messages are handled.
+    pending_resize: Option<(u32, u32, f64)>,
+    /// The size the surface was last given.
+    surface_size: Option<(u32, u32)>,
+    /// The grid size last reported, so unchanged sizes aren't reported again.
+    reported: Option<(GridSize, CellMetrics)>,
     sized: bool,
     visible: bool,
     focused: bool,
@@ -212,8 +236,12 @@ struct Loop<P, S> {
     blink: BlinkTimer,
     /// Something changed since the last frame.
     dirty: bool,
-    /// The last frame skipped glyphs: draw again soon.
-    retry: bool,
+    /// When to try drawing again (the last frame wasn't drawn, or skipped glyphs).
+    retry_at: Option<Instant>,
+    /// Consecutive retries, for the back-off (and to report a failure once, not every time).
+    retries: u32,
+    /// Terminal updates handled.
+    updates: u64,
 }
 
 impl<P: Surface, S: GlyphSource> Loop<P, S> {
@@ -225,13 +253,18 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             builder: None,
             glyphs: None,
             scale: None,
+            pending_resize: None,
+            surface_size: None,
+            reported: None,
             sized: false,
             visible: true,
             focused: true,
             preedit: None,
             blink,
             dirty: false,
-            retry: false,
+            retry_at: None,
+            retries: 0,
+            updates: 0,
         }
     }
 
@@ -253,8 +286,11 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 },
             };
             match message {
-                // A timer fired: the cursor blinked, or a skipped frame needs another try.
-                None => self.dirty = true,
+                // A timer fired: the cursor blinked, or a frame needs another try.
+                None => {
+                    self.dirty = true;
+                    self.retry_at = None;
+                }
                 Some(message) => {
                     if !self.handle(message, &mut flushes) {
                         return;
@@ -267,17 +303,21 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                     }
                 }
             }
+            // Only the last of several queued resizes matters.
+            if let Some((width, height, scale)) = self.pending_resize.take() {
+                self.resize(width, height, scale);
+            }
             if self.dirty {
                 self.draw();
             }
             for done in flushes.drain(..) {
-                let _ = done.send(());
+                let _ = done.send(self.updates);
             }
         }
     }
 
     /// Handles one message; `false` means stop.
-    fn handle(&mut self, message: RenderMsg, flushes: &mut Vec<Sender<()>>) -> bool {
+    fn handle(&mut self, message: RenderMsg, flushes: &mut Vec<Sender<u64>>) -> bool {
         match message {
             RenderMsg::Frame(updating) => {
                 let mut state = updating.end_update();
@@ -288,13 +328,14 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 if self.grid.cursor() != cursor_before {
                     self.blink.restart(Instant::now());
                 }
+                self.updates += 1;
                 self.dirty = true;
             }
             RenderMsg::Resize {
                 width,
                 height,
                 scale,
-            } => self.resize(width, height, scale),
+            } => self.pending_resize = Some((width, height, scale)),
             RenderMsg::Visible(visible) => {
                 self.visible = visible;
                 self.dirty |= visible;
@@ -315,8 +356,13 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
     }
 
     fn resize(&mut self, width: u32, height: u32, scale: f64) {
+        // Metal can't make drawables larger than this; it also bounds the grid's memory.
+        let (width, height) = (
+            width.clamp(1, MAX_IMAGE_SIDE),
+            height.clamp(1, MAX_IMAGE_SIDE),
+        );
         let scale = if scale.is_finite() && scale > 0.0 {
-            scale
+            scale.min(16.0)
         } else {
             1.0
         };
@@ -339,8 +385,15 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             height.saturating_sub(2 * padding),
             &cell,
         );
-        self.config.surface.resize(width, height);
-        (self.config.on_grid_size)(GridSize { cols, rows }, cell);
+        if self.surface_size != Some((width, height)) {
+            self.config.surface.resize(width, height);
+            self.surface_size = Some((width, height));
+        }
+        let report = (GridSize { cols, rows }, cell);
+        if self.reported != Some(report) {
+            (self.config.on_grid_size)(report.0, report.1);
+            self.reported = Some(report);
+        }
         self.sized = true;
         self.dirty = true;
     }
@@ -363,11 +416,11 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
         self.visible && self.focused && cursor.visible && cursor.blinking
     }
 
-    /// When to wake up without a message: the next blink, or a retry after skipped glyphs.
+    /// When to wake up without a message: the next blink, or a retry.
     fn deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         let blink = self.blinking().then(|| self.blink.next_change(now));
-        let retry = (self.retry && self.visible).then(|| now + RETRY_AFTER);
+        let retry = self.retry_at.filter(|_| self.visible);
         match (blink, retry) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -390,10 +443,29 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             return;
         };
         let frame = builder.build(&self.grid, glyphs, &options);
-        self.retry = frame.needs_redraw;
-        if let Err(err) = self.config.surface.draw(frame, glyphs) {
-            eprintln!("conch: frame not drawn: {err}");
+        let needs_redraw = frame.needs_redraw;
+        let drawn = match self.config.surface.draw(frame, glyphs) {
+            Ok(drawn) => drawn,
+            Err(err) => {
+                // Reported once per run of failures, not on every retry.
+                if self.retries == 0 {
+                    eprintln!("conch: frame not drawn: {err}");
+                }
+                false
+            }
+        };
+        // Not drawn: stay dirty. Either way, try again after a back-off that doubles while
+        // retries keep being needed (a glyph that never fits, a lasting GPU problem).
+        self.dirty = !drawn;
+        if drawn && !needs_redraw {
+            self.retries = 0;
+            self.retry_at = None;
+        } else {
+            let delay = RETRY_AFTER
+                .saturating_mul(1 << self.retries.min(6))
+                .min(MAX_RETRY_AFTER);
+            self.retry_at = Some(Instant::now() + delay);
+            self.retries = self.retries.saturating_add(1);
         }
-        self.dirty = false;
     }
 }

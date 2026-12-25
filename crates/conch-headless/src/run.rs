@@ -78,10 +78,17 @@ pub(crate) fn run(options: &Options) -> ExitCode {
         }
     }
 
-    if let (Some(running), Some(path)) = (renderer, &options.png)
-        && let Err(message) = running.save(path)
-    {
-        eprintln!("conch-headless: {message}");
+    // A failed screenshot is an error, but doesn't hide the program's own failure or a timeout.
+    let screenshot_failed = match (renderer, &options.png) {
+        (Some(running), Some(path)) => running
+            .save(path)
+            .inspect_err(|message| eprintln!("conch-headless: {message}"))
+            .is_err(),
+        _ => false,
+    };
+    let succeeded = matches!(outcome, Outcome::Settled)
+        || matches!(&outcome, Outcome::Exited(status) if status.success());
+    if screenshot_failed && succeeded {
         return ExitCode::FAILURE;
     }
 

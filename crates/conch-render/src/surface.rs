@@ -10,24 +10,37 @@ use objc2_metal::{MTLCommandBuffer, MTLDrawable, MTLPixelFormat};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::frame::Frame;
-use crate::gpu::{GpuContext, GpuError};
+use crate::gpu::{GpuContext, GpuError, MAX_IMAGE_SIDE};
 use crate::image::Image;
 use crate::thread::Surface;
 
 /// Draws into a `CAMetalLayer` (a window's view), paced by the display: waiting for one of its
 /// three drawables limits frames to the refresh rate.
+///
+/// # What the layer's owner (the view, on the main thread) must do
+///
+/// - Create the surface with [`new`](Self::new) on the main thread, then give it to the render
+///   thread.
+/// - Never call `nextDrawable` or `setDrawableSize` on the layer, and don't change `device`,
+///   `pixelFormat`, `framebufferOnly`, `maximumDrawableCount` or `displaySyncEnabled` after `new`.
+/// - Send the true pixel size and scale in `RenderMsg::Resize` after every bounds or backing
+///   scale change (the render thread sets the drawable size from it).
+/// - Stop the render thread (drop the `RenderThread`) before tearing the view down. (If the
+///   thread outlives the view, the layer is released on the render thread, which is harmless.)
 pub struct LayerSurface {
     gpu: GpuContext,
     layer: Retained<CAMetalLayer>,
 }
 
-// SAFETY: objc2 marks `CAMetalLayer` neither `Send` nor main-thread-only. After `new` (called on
-// the thread that owns the layer, normally the main thread), the render thread is the only one
-// that touches it through this surface: it alone sets `drawableSize` and calls `nextDrawable`, so
-// the two never overlap (spike S3; Apple's "Creating a custom Metal view" sample renders on a
-// background thread the same way). The owner may only change properties that don't affect
-// drawables (such as `contentsScale`). Each frame's Objective-C temporaries are released inside
-// an autorelease pool on the render thread. `GpuContext` is `Send`.
+// SAFETY: objc2 marks `CAMetalLayer` neither `Send` nor main-thread-only. Moving the reference to
+// the render thread and calling `nextDrawable` / setting `drawableSize` there is the pattern
+// Apple's "Creating a custom Metal view" sample uses (rendering on a background thread while the
+// view lives on the main thread), and spike S3 confirmed it: the layer's property accessors and
+// drawable queue are internally synchronised. The owner's obligations (type docs) are about
+// consistency, not memory safety: if both threads set the drawable size, one frame may have the
+// wrong size; the viewport always comes from the drawable's own texture, so it's never
+// out of bounds. Each frame's Objective-C temporaries are released in an autorelease pool on
+// the render thread. `GpuContext` is `Send`.
 unsafe impl Send for LayerSurface {}
 
 impl std::fmt::Debug for LayerSurface {
@@ -40,9 +53,8 @@ impl std::fmt::Debug for LayerSurface {
 
 impl LayerSurface {
     /// Sets `layer` up for drawing with `gpu`: its device, BGRA8 pixels, three drawables, and
-    /// presentation in step with the display. Call on the thread that owns the layer, before the
-    /// surface goes to the render thread; afterwards only change properties that don't affect
-    /// drawables (the render thread sets the drawable size itself).
+    /// presentation in step with the display. Call on the main thread, before the surface goes
+    /// to the render thread; see the type docs for what the owner must do afterwards.
     pub fn new(gpu: GpuContext, layer: Retained<CAMetalLayer>) -> Self {
         layer.setDevice(Some(gpu.device()));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -86,8 +98,8 @@ impl LayerSurface {
 impl Surface for LayerSurface {
     fn resize(&mut self, width: u32, height: u32) {
         self.layer.setDrawableSize(CGSize {
-            width: f64::from(width.max(1)),
-            height: f64::from(height.max(1)),
+            width: f64::from(width.clamp(1, MAX_IMAGE_SIDE)),
+            height: f64::from(height.clamp(1, MAX_IMAGE_SIDE)),
         });
     }
 
@@ -95,12 +107,13 @@ impl Surface for LayerSurface {
         &mut self,
         frame: &Frame,
         glyphs: &mut GlyphCache<S>,
-    ) -> Result<(), GpuError> {
-        self.draw_frame(frame, glyphs).map(|_| ())
+    ) -> Result<bool, GpuError> {
+        self.draw_frame(frame, glyphs)
     }
 }
 
 /// Draws offscreen; the latest frame is read through the [`ImageHandle`] (screenshots, tests).
+/// The render thread draws only after the first resize, so the size is never zero.
 #[derive(Debug)]
 pub struct ImageSurface {
     gpu: GpuContext,
@@ -147,10 +160,10 @@ impl Surface for ImageSurface {
         &mut self,
         frame: &Frame,
         glyphs: &mut GlyphCache<S>,
-    ) -> Result<(), GpuError> {
+    ) -> Result<bool, GpuError> {
         let (width, height) = self.size;
         let image = self.gpu.render_to_image(frame, glyphs, width, height)?;
         *self.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(image);
-        Ok(())
+        Ok(true)
     }
 }

@@ -25,6 +25,12 @@ const CELL: CellMetrics = CellMetrics {
 struct Recording {
     sizes: Vec<(u32, u32)>,
     frames: Vec<Frame>,
+    /// Draws to skip (as a layer with no drawable does), then to fail.
+    skip: usize,
+    skipped: usize,
+    fail: usize,
+    /// Panic on the next draw.
+    panic: bool,
 }
 
 /// A surface that records sizes and frames instead of drawing.
@@ -39,9 +45,20 @@ impl Surface for RecordingSurface {
         &mut self,
         frame: &Frame,
         _glyphs: &mut GlyphCache<S>,
-    ) -> Result<(), GpuError> {
-        self.0.lock().expect("lock").frames.push(frame.clone());
-        Ok(())
+    ) -> Result<bool, GpuError> {
+        let mut recording = self.0.lock().expect("lock");
+        if recording.skip > 0 {
+            recording.skip -= 1;
+            recording.skipped += 1;
+            return Ok(false);
+        }
+        if recording.fail > 0 {
+            recording.fail -= 1;
+            return Err(GpuError::Resource("test failure"));
+        }
+        assert!(!recording.panic, "surface panicked (test)");
+        recording.frames.push(frame.clone());
+        Ok(true)
     }
 }
 
@@ -164,8 +181,9 @@ fn fonts_are_rebuilt_only_when_the_scale_changes() {
             height: 480,
             scale,
         });
+        // Applied one at a time (queued resizes are coalesced into the last one).
+        h.thread.flush();
     }
-    h.thread.flush();
     assert_eq!(*h.font_scales.lock().expect("lock"), vec![2.0, 1.0]);
 }
 
@@ -266,4 +284,100 @@ fn shutdown_stops_the_thread_and_later_messages_are_ignored() {
     let h = harness(SLOW_BLINK);
     h.thread.shutdown();
     h.sender.send(RenderMsg::Visible(true)); // the thread is gone: nothing happens
+}
+
+/// Polls `condition` for up to five seconds.
+fn eventually(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+#[test]
+fn skipped_and_failed_frames_are_retried() {
+    let h = harness(SLOW_BLINK);
+    {
+        let mut recording = h.recording.lock().expect("lock");
+        recording.skip = 2;
+        recording.fail = 2;
+    }
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    assert!(
+        eventually(|| h.frames() == 1),
+        "drawn after two skips and two failures, without any new message"
+    );
+    assert_eq!(h.recording.lock().expect("lock").skipped, 2);
+}
+
+#[test]
+fn repeated_resizes_are_reported_once() {
+    let h = harness(SLOW_BLINK);
+    for _ in 0..3 {
+        h.sender.send(RenderMsg::Resize {
+            width: 800,
+            height: 480,
+            scale: 2.0,
+        });
+        h.thread.flush();
+    }
+    assert!(h.grid_sizes.try_recv().is_ok());
+    assert!(
+        h.grid_sizes.try_recv().is_err(),
+        "unchanged: not reported again"
+    );
+    assert_eq!(h.recording.lock().expect("lock").sizes, vec![(800, 480)]);
+}
+
+#[test]
+fn absurd_sizes_and_scales_are_clamped() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: u32::MAX,
+        height: 0,
+        scale: f64::NAN,
+    });
+    h.thread.flush();
+    let max = conch_render::MAX_IMAGE_SIDE;
+    assert_eq!(h.recording.lock().expect("lock").sizes, vec![(max, 1)]);
+    assert_eq!(*h.font_scales.lock().expect("lock"), vec![1.0]);
+}
+
+#[test]
+fn a_panic_on_the_render_thread_is_detectable() {
+    let h = harness(SLOW_BLINK);
+    assert!(h.thread.is_running());
+    h.recording
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .panic = true;
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    assert!(eventually(|| !h.thread.is_running()), "the thread ended");
+    assert_eq!(h.thread.flush(), None);
+    assert!(
+        !h.sender.send(RenderMsg::Visible(true)),
+        "sending reports it"
+    );
+}
+
+#[test]
+fn flush_reports_the_updates_handled() {
+    let h = harness(SLOW_BLINK);
+    assert_eq!(h.thread.flush(), Some(0));
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    assert_eq!(h.thread.flush(), Some(1));
 }

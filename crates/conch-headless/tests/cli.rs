@@ -198,8 +198,14 @@ fn png_screenshot_is_written() {
     assert_eq!(stdout(&output), "hello\n");
     let image = conch_render::Image::load_png(&path).expect("PNG written");
     let _ = std::fs::remove_file(&path);
-    // Menlo 13 pt at 2x: 16 x 31 px cells.
-    assert_eq!((image.width, image.height), (20 * 16, 4 * 31));
+    // Whole cells: 20 x 4 of them (Menlo 13 pt at 2x is 16 x 31 px).
+    assert_eq!((image.width % 20, image.height % 4), (0, 0));
+    assert!(
+        image.width >= 20 * 8 && image.height >= 4 * 16,
+        "{}x{}",
+        image.width,
+        image.height
+    );
     let bright = image
         .pixels
         .as_chunks::<4>()

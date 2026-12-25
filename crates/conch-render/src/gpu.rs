@@ -224,10 +224,12 @@ impl GpuContext {
     ) -> Result<CommandBuffer, GpuError> {
         let slot = self.next_slot;
         self.wait_for(slot);
-        // Atlas textures may be updated in place: wait until no queued frame can still read them.
-        let atlas_changed = glyphs.atlas(AtlasFormat::Gray8).dirty().is_some()
-            || glyphs.atlas(AtlasFormat::Bgra8).dirty().is_some();
-        if atlas_changed {
+        // A changed area of an atlas is written into its texture in place: first wait until no
+        // queued frame can still read it. (A resized or cleared atlas gets a new texture instead;
+        // queued frames keep the old one alive, so no wait is needed.)
+        if writes_in_place(&self.gray, glyphs.atlas(AtlasFormat::Gray8))
+            || writes_in_place(&self.color, glyphs.atlas(AtlasFormat::Bgra8))
+        {
             self.wait_all();
         }
         sync_atlas(
@@ -454,6 +456,13 @@ impl GpuContext {
             pixels: bgra,
         })
     }
+}
+
+/// Whether syncing `atlas` would write into `gpu`'s existing texture (rather than make a new one).
+fn writes_in_place(gpu: &AtlasTexture, atlas: &Atlas) -> bool {
+    atlas.dirty().is_some()
+        && gpu.generation == Some(atlas.generation())
+        && gpu.texture.width() == atlas.size() as usize
 }
 
 /// Copies `bytes` into `slot`'s buffer, replacing it with a bigger one if needed. `None` for no
