@@ -20,7 +20,11 @@
 //! (emoji) are scaled to fit their cells.
 
 mod frame;
+mod gpu;
 mod grid;
+mod image;
 
 pub use frame::{Frame, FrameBuilder, FrameOptions, GlyphInstance, RectInstance};
+pub use gpu::{GpuContext, GpuError, MAX_IMAGE_SIDE};
 pub use grid::{CellGrid, GridCell};
+pub use image::Image;

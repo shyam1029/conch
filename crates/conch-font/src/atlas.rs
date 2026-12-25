@@ -85,6 +85,12 @@ pub struct Atlas {
     generation: u64,
 }
 
+/// A process-wide unique generation number.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Atlas {
     /// Creates an empty `size` × `size` atlas.
     ///
@@ -104,7 +110,7 @@ impl Atlas {
             shelves: Vec::new(),
             next_shelf_y: 0,
             dirty: None,
-            generation: 0,
+            generation: next_generation(),
         }
     }
 
@@ -209,7 +215,7 @@ impl Atlas {
         }
         self.data = data;
         self.size = new_size;
-        self.generation += 1;
+        self.generation = next_generation();
         self.dirty = Some(self.full());
         true
     }
@@ -219,8 +225,14 @@ impl Atlas {
         self.data.fill(0);
         self.shelves.clear();
         self.next_shelf_y = 0;
-        self.generation += 1;
+        self.generation = next_generation();
         self.dirty = Some(self.full());
+    }
+
+    /// The area written since the last [`take_dirty`](Self::take_dirty), if any, without
+    /// clearing it (so an upload that fails can be retried).
+    pub fn dirty(&self) -> Option<AtlasRect> {
+        self.dirty
     }
 
     /// The area written since the last call (to upload to the GPU), if any.
@@ -249,7 +261,8 @@ impl Atlas {
     }
 
     /// Changes whenever the atlas is resized or cleared: the GPU texture must be recreated (and
-    /// fully uploaded). Growing keeps every allocated rectangle valid (pixel positions don't move;
+    /// fully uploaded). Unique across all atlases in the process, so a GPU copy can't mistake
+    /// one atlas for another. Growing keeps every allocated rectangle valid (pixel positions don't move;
     /// only the size changes, so divide by [`size`](Self::size) at draw time); clearing frees them.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -491,6 +504,19 @@ mod tests {
         assert_ne!(first.y, second.y, "no room left in the first row");
         while atlas.allocate(10, 4).is_some() {}
         assert_eq!(atlas.allocate(10, 4), None);
+    }
+
+    #[test]
+    fn generations_are_unique_across_atlases_and_dirty_can_be_peeked() {
+        let mut a = Atlas::new(AtlasFormat::Gray8, 16);
+        let b = Atlas::new(AtlasFormat::Gray8, 16);
+        assert_ne!(a.generation(), b.generation());
+        let r = a.allocate(2, 2).expect("room");
+        a.write(r, &[1; 4]);
+        assert_eq!(a.dirty(), Some(r));
+        assert_eq!(a.dirty(), Some(r), "peeking keeps it");
+        assert_eq!(a.take_dirty(), Some(r));
+        assert_eq!(a.dirty(), None);
     }
 
     #[test]

@@ -9,3 +9,5 @@ DerivedData/
 build/
 # Downloaded native libraries (fetched + verified, never committed)
 /vendor/
+# Images written when a GPU reference comparison fails
+*.actual.png

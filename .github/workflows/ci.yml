@@ -70,6 +70,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
+        # GPU tests are skipped on machines without Metal; on CI a missing GPU is a failure.
+        env:
+          CONCH_REQUIRE_METAL: "1"
         run: cargo nextest run --workspace --locked
 
       # nextest doesn't run doc tests (code examples in /// comments), so run them separately.
