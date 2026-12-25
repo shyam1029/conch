@@ -1,0 +1,49 @@
+# Conch configuration
+#
+# Every option is listed below with its default value, commented out. To change one, remove the
+# "# " in front of it and edit the value. Lines starting with "#" are comments.
+# Conch reads this file at launch.
+
+# --- Font ---
+
+# The font family name, as shown in Font Book. Characters it lacks come from fallback fonts.
+# font-family = "Menlo"
+
+# The font size in points (4 to 200).
+# font-size = 13
+
+# --- Look ---
+
+# The colour theme: one name, or a pair that follows the system's light/dark appearance,
+# for example "light:GitHub Light,dark:Dracula".
+# theme = "default"
+
+# The cursor shape: "block", "bar" or "underline".
+# cursor-style = "block"
+
+# Whether the cursor blinks.
+# cursor-blink = true
+
+# Space around the text, in points (0 to 100).
+# window-padding = 4
+
+# --- Window ---
+
+# The size of a new window, in columns and rows of text.
+# window-columns = 80
+# window-rows = 24
+
+# --- Behaviour ---
+
+# How many lines of history each terminal keeps (0 to 10000000).
+# scrollback-lines = 10000
+
+# Copy selected text to the clipboard as soon as the mouse button comes up.
+# copy-on-select = true
+
+# Which Option keys act as Alt (Meta) for programs, instead of typing special characters:
+# "no", "left", "right" or "both".
+# option-as-alt = "no"
+
+# Ask before pasting several lines into a program that would run each one as a command.
+# confirm-paste = true

@@ -1,0 +1,17 @@
+[package]
+name = "conch-config"
+description = "Conch's TOML config file: schema, defaults and validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+toml_edit = "0.25"
+
+[dev-dependencies]
+tempfile = "3.27.0"
