@@ -34,6 +34,10 @@ final class TerminalView: NSView {
     private var markedText = ""
     /// Keys whose press was sent to the program, so only those get a release.
     private var keysDown: Set<UInt16> = []
+    /// This view's own tracking area (for mouse-moved events), replaced when it updates.
+    private var mouseArea: NSTrackingArea?
+    /// Whether a paste confirmation sheet is up (only one at a time).
+    private var confirmingPaste = false
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -327,6 +331,167 @@ extension TerminalView {
         }
         surface?.keyEvent(
             action, event.keyCode, UInt64(event.modifierFlags.rawValue), text, unshifted, false)
+    }
+}
+
+// MARK: - Copy and paste
+
+extension TerminalView: NSMenuItemValidation {
+    /// Edit > Paste (⌘V): pasted the way the program expects (marked as a paste if it asked,
+    /// without control characters). Several lines into a program that would run each one as a
+    /// command are pasted only after confirmation.
+    @objc func paste(_ sender: Any?) {
+        guard let surface, !confirmingPaste,
+            let text = NSPasteboard.general.string(forType: .string)
+        else { return }
+        switch surface.paste(text, false) {
+        case 1: confirmPaste(text)
+        case 3: NSSound.beep()  // the program isn't reading its input
+        default: break
+        }
+    }
+
+    /// Edit > Copy (⌘C): the selection to the pasteboard.
+    @objc func copy(_ sender: Any?) {
+        copySelection()
+    }
+
+    /// Puts the selected text on the general pasteboard; nothing happens without a selection.
+    func copySelection() {
+        // Asks for the text directly: `hasSelection()` can lag the mouse events just sent (a fast
+        // double click), while this request is queued behind them. It waits at most 500 ms.
+        guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
+        guard pasteboard.string(forType: .string) != text else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) {
+            return surface?.hasSelection() == true
+        }
+        if menuItem.action == #selector(paste(_:)) {
+            // Asks whether there's text without reading it (it may be large or provided lazily).
+            return surface != nil && !confirmingPaste
+                && NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
+        }
+        return true
+    }
+
+    private func confirmPaste(_ text: String) {
+        guard let window else { return }
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if lines.count > 1, lines.last?.isEmpty == true {
+            lines.removeLast()  // a final line break doesn't start another line
+        }
+        let preview = lines.prefix(3)
+            .map { $0.count > 80 ? $0.prefix(80) + "…" : $0 }
+            .joined(separator: "\n")
+        let alert = NSAlert()
+        alert.messageText =
+            lines.count == 1 ? "Paste text with a line break?" : "Paste \(lines.count) lines?"
+        alert.informativeText =
+            "The program here doesn't mark pasted text, so each line may run as a command.\n\n"
+            + preview + (lines.count > 3 ? "\n…" : "")
+        let pasteButton = alert.addButton(withTitle: "Paste")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        // Return cancels; pasting takes a deliberate click (or Space on the button).
+        pasteButton.keyEquivalent = ""
+        cancelButton.keyEquivalent = "\r"
+        confirmingPaste = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            confirmingPaste = false
+            guard response == .alertFirstButtonReturn, let surface else { return }
+            if surface.paste(text, true) == 3 {
+                NSSound.beep()
+            }
+        }
+    }
+}
+
+// MARK: - Mouse
+
+extension TerminalView {
+    /// Motion is reported to programs that track the mouse, so the view needs mouse-moved
+    /// events while its window is key.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        // Only this view's own area is replaced; AppKit may keep others on the view.
+        if let mouseArea {
+            removeTrackingArea(mouseArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self)
+        addTrackingArea(area)
+        mouseArea = area
+    }
+
+    override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
+    override func mouseUp(with event: NSEvent) { mouse(event, action: 1, button: 1) }
+    override func mouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 1) }
+    // Right-click (and Control-click, which AppKit turns into one) goes to programs that track
+    // the mouse; there's no context menu yet. If one is added, show it only when the program
+    // doesn't track the mouse.
+    override func rightMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 2) }
+    override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }
+    override func rightMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 2) }
+    // AppKit reports every other button as `otherMouse…`; only the middle one (button 2) is
+    // reported. Back and forward buttons aren't terminal mouse buttons.
+    override func otherMouseDown(with event: NSEvent) { middleMouse(event, action: 0) }
+    override func otherMouseUp(with event: NSEvent) { middleMouse(event, action: 1) }
+    override func otherMouseDragged(with event: NSEvent) { middleMouse(event, action: 2) }
+    override func mouseMoved(with event: NSEvent) { mouse(event, action: 2, button: 0) }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let surface else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // Only vertical scrolling for now (Shift+wheel on a mouse arrives as horizontal).
+        guard event.scrollingDeltaY != 0 else { return }
+        let position = pixelPosition(of: event)
+        let momentum = !event.momentumPhase.isEmpty
+        let began = event.phase.contains(.began) || event.phase.contains(.mayBegin)
+        surface.scroll(
+            event.scrollingDeltaY, event.hasPreciseScrollingDeltas, momentum, began,
+            UInt64(event.modifierFlags.rawValue), position.x, position.y)
+    }
+
+    private func middleMouse(_ event: NSEvent, action: UInt8) {
+        if event.buttonNumber == 2 {
+            mouse(event, action: action, button: 3)
+        }
+    }
+
+    /// Sends a mouse event to Rust (`action` 0 press, 1 release, 2 motion; `button` 0 none,
+    /// 1 left, 2 right, 3 middle), which reports it to the program if it tracks the mouse.
+    private func mouse(_ event: NSEvent, action: UInt8, button: UInt8) {
+        guard let surface else { return }
+        if action == 0 {
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            // A click ends any composition in progress (the preedit would stay stuck otherwise).
+            cancelComposition()
+        }
+        let position = pixelPosition(of: event)
+        surface.mouseEvent(
+            action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
+        // Copy-on-select: whatever the left button selected goes to the pasteboard on release.
+        if action == 1, button == 1 {
+            copySelection()
+        }
+    }
+
+    /// The event's position in pixels from the view's top-left, as Rust measures.
+    private func pixelPosition(of event: NSEvent) -> (x: Double, y: Double) {
+        let point = convert(event.locationInWindow, from: nil)
+        let scale = window?.backingScaleFactor ?? 2
+        return (Double(point.x * scale), Double((bounds.height - point.y) * scale))
     }
 }
 

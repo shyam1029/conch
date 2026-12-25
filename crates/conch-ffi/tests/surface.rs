@@ -279,3 +279,94 @@ fn inserted_text_cannot_carry_control_characters() {
         surface.screen_text()
     );
 }
+
+/// A program that turns on SGR mouse reporting and prints the hex of the first `n` bytes it
+/// receives.
+fn mouse_program(n: u32) -> Command {
+    sh(&format!(
+        "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; printf READY; \
+         dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+    ))
+}
+
+#[test]
+fn clicks_and_the_wheel_reach_a_program_tracking_the_mouse() {
+    if !has_gpu() {
+        return;
+    }
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, mouse_program(19));
+    assert!(eventually(|| surface.columns() > 0), "geometry known");
+    assert!(screen_shows(&surface, "READY"), "modes set, stty done");
+    // Just inside the padding (8 px at 2x): the first cell.
+    surface.mouse_event(0, 1, 0, 9.0, 9.0);
+    // One wheel notch towards older output: three wheel-up events (only the first is read).
+    surface.scroll(1.0, false, false, false, 0, 9.0, 9.0);
+    // ESC [ < 0 ; 1 ; 1 M  then  ESC [ < 6 4 ; 1 ; 1 M. Compared without whitespace: `od` and
+    // the terminal's own line wrapping split the hex dump in places that don't matter.
+    let expected = "1b5b3c303b313b314d1b5b3c36343b313b314d";
+    let compact = || {
+        surface
+            .screen_text()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<String>()
+    };
+    assert!(
+        eventually(|| compact().contains(expected)),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn a_multi_line_paste_asks_first_then_pastes() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "READY"));
+    // 1: needs confirmation (two lines into a program without bracketed paste).
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), false), 1);
+    // 0: pasted.
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), true), 0);
+    assert!(
+        screen_shows(&surface, "got:[echo a]"),
+        "{:?}",
+        surface.screen_text()
+    );
+    // 2: nothing to paste.
+    assert_eq!(surface.paste(String::new(), false), 2);
+}
+
+#[test]
+fn a_triple_click_selects_the_line_for_copying() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf 'hello world'; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "hello world"));
+    assert_eq!(surface.selection_text(), None);
+    // Three quick clicks on the first row (inside the padding-adjusted first cell row).
+    for _ in 0..3 {
+        surface.mouse_event(0, 1, 0, 20.0, 20.0);
+        surface.mouse_event(1, 1, 0, 20.0, 20.0);
+    }
+    assert!(
+        eventually(|| surface.selection_text().as_deref() == Some("hello world")),
+        "{:?}",
+        surface.selection_text()
+    );
+}

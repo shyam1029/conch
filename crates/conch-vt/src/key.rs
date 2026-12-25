@@ -236,6 +236,11 @@ impl Mods {
     /// The right Command (only meaningful with [`SUPER`](Self::SUPER)).
     pub const SUPER_SIDE: Mods = Mods(1 << 9);
 
+    /// The raw libghostty-vt bitmask.
+    pub(crate) fn bits(self) -> u16 {
+        self.0
+    }
+
     /// The modifiers in both `self` and `other`.
     #[must_use]
     pub fn intersection(self, other: Mods) -> Mods {

@@ -75,6 +75,10 @@ extension TerminalSurfaceRefMut {
     public func pollExitCode() -> Optional<Int32> {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
+
+    public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
+    }
 }
 public class TerminalSurfaceRef {
     var ptr: UnsafeMutableRawPointer
@@ -98,6 +102,14 @@ extension TerminalSurfaceRef {
 
     public func setFocused(_ focused: Bool) {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
+    }
+
+    public func selectionText() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func hasSelection() -> Bool {
+        __swift_bridge__$TerminalSurface$has_selection(ptr)
     }
 
     public func framesPresented() -> UInt64 {
@@ -124,12 +136,20 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
     }
 
+    public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
+        __swift_bridge__$TerminalSurface$paste(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), allow_unsafe)
+    }
+
     public func setPreedit<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
         __swift_bridge__$TerminalSurface$set_preedit(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
     }
 
     public func cursorRect() -> CursorRect {
         __swift_bridge__$TerminalSurface$cursor_rect(ptr).intoSwiftRepr()
+    }
+
+    public func mouseEvent(_ action: UInt8, _ button: UInt8, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$mouse_event(ptr, action, button, modifier_flags, x_px, y_px)
     }
 }
 extension TerminalSurface: Vectorizable {
