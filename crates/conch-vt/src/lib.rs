@@ -8,11 +8,13 @@
 //! and reading basic state. Rendering, input encoding, search and selection come later.
 
 mod error;
+mod key;
 mod render;
 mod screen_text;
 mod terminal;
 
 pub use error::Error;
+pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt};
 pub use render::{
     Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,

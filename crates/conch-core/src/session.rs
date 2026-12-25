@@ -10,7 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use conch_pty::{Pty, WindowSize};
-use conch_vt::{GridSize, RenderState, Terminal, UpdatingRenderState};
+use conch_vt::{
+    GridSize, KeyEncoder, KeyEvent, OptionAsAlt, RenderState, Terminal, UpdatingRenderState,
+};
 
 use crate::SessionError;
 
@@ -86,6 +88,10 @@ enum Message {
     ReadFailed(io::Error),
     /// Keyboard input for the program.
     Input(Vec<u8>),
+    /// A key event, encoded on the IO thread for the program's current input modes.
+    Key(KeyEvent),
+    /// New Option-key behaviour for key events.
+    OptionAsAlt(OptionAsAlt),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -189,6 +195,28 @@ impl Session {
     /// [`Event::Error`].
     pub fn write_input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), SessionError> {
         self.send(Message::Input(bytes.into()))
+    }
+
+    /// Sends a key press (or repeat/release) to the program. It's encoded on the IO thread with
+    /// the terminal's input modes at that moment (cursor-key mode, kitty keyboard protocol, …),
+    /// so keys and output stay in order.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped. A failed write is reported later as
+    /// [`Event::Error`].
+    pub fn send_key(&self, event: KeyEvent) -> Result<(), SessionError> {
+        self.send(Message::Key(event))
+    }
+
+    /// Sets whether the Option key acts as Alt for later key events (default: it types
+    /// characters, as everywhere else on macOS).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn set_option_as_alt(&self, option_as_alt: OptionAsAlt) -> Result<(), SessionError> {
+        self.send(Message::OptionAsAlt(option_as_alt))
     }
 
     /// Resizes the terminal and the pseudo-terminal; the program gets `SIGWINCH`.
@@ -423,6 +451,8 @@ fn io_loop(
 ) {
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
+    let mut keys = KeyEncoder::new();
+    let mut key_bytes = Vec::new();
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
     }
@@ -470,6 +500,16 @@ fn io_loop(
                     let _ = events.send(Event::Error(err));
                 }
             }
+            Message::Key(event) => {
+                key_bytes.clear();
+                keys.encode(&terminal, &event, &mut key_bytes);
+                if !key_bytes.is_empty()
+                    && let Err(err) = pty.write_all(&key_bytes)
+                {
+                    let _ = events.send(Event::Error(err));
+                }
+            }
+            Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
             Message::Resize(size) => {
                 // `Session::resize` already rejected zero sizes, the only documented failure.
                 if let Err(err) = terminal.resize(size, CELL_WIDTH_PX, CELL_HEIGHT_PX) {
@@ -1028,5 +1068,78 @@ mod renderer_tests {
             assert!(Instant::now() < deadline, "no output");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use conch_vt::{GridSize, Key, KeyAction, KeyEvent, Mods, OptionAsAlt};
+
+    use super::Session;
+
+    fn key(keycode: u16, flags: u64, text: &str) -> KeyEvent {
+        KeyEvent {
+            action: KeyAction::Press,
+            key: Key::from_macos_keycode(keycode),
+            mods: Mods::from_macos_flags(flags),
+            text: text.to_owned(),
+            ..KeyEvent::default()
+        }
+    }
+
+    fn wait_for_text(session: &Session, wanted: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = session.screen_text().expect("session alive");
+            if text.contains(wanted) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never saw {wanted:?} in:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[test]
+    fn typed_keys_reach_the_program() {
+        let session = Session::spawn(
+            sh("echo ready; read line; echo \"got:$line\""),
+            GridSize { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        wait_for_text(&session, "ready");
+        session.send_key(key(0x04, 0, "h")).expect("h"); // kVK_ANSI_H
+        session.send_key(key(0x22, 0, "i")).expect("i"); // kVK_ANSI_I
+        session.send_key(key(0x24, 0, "\r")).expect("return"); // kVK_Return
+        wait_for_text(&session, "got:hi");
+    }
+
+    #[test]
+    fn option_as_alt_applies_to_typed_keys() {
+        // `od -c` shows the raw bytes a key produced.
+        let session = Session::spawn(
+            sh("stty raw -echo; echo ready; dd bs=1 count=2 2>/dev/null | od -An -c"),
+            GridSize { cols: 80, rows: 24 },
+        )
+        .expect("spawn");
+        wait_for_text(&session, "ready");
+        session
+            .set_option_as_alt(OptionAsAlt::Both)
+            .expect("option as alt");
+        let mut alt_b = key(0x0B, 1 << 19, "b"); // kVK_ANSI_B + Option
+        alt_b.unshifted = Some('b');
+        session.send_key(alt_b).expect("alt-b");
+        wait_for_text(&session, "033   b");
     }
 }
