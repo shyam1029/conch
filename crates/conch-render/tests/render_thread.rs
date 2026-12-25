@@ -1,0 +1,269 @@
+//! The render thread's event loop, with a recording surface instead of the GPU (runs anywhere).
+
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use conch_font::{CellMetrics, GlyphCache, GlyphSource, SyntheticSource};
+use conch_render::{
+    Frame, GpuError, RenderConfig, RenderMsg, RenderSender, RenderThread, Surface, render_channel,
+};
+use conch_vt::{GridSize, RenderState, Terminal};
+
+const CELL: CellMetrics = CellMetrics {
+    width: 8,
+    height: 16,
+    baseline: 12,
+    underline_position: 13,
+    underline_thickness: 1,
+    strikethrough_position: 8,
+    strikethrough_thickness: 1,
+};
+
+/// What the recording surface saw.
+#[derive(Debug, Default)]
+struct Recording {
+    sizes: Vec<(u32, u32)>,
+    frames: Vec<Frame>,
+}
+
+/// A surface that records sizes and frames instead of drawing.
+struct RecordingSurface(Arc<Mutex<Recording>>);
+
+impl Surface for RecordingSurface {
+    fn resize(&mut self, width: u32, height: u32) {
+        self.0.lock().expect("lock").sizes.push((width, height));
+    }
+
+    fn draw<S: GlyphSource>(
+        &mut self,
+        frame: &Frame,
+        _glyphs: &mut GlyphCache<S>,
+    ) -> Result<(), GpuError> {
+        self.0.lock().expect("lock").frames.push(frame.clone());
+        Ok(())
+    }
+}
+
+/// A running render thread plus everything a test inspects.
+struct Harness {
+    thread: RenderThread,
+    sender: RenderSender,
+    recording: Arc<Mutex<Recording>>,
+    returned: Receiver<RenderState>,
+    grid_sizes: Receiver<(GridSize, CellMetrics)>,
+    font_scales: Arc<Mutex<Vec<f64>>>,
+}
+
+fn harness(blink: Duration) -> Harness {
+    let recording = Arc::new(Mutex::new(Recording::default()));
+    let (returned_tx, returned) = mpsc::channel();
+    let (grid_tx, grid_sizes) = mpsc::channel();
+    let font_scales = Arc::new(Mutex::new(Vec::new()));
+    let scales = Arc::clone(&font_scales);
+    let (sender, receiver) = render_channel();
+    let thread = RenderThread::spawn(
+        receiver,
+        sender.clone(),
+        RenderConfig {
+            surface: RecordingSurface(Arc::clone(&recording)),
+            fonts: Box::new(move |scale| {
+                scales.lock().expect("lock").push(scale);
+                (SyntheticSource::new(CELL), CELL)
+            }),
+            give_back: Box::new(move |state| {
+                let _ = returned_tx.send(state);
+            }),
+            on_grid_size: Box::new(move |grid, cell| {
+                let _ = grid_tx.send((grid, cell));
+            }),
+            padding_pt: 0.0,
+            blink_interval: blink,
+        },
+    )
+    .expect("spawn");
+    Harness {
+        thread,
+        sender,
+        recording,
+        returned,
+        grid_sizes,
+        font_scales,
+    }
+}
+
+impl Harness {
+    fn frames(&self) -> usize {
+        self.recording.lock().expect("lock").frames.len()
+    }
+
+    fn last_frame(&self) -> Frame {
+        self.recording
+            .lock()
+            .expect("lock")
+            .frames
+            .last()
+            .cloned()
+            .expect("a frame was drawn")
+    }
+
+    /// Sends one terminal update (as the IO thread does) and waits for the state to come back.
+    fn send_frame(&self, terminal: &mut Terminal, state: RenderState) -> RenderState {
+        let updating = state.begin_update(terminal).expect("begin update");
+        self.sender.send(RenderMsg::Frame(updating));
+        self.returned
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the render state comes back")
+    }
+}
+
+const SLOW_BLINK: Duration = Duration::from_secs(3600);
+
+#[test]
+fn nothing_is_drawn_before_the_first_resize() {
+    let h = harness(SLOW_BLINK);
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"hi");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.frames(), 0, "no size yet");
+}
+
+#[test]
+fn a_resize_reports_the_grid_size_and_sizes_the_surface() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 800,
+        height: 480,
+        scale: 2.0,
+    });
+    let (grid, cell) = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("grid size reported");
+    assert_eq!(
+        grid,
+        GridSize {
+            cols: 100,
+            rows: 30
+        }
+    );
+    assert_eq!(cell, CELL);
+    h.thread.flush();
+    assert_eq!(h.recording.lock().expect("lock").sizes, vec![(800, 480)]);
+    assert_eq!(*h.font_scales.lock().expect("lock"), vec![2.0]);
+}
+
+#[test]
+fn fonts_are_rebuilt_only_when_the_scale_changes() {
+    let h = harness(SLOW_BLINK);
+    for (width, scale) in [(800, 2.0), (640, 2.0), (640, 1.0)] {
+        h.sender.send(RenderMsg::Resize {
+            width,
+            height: 480,
+            scale,
+        });
+    }
+    h.thread.flush();
+    assert_eq!(*h.font_scales.lock().expect("lock"), vec![2.0, 1.0]);
+}
+
+#[test]
+fn frames_are_drawn_and_every_state_is_given_back() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[?25lhi");
+    let mut state = terminal.take_render_state().expect("state");
+    state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.last_frame().glyphs.len(), 2, "h and i");
+    terminal.write(b"!");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.last_frame().glyphs.len(), 3);
+}
+
+#[test]
+fn hidden_windows_draw_nothing_until_shown_again() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    h.thread.flush();
+    let before = h.frames();
+    h.sender.send(RenderMsg::Visible(false));
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"hi");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.frames(), before, "hidden");
+    h.sender.send(RenderMsg::Visible(true));
+    h.thread.flush();
+    assert_eq!(h.frames(), before + 1, "drawn once shown");
+}
+
+#[test]
+fn an_unfocused_window_draws_a_hollow_cursor() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.last_frame().rects.len(), 1, "a block cursor");
+    h.sender.send(RenderMsg::Focus(false));
+    h.thread.flush();
+    assert_eq!(h.last_frame().rects.len(), 4, "a hollow outline");
+}
+
+#[test]
+fn a_blinking_cursor_blinks_and_a_steady_one_does_not() {
+    let h = harness(Duration::from_millis(40));
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[1 q"); // blinking block
+    let state = terminal.take_render_state().expect("state");
+    let state = h.send_frame(&mut terminal, state);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut on, mut off) = (false, false);
+    while !(on && off) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let recording = h.recording.lock().expect("lock");
+        on |= recording.frames.iter().any(|f| !f.rects.is_empty());
+        off |= recording.frames.iter().any(|f| f.rects.is_empty());
+    }
+    assert!(on && off, "the cursor was drawn and then hidden");
+
+    terminal.write(b"\x1b[2 q"); // steady block
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    let count = h.frames();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(h.frames(), count, "no more frames: nothing changes");
+    assert_eq!(h.last_frame().rects.len(), 1, "steady and visible");
+}
+
+#[test]
+fn shutdown_stops_the_thread_and_later_messages_are_ignored() {
+    let h = harness(SLOW_BLINK);
+    h.thread.shutdown();
+    h.sender.send(RenderMsg::Visible(true)); // the thread is gone: nothing happens
+}

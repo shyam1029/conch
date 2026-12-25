@@ -19,12 +19,21 @@
 //! two cells (some symbol fonts), may reach into neighbouring cells. Oversized colour glyphs
 //! (emoji) are scaled to fit their cells.
 
+mod blink;
 mod frame;
 mod gpu;
 mod grid;
 mod image;
+mod surface;
+mod thread;
 
+pub use blink::BlinkTimer;
 pub use frame::{Frame, FrameBuilder, FrameOptions, GlyphInstance, RectInstance};
 pub use gpu::{GpuContext, GpuError, MAX_IMAGE_SIDE};
 pub use grid::{CellGrid, GridCell};
 pub use image::Image;
+pub use surface::{ImageHandle, ImageSurface, LayerSurface};
+pub use thread::{
+    FontFactory, RenderConfig, RenderMsg, RenderReceiver, RenderSender, RenderThread, Surface,
+    render_channel,
+};

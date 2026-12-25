@@ -43,6 +43,7 @@ struct RectOut {
 struct GlyphOut {
     float4 position [[position]];
     float2 uv;
+    float4 bounds [[flat]]; // texel centres at the glyph's edges: min.xy, max.zw
     float4 color;
     uint kind [[flat]];
 };
@@ -82,6 +83,9 @@ vertex GlyphOut glyph_vertex(uint vid [[vertex_id]],
     // Unnormalised (pixel) coordinates: at integer positions with equal sizes, every fragment
     // samples a texel centre exactly, so unscaled glyphs are copied pixel for pixel.
     out.uv = g.atlas_origin + c * g.atlas_size;
+    // Scaled (linear-filtered) glyphs must not sample their atlas neighbours: keep coordinates
+    // within the outer texel centres. Unscaled glyphs sample exactly those centres anyway.
+    out.bounds = float4(g.atlas_origin + 0.5, g.atlas_origin + g.atlas_size - 0.5);
     out.color = g.color;
     out.kind = g.kind;
     return out;
@@ -91,10 +95,11 @@ fragment float4 glyph_fragment(GlyphOut in [[stage_in]],
                                texture2d<float> gray [[texture(0)]],
                                texture2d<float> colour [[texture(1)]],
                                sampler s [[sampler(0)]]) {
+    float2 uv = clamp(in.uv, in.bounds.xy, in.bounds.zw);
     if (in.kind == 1u) {
         // Already premultiplied; the instance alpha fades the whole glyph.
-        return colour.sample(s, in.uv) * in.color.a;
+        return colour.sample(s, uv) * in.color.a;
     }
-    float a = gray.sample(s, in.uv).r * in.color.a;
+    float a = gray.sample(s, uv).r * in.color.a;
     return float4(in.color.rgb * a, a);
 }

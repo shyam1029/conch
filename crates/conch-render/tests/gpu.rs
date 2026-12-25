@@ -17,7 +17,8 @@ use conch_font::{
     AtlasFormat, CellMetrics, FontStyle, GlyphCache, GlyphSource, RasterGlyph, SyntheticSource,
 };
 use conch_render::{
-    CellGrid, Frame, FrameBuilder, FrameOptions, GpuContext, GpuError, Image, MAX_IMAGE_SIDE,
+    CellGrid, Frame, FrameBuilder, FrameOptions, GpuContext, GpuError, Image, ImageSurface,
+    LayerSurface, MAX_IMAGE_SIDE, RenderConfig, RenderMsg, RenderThread, Surface, render_channel,
 };
 use conch_vt::Terminal;
 
@@ -315,4 +316,102 @@ fn oversized_colour_glyphs_are_scaled_into_their_cells() {
         [0, 0, 0, 255],
         "beyond its two cells: background"
     );
+}
+
+/// Frames of different sizes on one context: instance buffers are reused across the three
+/// in-flight slots and grow when a frame needs more room.
+#[test]
+fn instance_buffers_are_reused_and_grow() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+    let small: &[u8] = b"\x1b[?25lhi";
+    let full = format!("\x1b[?25l{}", "x".repeat(40 * 10));
+    let (_, first) = render_with(&mut gpu, &mut glyphs, 40, 10, small);
+    for _ in 0..4 {
+        let (frame, image) = render_with(&mut gpu, &mut glyphs, 40, 10, full.as_bytes());
+        assert_eq!(frame.glyphs.len(), 400);
+        let (x, y) = (
+            frame.glyphs[399].origin[0] as u32,
+            frame.glyphs[399].origin[1] as u32,
+        );
+        assert_eq!(
+            image.pixel(x, y),
+            [255, 255, 255, 255],
+            "the last glyph is drawn"
+        );
+    }
+    let (_, again) = render_with(&mut gpu, &mut glyphs, 40, 10, small);
+    assert_eq!(again, first, "a small frame after big ones draws the same");
+}
+
+/// End to end without a window: render thread → offscreen surface.
+#[test]
+fn the_render_thread_draws_into_an_image() {
+    let Some(gpu) = gpu() else { return };
+    let (surface, image) = ImageSurface::new(gpu);
+    let (sender, receiver) = render_channel();
+    let (returned_tx, returned) = std::sync::mpsc::channel();
+    let thread = RenderThread::spawn(
+        receiver,
+        sender.clone(),
+        RenderConfig {
+            surface,
+            fonts: Box::new(|_| (SyntheticSource::new(CELL), CELL)),
+            give_back: Box::new(move |state| {
+                let _ = returned_tx.send(state);
+            }),
+            on_grid_size: Box::new(|_, _| {}),
+            padding_pt: 0.0,
+            blink_interval: std::time::Duration::from_secs(3600),
+        },
+    )
+    .expect("spawn");
+    sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[?25l\x1b]11;#102030\x07x");
+    let state = terminal.take_render_state().expect("state");
+    sender.send(RenderMsg::Frame(
+        state.begin_update(&mut terminal).expect("update"),
+    ));
+    let _state = returned
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("state returned");
+    thread.flush();
+    let image = image.latest().expect("a frame was drawn");
+    assert_eq!((image.width, image.height), (80, 48));
+    assert_eq!(image.pixel(79, 47), [0x10, 0x20, 0x30, 255], "background");
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p == &[255, 255, 255, 255]),
+        "the glyph is drawn"
+    );
+}
+
+/// A layer that isn't in a window still gives drawables: frames are drawn and presented.
+#[test]
+fn a_layer_surface_draws_without_errors() {
+    let Some(gpu) = gpu() else { return };
+    let layer = objc2_quartz_core::CAMetalLayer::new();
+    let mut surface = LayerSurface::new(gpu, layer);
+    surface.resize(64, 32);
+    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+    let frame = Frame {
+        clear_color: [0.0, 0.0, 1.0, 1.0],
+        ..Frame::default()
+    };
+    let mut presented = 0;
+    for _ in 0..5 {
+        if surface.draw_frame(&frame, &mut glyphs).expect("draw") {
+            presented += 1;
+        }
+    }
+    assert!(presented > 0, "no frame presented to the layer");
 }

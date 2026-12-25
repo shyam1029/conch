@@ -1,4 +1,4 @@
-//! Command-line argument parsing (hand-written: eight flags don't need a dependency).
+//! Command-line argument parsing (hand-written: a dozen flags don't need a dependency).
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,11 +20,15 @@ Options:
       --rows <N>          Terminal height in cells [default: 24]
       --settle-ms <MS>    Interactive mode: quiet time that counts as settled [default: 300]
       --timeout-ms <MS>   Give up after this long; exit code 124 [default: 10000]
+      --png <PATH>        Also draw the final screen (Metal, CoreText) into a PNG file
+      --font <NAME>       Screenshot font family [default: Menlo]
+      --font-size <PT>    Screenshot font size in points [default: 13]
+      --scale <N>         Screenshot pixels per point, 1 to 4 [default: 2]
   -h, --help              Print this help
   -V, --version           Print version information";
 
 /// Everything `conch-headless` needs to run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Options {
     pub(crate) cols: u16,
     pub(crate) rows: u16,
@@ -32,10 +36,15 @@ pub(crate) struct Options {
     pub(crate) shell: PathBuf,
     pub(crate) settle: Duration,
     pub(crate) timeout: Duration,
+    /// Where to write a screenshot, if anywhere.
+    pub(crate) png: Option<PathBuf>,
+    pub(crate) font: String,
+    pub(crate) font_size: f64,
+    pub(crate) scale: f64,
 }
 
 /// What the command line asked for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Parsed {
     Run(Options),
     Help,
@@ -54,6 +63,10 @@ where
         shell: PathBuf::from(default_shell.unwrap_or_else(|| "/bin/zsh".to_owned())),
         settle: Duration::from_millis(300),
         timeout: Duration::from_millis(10_000),
+        png: None,
+        font: "Menlo".to_owned(),
+        font_size: 13.0,
+        scale: 2.0,
     };
 
     let mut args = args.into_iter();
@@ -81,6 +94,10 @@ where
             "--rows" => options.rows = parse_size(&flag, &value()?)?,
             "--settle-ms" => options.settle = parse_millis(&flag, &value()?)?,
             "--timeout-ms" => options.timeout = parse_millis(&flag, &value()?)?,
+            "--png" => options.png = Some(PathBuf::from(value()?)),
+            "--font" => options.font = value()?,
+            "--font-size" => options.font_size = parse_number(&flag, &value()?, 1.0, 200.0)?,
+            "--scale" => options.scale = parse_number(&flag, &value()?, 1.0, 4.0)?,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -92,6 +109,15 @@ fn parse_size(flag: &str, value: &str) -> Result<u16, String> {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(format!(
             "invalid value for {flag}: {value:?} (expected 1-65535)"
+        )),
+    }
+}
+
+fn parse_number(flag: &str, value: &str, min: f64, max: f64) -> Result<f64, String> {
+    match value.parse::<f64>() {
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "invalid value for {flag}: {value:?} (expected {min} to {max})"
         )),
     }
 }
@@ -129,6 +155,42 @@ mod tests {
         assert_eq!(o.shell, PathBuf::from("/bin/zsh"));
         assert_eq!(o.settle, Duration::from_millis(300));
         assert_eq!(o.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn screenshot_options() {
+        let o = options(&[]);
+        assert_eq!(o.png, None);
+        assert_eq!(o.font, "Menlo");
+        assert!((o.font_size - 13.0).abs() < f64::EPSILON);
+        assert!((o.scale - 2.0).abs() < f64::EPSILON);
+        let o = options(&[
+            "--png",
+            "out.png",
+            "--font",
+            "Monaco",
+            "--font-size=14.5",
+            "--scale",
+            "1",
+        ]);
+        assert_eq!(o.png, Some(PathBuf::from("out.png")));
+        assert_eq!(o.font, "Monaco");
+        assert!((o.font_size - 14.5).abs() < f64::EPSILON);
+        assert!((o.scale - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn bad_screenshot_numbers_are_rejected() {
+        for args in [
+            ["--font-size", "0"],
+            ["--font-size", "abc"],
+            ["--font-size", "1000"],
+            ["--scale", "-2"],
+            ["--scale", "NaN"],
+            ["--scale", "9"],
+        ] {
+            assert!(run(&args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

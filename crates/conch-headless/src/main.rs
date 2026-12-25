@@ -1,10 +1,11 @@
 //! `conch-headless`: run a shell or command in a Conch terminal session and print the screen.
 //!
-//! A tool for development and testing: it exercises the whole M0 stack (pseudo-terminal, IO
-//! thread, libghostty-vt) without any window. Run `conch-headless --help` for usage.
+//! A tool for development and testing: it exercises the whole stack (pseudo-terminal, IO
+//! thread, libghostty-vt, and with `--png` the renderer) without any window. Run `conch-headless --help` for usage.
 
 mod args;
 mod run;
+mod screenshot;
 
 use std::process::ExitCode;
 

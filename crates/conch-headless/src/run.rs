@@ -9,6 +9,7 @@ use conch_core::{Event, Session};
 use conch_vt::GridSize;
 
 use crate::args::Options;
+use crate::screenshot;
 
 /// Exit code when the timeout is reached, as used by the standard `timeout` command.
 const TIMED_OUT: u8 = 124;
@@ -29,8 +30,26 @@ pub(crate) fn run(options: &Options) -> ExitCode {
         cols: options.cols,
         rows: options.rows,
     };
-    let session = match Session::spawn(shell_command(options), size) {
-        Ok(session) => session,
+    // With --png, a render thread draws the screen offscreen as the session runs.
+    let prepared = match &options.png {
+        Some(_) => match screenshot::prepare(options, size) {
+            Ok(prepared) => Some(prepared),
+            Err(message) => {
+                eprintln!("conch-headless: {message}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let started = match prepared {
+        Some(prepared) => {
+            Session::spawn_with_renderer(shell_command(options), size, prepared.frame_sink())
+                .map(|(session, give_back)| (session, Some((prepared, give_back))))
+        }
+        None => Session::spawn(shell_command(options), size).map(|session| (session, None)),
+    };
+    let (session, renderer) = match started {
+        Ok(started) => started,
         Err(err) => {
             eprintln!(
                 "conch-headless: can't start {}: {err}",
@@ -38,6 +57,15 @@ pub(crate) fn run(options: &Options) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
+    };
+
+    let renderer = match renderer.map(|(prepared, give_back)| prepared.start(give_back)) {
+        Some(Ok(running)) => Some(running),
+        Some(Err(message)) => {
+            eprintln!("conch-headless: {message}");
+            return ExitCode::FAILURE;
+        }
+        None => None,
     };
 
     let outcome = wait(&session, options);
@@ -48,6 +76,13 @@ pub(crate) fn run(options: &Options) -> ExitCode {
             eprintln!("conch-headless: can't read the screen: {err}");
             return ExitCode::FAILURE;
         }
+    }
+
+    if let (Some(running), Some(path)) = (renderer, &options.png)
+        && let Err(message) = running.save(path)
+    {
+        eprintln!("conch-headless: {message}");
+        return ExitCode::FAILURE;
     }
 
     match outcome {
