@@ -318,3 +318,29 @@ fn clicks_and_the_wheel_reach_a_program_tracking_the_mouse() {
         surface.screen_text()
     );
 }
+
+#[test]
+fn a_multi_line_paste_asks_first_then_pastes() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "READY"));
+    // 1: needs confirmation (two lines into a program without bracketed paste).
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), false), 1);
+    // 0: pasted.
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), true), 0);
+    assert!(
+        screen_shows(&surface, "got:[echo a]"),
+        "{:?}",
+        surface.screen_text()
+    );
+    // 2: nothing to paste.
+    assert_eq!(surface.paste(String::new(), false), 2);
+}

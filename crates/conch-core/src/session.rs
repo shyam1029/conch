@@ -13,7 +13,7 @@ use conch_pty::{Pty, WindowSize};
 use conch_vt::{
     GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton, MouseEncoder,
     MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar, Terminal,
-    UpdatingRenderState,
+    UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
@@ -72,6 +72,18 @@ impl SessionResizer {
             .send(Message::Resize(size))
             .map_err(|_| SessionError::Closed)
     }
+}
+
+/// What happened to a paste (see [`Session::paste`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteOutcome {
+    /// Written to the program.
+    Pasted,
+    /// Not written: it has line breaks and the program doesn't use bracketed paste, so each
+    /// line would run as a command. Ask the person, then paste again allowing it.
+    NeedsConfirmation,
+    /// Nothing to paste.
+    Empty,
 }
 
 /// Scrolling from a wheel or trackpad: whole lines (see [`crate::ScrollAccumulator`]) at a
@@ -148,6 +160,10 @@ enum Message {
     Scrollbar(Sender<Scrollbar>),
     /// Forget held mouse buttons (focus was lost; their releases won't arrive).
     ResetMouse,
+    /// Text to paste; `true` allows a paste that needs confirmation. The outcome is replied.
+    Paste(String, bool, Sender<PasteOutcome>),
+    /// The window gained or lost keyboard focus.
+    Focus(bool),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -319,6 +335,32 @@ impl Session {
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn scroll(&self, event: ScrollEvent, geometry: MouseGeometry) -> Result<(), SessionError> {
         self.send(Message::Scroll(event, geometry))
+    }
+
+    /// Pastes `text` the way the program expects: marked as a paste (bracketed, mode 2004) if
+    /// it asked, with newlines as Return otherwise, and without control characters either way
+    /// (so a paste can't carry escape sequences). A paste with line breaks into a program that
+    /// doesn't use bracketed paste would run each line as a command, so unless `allow_unsafe`
+    /// it isn't written and [`PasteOutcome::NeedsConfirmation`] comes back. Returns the view to
+    /// the bottom. Waits for the IO thread's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn paste(&self, text: String, allow_unsafe: bool) -> Result<PasteOutcome, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::Paste(text, allow_unsafe, reply))?;
+        answer.recv().map_err(|_| SessionError::Closed)
+    }
+
+    /// Tells programs that asked for focus reports (mode 1004) that the window gained or lost
+    /// keyboard focus.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn set_focused(&self, focused: bool) -> Result<(), SessionError> {
+        self.send(Message::Focus(focused))
     }
 
     /// Forgets which mouse buttons are held, for when their releases can't arrive (the window
@@ -596,6 +638,27 @@ fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Se
     }
 }
 
+/// Writes a paste the way the program expects (see [`Session::paste`]).
+fn paste(
+    terminal: &mut Terminal,
+    writer: &Writer,
+    text: &str,
+    allow_unsafe: bool,
+    events: &Sender<Event>,
+) -> PasteOutcome {
+    if text.is_empty() {
+        return PasteOutcome::Empty;
+    }
+    let bracketed = terminal.dec_mode(2004);
+    // Inside a bracketed paste, line breaks are safe and the end marker can't be injected (the
+    // encoder strips ESC); outside one, each line break runs a command.
+    if !bracketed && !allow_unsafe && !paste_is_safe(text) {
+        return PasteOutcome::NeedsConfirmation;
+    }
+    writer.send(&encode_paste(text, bracketed), events);
+    PasteOutcome::Pasted
+}
+
 /// Typing returns the view to the live screen, as in every terminal.
 fn scroll_to_bottom(
     terminal: &mut Terminal,
@@ -777,6 +840,19 @@ fn io_loop(
                 writer.send_droppable(&key_bytes);
             }
             Message::ResetMouse => mouse.reset_buttons(),
+            Message::Paste(text, allow_unsafe, reply) => {
+                let outcome = paste(&mut terminal, writer, &text, allow_unsafe, events);
+                if outcome == PasteOutcome::Pasted {
+                    scroll_to_bottom(&mut terminal, &mut renderer, events);
+                }
+                // The requester may have given up waiting; then the answer is simply dropped.
+                let _ = reply.send(outcome);
+            }
+            Message::Focus(focused) => {
+                if terminal.dec_mode(1004) {
+                    writer.send(&encode_focus(focused), events);
+                }
+            }
             Message::Scroll(event, geometry) => {
                 key_bytes.clear();
                 let target = route_scroll(
@@ -1475,7 +1551,7 @@ mod key_tests {
 
     use conch_vt::{MouseAction, MouseButton, MouseEvent, MouseGeometry};
 
-    use super::ScrollEvent;
+    use super::{PasteOutcome, ScrollEvent};
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1684,5 +1760,65 @@ mod key_tests {
             Ok(true),
             "the session stopped responding"
         );
+    }
+
+    /// A program that prints the hex of the first `n` bytes it reads, after `setup` (escape
+    /// sequences turning modes on).
+    fn hex_reader(setup: &str, n: u32) -> Command {
+        sh(&format!(
+            "printf '{setup}'; stty raw -echo; printf READY; \
+             dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+        ))
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_for_programs_that_asked() {
+        let session = Session::spawn(hex_reader("\\033[?2004h", 15), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        // Line breaks are fine inside a bracketed paste: no confirmation needed.
+        let outcome = session.paste("a\nb".to_owned(), false).expect("paste");
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        // ESC[200~ a \n b ESC[201~
+        let expected = "1b 5b 32 30 30 7e 61 0a 62 1b 5b 32 30 31 7e";
+        let screen = wait_for_screen(&session, expected);
+        assert!(screen.contains(expected), "{screen}");
+    }
+
+    #[test]
+    fn a_multi_line_paste_into_a_plain_program_needs_confirmation() {
+        let session = Session::spawn(
+            sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        assert_eq!(
+            session
+                .paste("echo one\necho two".to_owned(), false)
+                .expect("paste"),
+            PasteOutcome::NeedsConfirmation,
+            "each line would run as a command"
+        );
+        assert_eq!(
+            session
+                .paste("echo one\necho two".to_owned(), true)
+                .expect("paste"),
+            PasteOutcome::Pasted
+        );
+        let screen = wait_for_screen(&session, "got:[echo one]");
+        assert!(screen.contains("got:[echo one]"), "{screen}");
+        assert_eq!(
+            session.paste(String::new(), false).expect("paste"),
+            PasteOutcome::Empty
+        );
+    }
+
+    #[test]
+    fn focus_changes_are_reported_to_programs_that_asked() {
+        let session = Session::spawn(hex_reader("\\033[?1004h", 3), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.set_focused(false).expect("focus");
+        let screen = wait_for_screen(&session, "1b 5b 4f");
+        assert!(screen.contains("1b 5b 4f"), "ESC [ O: {screen}");
     }
 }

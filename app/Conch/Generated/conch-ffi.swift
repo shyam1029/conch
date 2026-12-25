@@ -128,6 +128,10 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
     }
 
+    public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
+        __swift_bridge__$TerminalSurface$paste(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), allow_unsafe)
+    }
+
     public func setPreedit<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
         __swift_bridge__$TerminalSurface$set_preedit(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
     }

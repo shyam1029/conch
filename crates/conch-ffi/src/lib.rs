@@ -76,6 +76,7 @@ mod ffi {
         );
         #[swift_bridge(swift_name = "insertText")]
         fn insert_text(&self, text: String);
+        fn paste(&self, text: String, allow_unsafe: bool) -> u8;
         #[swift_bridge(swift_name = "setPreedit")]
         fn set_preedit(&self, text: String);
         #[swift_bridge(swift_name = "cursorRect")]

@@ -29,6 +29,7 @@ uint16_t __swift_bridge__$TerminalSurface$rows(void* self);
 bool __swift_bridge__$TerminalSurface$is_rendering(void* self);
 void __swift_bridge__$TerminalSurface$key_event(void* self, uint8_t action, uint16_t keycode, uint64_t modifier_flags, void* text, uint32_t unshifted, bool composing);
 void __swift_bridge__$TerminalSurface$insert_text(void* self, void* text);
+uint8_t __swift_bridge__$TerminalSurface$paste(void* self, void* text, bool allow_unsafe);
 void __swift_bridge__$TerminalSurface$set_preedit(void* self, void* text);
 struct __swift_bridge__$CursorRect __swift_bridge__$TerminalSurface$cursor_rect(void* self);
 void __swift_bridge__$TerminalSurface$mouse_event(void* self, uint8_t action, uint8_t button, uint64_t modifier_flags, double x_px, double y_px);

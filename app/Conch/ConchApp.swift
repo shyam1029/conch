@@ -27,17 +27,37 @@ struct ConchApp: App {
         }
         // About 80 x 24 cells of 13 pt Menlo.
         .defaultSize(width: 660, height: 420)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                let secureInput = appDelegate.secureInput
+                Toggle(
+                    "Secure Keyboard Entry",
+                    isOn: Binding(get: { secureInput.isOn }, set: { _ in secureInput.toggle() }))
+            }
+        }
     }
 }
 
 /// Quits when the last window closes (it closes when its shell exits).
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// Secure Keyboard Entry, switched on only while Conch is the active app.
+    let secureInput = SecureInputController()
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        secureInput.appDidBecomeActive()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        secureInput.appDidResignActive()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        secureInput.shutdown()
         TerminalViews.shared.stopAll()
     }
 }

@@ -332,6 +332,42 @@ extension TerminalView {
     }
 }
 
+// MARK: - Paste
+
+extension TerminalView: NSMenuItemValidation {
+    /// Edit > Paste (⌘V): pasted the way the program expects (marked as a paste if it asked,
+    /// without control characters). Several lines into a program that would run each one as a
+    /// command are pasted only after confirmation.
+    @objc func paste(_ sender: Any?) {
+        guard let surface, let text = NSPasteboard.general.string(forType: .string) else { return }
+        if surface.paste(text, false) == 1 {
+            confirmPaste(text)
+        }
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(paste(_:)) {
+            return surface != nil && NSPasteboard.general.string(forType: .string) != nil
+        }
+        return true
+    }
+
+    private func confirmPaste(_ text: String) {
+        guard let window else { return }
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        let alert = NSAlert()
+        alert.messageText = "Paste \(lines) lines?"
+        alert.informativeText =
+            "The program here doesn't mark pasted text, so each line may run as a command."
+        alert.addButton(withTitle: "Paste")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let surface = self?.surface else { return }
+            _ = surface.paste(text, true)
+        }
+    }
+}
+
 // MARK: - Mouse
 
 extension TerminalView {

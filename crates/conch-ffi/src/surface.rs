@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use conch_core::{Event, ScrollAccumulator, ScrollEvent, Session};
+use conch_core::{Event, PasteOutcome, ScrollAccumulator, ScrollEvent, Session};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
@@ -200,8 +200,12 @@ impl TerminalSurface {
     /// releases go to another window).
     pub fn set_focused(&self, focused: bool) {
         self.send(RenderMsg::Focus(focused));
-        if !focused && let Ok(running) = &self.running {
-            let _ = running.session.reset_mouse_buttons();
+        if let Ok(running) = &self.running {
+            // Programs that asked (mode 1004) are told; held buttons are forgotten on loss.
+            let _ = running.session.set_focused(focused);
+            if !focused {
+                let _ = running.session.reset_mouse_buttons();
+            }
         }
     }
 
@@ -269,6 +273,19 @@ impl TerminalSurface {
     /// emoji picker, dictation. Sent to the program as typed text. Only text gets through: a
     /// newline becomes Return, a tab stays, and every other control character (ESC, C1, DEL…)
     /// is dropped, so whatever drives the input system can't inject escape sequences.
+    /// Pastes clipboard text the way the program expects (see `conch_core::Session::paste`).
+    /// Returns 0 if pasted, 1 if it needs confirmation first (line breaks into a program
+    /// without bracketed paste: ask, then call again with `allow_unsafe`), 2 if there was
+    /// nothing to paste or the terminal isn't running.
+    pub fn paste(&self, text: String, allow_unsafe: bool) -> u8 {
+        let Ok(running) = &self.running else { return 2 };
+        match running.session.paste(text, allow_unsafe) {
+            Ok(PasteOutcome::Pasted) => 0,
+            Ok(PasteOutcome::NeedsConfirmation) => 1,
+            Ok(PasteOutcome::Empty) | Err(_) => 2,
+        }
+    }
+
     #[allow(
         clippy::needless_pass_by_value,
         reason = "the swift-bridge binding passes an owned String"
