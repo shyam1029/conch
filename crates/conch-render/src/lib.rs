@@ -28,12 +28,14 @@ mod surface;
 mod thread;
 
 pub use blink::BlinkTimer;
-pub use frame::{Frame, FrameBuilder, FrameOptions, GlyphInstance, RectInstance};
+pub use frame::{
+    Frame, FrameBuilder, FrameOptions, GlyphInstance, MAX_PREEDIT_CHARS, RectInstance,
+};
 pub use gpu::{GpuContext, GpuError, MAX_IMAGE_SIDE};
 pub use grid::{CellGrid, GridCell};
 pub use image::Image;
 pub use surface::{ImageHandle, ImageSurface, LayerSurface};
 pub use thread::{
     FontFactory, RenderConfig, RenderMsg, RenderReceiver, RenderSender, RenderThread, Surface,
-    render_channel,
+    clamp_size, grid_for, padding_px, render_channel, sane_scale,
 };

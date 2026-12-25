@@ -4,5 +4,202 @@ public func conchVersion() -> RustString {
 public func libghosttyVtVersion() -> RustString {
     RustString(ptr: __swift_bridge__$libghostty_vt_version())
 }
+public struct CursorRect {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double,y: Double,width: Double,height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    @inline(__always)
+    func intoFfiRepr() -> __swift_bridge__$CursorRect {
+        { let val = self; return __swift_bridge__$CursorRect(x: val.x, y: val.y, width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$CursorRect {
+    @inline(__always)
+    func intoSwiftRepr() -> CursorRect {
+        { let val = self; return CursorRect(x: val.x, y: val.y, width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$Option$CursorRect {
+    @inline(__always)
+    func intoSwiftRepr() -> Optional<CursorRect> {
+        if self.is_some {
+            return self.val.intoSwiftRepr()
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    static func fromSwiftRepr(_ val: Optional<CursorRect>) -> __swift_bridge__$Option$CursorRect {
+        if let v = val {
+            return __swift_bridge__$Option$CursorRect(is_some: true, val: v.intoFfiRepr())
+        } else {
+            return __swift_bridge__$Option$CursorRect(is_some: false, val: __swift_bridge__$CursorRect())
+        }
+    }
+}
+
+public class TerminalSurface: TerminalSurfaceRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$TerminalSurface$_free(ptr)
+        }
+    }
+}
+extension TerminalSurface {
+    public convenience init(_ layer_ptr: UInt, _ width_px: UInt32, _ height_px: UInt32, _ scale: Double) {
+        self.init(ptr: __swift_bridge__$TerminalSurface$new(layer_ptr, width_px, height_px, scale))
+    }
+}
+public class TerminalSurfaceRefMut: TerminalSurfaceRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+extension TerminalSurfaceRefMut {
+    public func pollExitCode() -> Optional<Int32> {
+        __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
+    }
+
+    public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
+    }
+}
+public class TerminalSurfaceRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension TerminalSurfaceRef {
+    public func startError() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$start_error(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func resize(_ width_px: UInt32, _ height_px: UInt32, _ scale: Double) {
+        __swift_bridge__$TerminalSurface$resize(ptr, width_px, height_px, scale)
+    }
+
+    public func setVisible(_ visible: Bool) {
+        __swift_bridge__$TerminalSurface$set_visible(ptr, visible)
+    }
+
+    public func setFocused(_ focused: Bool) {
+        __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
+    }
+
+    public func selectionText() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func hasSelection() -> Bool {
+        __swift_bridge__$TerminalSurface$has_selection(ptr)
+    }
+
+    public func framesPresented() -> UInt64 {
+        __swift_bridge__$TerminalSurface$frames_presented(ptr)
+    }
+
+    public func columns() -> UInt16 {
+        __swift_bridge__$TerminalSurface$columns(ptr)
+    }
+
+    public func rows() -> UInt16 {
+        __swift_bridge__$TerminalSurface$rows(ptr)
+    }
+
+    public func isRendering() -> Bool {
+        __swift_bridge__$TerminalSurface$is_rendering(ptr)
+    }
+
+    public func keyEvent<GenericIntoRustString: IntoRustString>(_ action: UInt8, _ keycode: UInt16, _ modifier_flags: UInt64, _ text: GenericIntoRustString, _ unshifted: UInt32, _ composing: Bool) {
+        __swift_bridge__$TerminalSurface$key_event(ptr, action, keycode, modifier_flags, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), unshifted, composing)
+    }
+
+    public func insertText<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
+        __swift_bridge__$TerminalSurface$paste(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), allow_unsafe)
+    }
+
+    public func setPreedit<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$set_preedit(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func cursorRect() -> CursorRect {
+        __swift_bridge__$TerminalSurface$cursor_rect(ptr).intoSwiftRepr()
+    }
+
+    public func mouseEvent(_ action: UInt8, _ button: UInt8, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$mouse_event(ptr, action, button, modifier_flags, x_px, y_px)
+    }
+}
+extension TerminalSurface: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_TerminalSurface$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_TerminalSurface$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: TerminalSurface) {
+        __swift_bridge__$Vec_TerminalSurface$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_TerminalSurface$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (TerminalSurface(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<TerminalSurfaceRef> {
+        let pointer = __swift_bridge__$Vec_TerminalSurface$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return TerminalSurfaceRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<TerminalSurfaceRefMut> {
+        let pointer = __swift_bridge__$Vec_TerminalSurface$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return TerminalSurfaceRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<TerminalSurfaceRef> {
+        UnsafePointer<TerminalSurfaceRef>(OpaquePointer(__swift_bridge__$Vec_TerminalSurface$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_TerminalSurface$len(vecPtr)
+    }
+}
+
 
 
