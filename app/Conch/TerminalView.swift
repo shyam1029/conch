@@ -2,7 +2,8 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// A view showing one terminal running the user's login shell.
+/// A view showing one terminal running the user's login shell, and taking its keyboard and
+/// input-method input.
 ///
 /// The view owns a `CAMetalLayer` and hands it to Rust (`TerminalSurface`, crates/conch-ffi),
 /// which starts the shell and a render thread drawing into the layer. The view's only jobs are
@@ -26,6 +27,17 @@ final class TerminalView: NSView {
     private var ended = false
     /// The visibility last sent (the render thread starts out assuming visible).
     private var lastVisible = true
+    /// Text the input method inserted during the current `keyDown` (`nil` outside one).
+    private var keyText: [String]?
+    /// The input method's composition text (dead key, Japanese input…), shown by Rust at the
+    /// cursor.
+    private var markedText = ""
+    /// Keys whose press was sent to the program, so only those get a release.
+    private var keysDown: Set<UInt16> = []
+    /// This view's own tracking area (for mouse-moved events), replaced when it updates.
+    private var mouseArea: NSTrackingArea?
+    /// Whether a paste confirmation sheet is up (only one at a time).
+    private var confirmingPaste = false
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -49,8 +61,6 @@ final class TerminalView: NSView {
         return layer
     }
 
-    /// Keyboard input arrives in M1 T10; accepting first responder already lets the window's
-    /// focus be tracked properly.
     override var acceptsFirstResponder: Bool { true }
 
     override func viewDidMoveToWindow() {
@@ -103,6 +113,7 @@ final class TerminalView: NSView {
         // thread assumes visible; `poll()` and occlusion notifications keep it up to date.
         lastVisible = true
         observe(window)
+        window.makeFirstResponder(self)
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -122,8 +133,11 @@ final class TerminalView: NSView {
             NotificationCenter.default.removeObserver(observer)
         }
         observers = []
+        cancelComposition()
         surface = nil
         lastSize = nil
+        keyText = nil
+        keysDown = []
     }
 
     /// Stops the terminal for good: no later resize starts another one.
@@ -159,7 +173,11 @@ final class TerminalView: NSView {
         // right away (SwiftUI may keep it): stop the shell when it closes.
         watch(NSWindow.willCloseNotification) { $0.end() }
         watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
-        watch(NSWindow.didResignKeyNotification) { $0.surface?.setFocused(false) }
+        watch(NSWindow.didResignKeyNotification) { view in
+            view.cancelComposition()
+            view.keysDown = []
+            view.surface?.setFocused(false)
+        }
         watch(NSWindow.didChangeOcclusionStateNotification) { $0.syncVisibility() }
     }
 
@@ -219,6 +237,353 @@ final class TerminalView: NSView {
 
     private func log(_ line: String) {
         FileHandle.standardOutput.write(Data((line + "\n").utf8))
+    }
+}
+
+// MARK: - Keyboard
+
+extension TerminalView {
+    override func keyDown(with event: NSEvent) {
+        guard surface != nil else {
+            super.keyDown(with: event)
+            return
+        }
+        // ⌘ combinations are app shortcuts. One no menu handled shouldn't type its letter into
+        // the shell. (Forwarding them for the kitty keyboard protocol can come later.)
+        if event.modifierFlags.contains(.command) {
+            return
+        }
+        // The input method sees every key first: it may insert text, start or update a
+        // composition (dead keys, Japanese input…), or leave the key alone.
+        let wasComposing = hasMarkedText()
+        keyText = []
+        interpretKeyEvents([event])
+        let inserted = keyText ?? []
+        keyText = nil
+
+        if !inserted.isEmpty {
+            for text in inserted {
+                if wasComposing {
+                    // A composition was committed: send its text, not the key that committed it
+                    // (Return confirming Japanese input mustn't also send Return).
+                    surface?.insertText(text)
+                } else {
+                    send(event, action: event.isARepeat ? 1 : 0, text: text)
+                }
+            }
+        } else if !wasComposing && !hasMarkedText() {
+            // Not text (arrows, Return, Ctrl+C…): Rust encodes it from the key itself.
+            send(event, action: event.isARepeat ? 1 : 0, text: event.characters ?? "")
+        }
+        // Otherwise the input method used the key for its composition.
+    }
+
+    override func keyUp(with event: NSEvent) {
+        guard surface != nil else {
+            super.keyUp(with: event)
+            return
+        }
+        // Releases matter only to programs using the kitty keyboard protocol; Rust decides. Only
+        // keys whose press was sent get one (not keys the input method used).
+        if keysDown.remove(event.keyCode) != nil {
+            send(event, action: 2, text: "")
+        }
+    }
+
+    /// AppKit offers key equivalents to views before the menus. ⌘ shortcuts go to the menus
+    /// (Quit, Close…); Control combinations AppKit would otherwise keep (Ctrl+Tab,
+    /// Ctrl+Return…) go to the terminal.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, window?.firstResponder === self, surface != nil else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.control) && !flags.contains(.command) {
+            keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// Commands the input system derives from keys (moveLeft:, insertNewline:…) aren't used:
+    /// the key itself is sent to the program. Overridden so AppKit doesn't beep. One exception:
+    /// an input method cancelling with Escape while still composing.
+    override func doCommand(by selector: Selector) {
+        if selector == #selector(cancelOperation(_:)) && hasMarkedText() {
+            cancelComposition()
+        }
+    }
+
+    /// Losing keyboard focus ends any composition (cancelled, as Terminal.app does).
+    override func resignFirstResponder() -> Bool {
+        cancelComposition()
+        keysDown = []
+        return super.resignFirstResponder()
+    }
+
+    private func send(_ event: NSEvent, action: UInt8, text: String) {
+        // The key's character on the current layout without any modifiers ("a" for Shift+A,
+        // "1" for Shift+1), which the kitty protocol and Option-as-Alt need.
+        let unshifted =
+            event.characters(byApplyingModifiers: [])?.unicodeScalars.first?.value ?? 0
+        if action != 2 {
+            keysDown.insert(event.keyCode)
+        }
+        surface?.keyEvent(
+            action, event.keyCode, UInt64(event.modifierFlags.rawValue), text, unshifted, false)
+    }
+}
+
+// MARK: - Copy and paste
+
+extension TerminalView: NSMenuItemValidation {
+    /// Edit > Paste (⌘V): pasted the way the program expects (marked as a paste if it asked,
+    /// without control characters). Several lines into a program that would run each one as a
+    /// command are pasted only after confirmation.
+    @objc func paste(_ sender: Any?) {
+        guard let surface, !confirmingPaste,
+            let text = NSPasteboard.general.string(forType: .string)
+        else { return }
+        switch surface.paste(text, false) {
+        case 1: confirmPaste(text)
+        case 3: NSSound.beep()  // the program isn't reading its input
+        default: break
+        }
+    }
+
+    /// Edit > Copy (⌘C): the selection to the pasteboard.
+    @objc func copy(_ sender: Any?) {
+        copySelection()
+    }
+
+    /// Puts the selected text on the general pasteboard; nothing happens without a selection.
+    func copySelection() {
+        // Asks for the text directly: `hasSelection()` can lag the mouse events just sent (a fast
+        // double click), while this request is queued behind them. It waits at most 500 ms.
+        guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
+        guard pasteboard.string(forType: .string) != text else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) {
+            return surface?.hasSelection() == true
+        }
+        if menuItem.action == #selector(paste(_:)) {
+            // Asks whether there's text without reading it (it may be large or provided lazily).
+            return surface != nil && !confirmingPaste
+                && NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
+        }
+        return true
+    }
+
+    private func confirmPaste(_ text: String) {
+        guard let window else { return }
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if lines.count > 1, lines.last?.isEmpty == true {
+            lines.removeLast()  // a final line break doesn't start another line
+        }
+        let preview = lines.prefix(3)
+            .map { $0.count > 80 ? $0.prefix(80) + "…" : $0 }
+            .joined(separator: "\n")
+        let alert = NSAlert()
+        alert.messageText =
+            lines.count == 1 ? "Paste text with a line break?" : "Paste \(lines.count) lines?"
+        alert.informativeText =
+            "The program here doesn't mark pasted text, so each line may run as a command.\n\n"
+            + preview + (lines.count > 3 ? "\n…" : "")
+        let pasteButton = alert.addButton(withTitle: "Paste")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        // Return cancels; pasting takes a deliberate click (or Space on the button).
+        pasteButton.keyEquivalent = ""
+        cancelButton.keyEquivalent = "\r"
+        confirmingPaste = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            confirmingPaste = false
+            guard response == .alertFirstButtonReturn, let surface else { return }
+            if surface.paste(text, true) == 3 {
+                NSSound.beep()
+            }
+        }
+    }
+}
+
+// MARK: - Mouse
+
+extension TerminalView {
+    /// Motion is reported to programs that track the mouse, so the view needs mouse-moved
+    /// events while its window is key.
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        // Only this view's own area is replaced; AppKit may keep others on the view.
+        if let mouseArea {
+            removeTrackingArea(mouseArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self)
+        addTrackingArea(area)
+        mouseArea = area
+    }
+
+    override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
+    override func mouseUp(with event: NSEvent) { mouse(event, action: 1, button: 1) }
+    override func mouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 1) }
+    // Right-click (and Control-click, which AppKit turns into one) goes to programs that track
+    // the mouse; there's no context menu yet. If one is added, show it only when the program
+    // doesn't track the mouse.
+    override func rightMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 2) }
+    override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }
+    override func rightMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 2) }
+    // AppKit reports every other button as `otherMouse…`; only the middle one (button 2) is
+    // reported. Back and forward buttons aren't terminal mouse buttons.
+    override func otherMouseDown(with event: NSEvent) { middleMouse(event, action: 0) }
+    override func otherMouseUp(with event: NSEvent) { middleMouse(event, action: 1) }
+    override func otherMouseDragged(with event: NSEvent) { middleMouse(event, action: 2) }
+    override func mouseMoved(with event: NSEvent) { mouse(event, action: 2, button: 0) }
+
+    override func scrollWheel(with event: NSEvent) {
+        guard let surface else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // Only vertical scrolling for now (Shift+wheel on a mouse arrives as horizontal).
+        guard event.scrollingDeltaY != 0 else { return }
+        let position = pixelPosition(of: event)
+        let momentum = !event.momentumPhase.isEmpty
+        let began = event.phase.contains(.began) || event.phase.contains(.mayBegin)
+        surface.scroll(
+            event.scrollingDeltaY, event.hasPreciseScrollingDeltas, momentum, began,
+            UInt64(event.modifierFlags.rawValue), position.x, position.y)
+    }
+
+    private func middleMouse(_ event: NSEvent, action: UInt8) {
+        if event.buttonNumber == 2 {
+            mouse(event, action: action, button: 3)
+        }
+    }
+
+    /// Sends a mouse event to Rust (`action` 0 press, 1 release, 2 motion; `button` 0 none,
+    /// 1 left, 2 right, 3 middle), which reports it to the program if it tracks the mouse.
+    private func mouse(_ event: NSEvent, action: UInt8, button: UInt8) {
+        guard let surface else { return }
+        if action == 0 {
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            // A click ends any composition in progress (the preedit would stay stuck otherwise).
+            cancelComposition()
+        }
+        let position = pixelPosition(of: event)
+        surface.mouseEvent(
+            action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
+        // Copy-on-select: whatever the left button selected goes to the pasteboard on release.
+        if action == 1, button == 1 {
+            copySelection()
+        }
+    }
+
+    /// The event's position in pixels from the view's top-left, as Rust measures.
+    private func pixelPosition(of event: NSEvent) -> (x: Double, y: Double) {
+        let point = convert(event.locationInWindow, from: nil)
+        let scale = window?.backingScaleFactor ?? 2
+        return (Double(point.x * scale), Double((bounds.height - point.y) * scale))
+    }
+}
+
+// MARK: - Input methods
+
+// AppKit calls the input-method protocol on the main thread only; `@preconcurrency` checks that
+// at run time instead of at compile time (the SDK protocol predates Swift concurrency).
+extension TerminalView: @preconcurrency NSTextInputClient {
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        let text = Self.plainText(string)
+        unmarkText()
+        guard !text.isEmpty else { return }
+        if keyText != nil {
+            // During keyDown: sent (as a key event or committed text) once it returns.
+            keyText?.append(text)
+        } else {
+            // Without a key: the emoji picker, dictation, a composition committed by a click.
+            surface?.insertText(text)
+        }
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        markedText = Self.plainText(string)
+        surface?.setPreedit(markedText)
+    }
+
+    func unmarkText() {
+        guard !markedText.isEmpty else { return }
+        markedText = ""
+        surface?.setPreedit("")
+    }
+
+    /// Ends a composition without committing it: tells the input method too (it would otherwise
+    /// keep composing into a view that no longer shows it).
+    func cancelComposition() {
+        guard hasMarkedText() else { return }
+        inputContext?.discardMarkedText()
+        unmarkText()
+    }
+
+    /// The insertion point: the end of the composition while composing, else the start (there's
+    /// no document to select in).
+    func selectedRange() -> NSRange {
+        NSRange(location: (markedText as NSString).length, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        markedText.isEmpty
+            ? NSRange(location: NSNotFound, length: 0)
+            : NSRange(location: 0, length: (markedText as NSString).length)
+    }
+
+    func hasMarkedText() -> Bool {
+        !markedText.isEmpty
+    }
+
+    func attributedSubstring(
+        forProposedRange range: NSRange, actualRange: NSRangePointer?
+    ) -> NSAttributedString? {
+        nil
+    }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] {
+        []
+    }
+
+    /// Where the input method puts its candidate window: under the cursor's cell, in screen
+    /// coordinates.
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        actualRange?.pointee = range
+        guard let window else { return .zero }
+        guard let surface else {
+            // Not running: the view's bottom-left corner rather than the screen's.
+            return window.convertToScreen(convert(NSRect(origin: .zero, size: .zero), to: nil))
+        }
+        let pixels = surface.cursorRect()
+        let scale = window.backingScaleFactor
+        // Rust measures in pixels from the top-left; the view's points start at the bottom-left.
+        let width = pixels.width / scale
+        let height = pixels.height / scale
+        let local = NSRect(
+            x: pixels.x / scale, y: bounds.height - pixels.y / scale - height,
+            width: width, height: height)
+        return window.convertToScreen(convert(local, to: nil))
+    }
+
+    func characterIndex(for point: NSPoint) -> Int {
+        NSNotFound
+    }
+
+    private static func plainText(_ string: Any) -> String {
+        (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
     }
 }
 

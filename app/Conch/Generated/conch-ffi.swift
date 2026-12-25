@@ -4,6 +4,49 @@ public func conchVersion() -> RustString {
 public func libghosttyVtVersion() -> RustString {
     RustString(ptr: __swift_bridge__$libghostty_vt_version())
 }
+public struct CursorRect {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double,y: Double,width: Double,height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    @inline(__always)
+    func intoFfiRepr() -> __swift_bridge__$CursorRect {
+        { let val = self; return __swift_bridge__$CursorRect(x: val.x, y: val.y, width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$CursorRect {
+    @inline(__always)
+    func intoSwiftRepr() -> CursorRect {
+        { let val = self; return CursorRect(x: val.x, y: val.y, width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$Option$CursorRect {
+    @inline(__always)
+    func intoSwiftRepr() -> Optional<CursorRect> {
+        if self.is_some {
+            return self.val.intoSwiftRepr()
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    static func fromSwiftRepr(_ val: Optional<CursorRect>) -> __swift_bridge__$Option$CursorRect {
+        if let v = val {
+            return __swift_bridge__$Option$CursorRect(is_some: true, val: v.intoFfiRepr())
+        } else {
+            return __swift_bridge__$Option$CursorRect(is_some: false, val: __swift_bridge__$CursorRect())
+        }
+    }
+}
 
 public class TerminalSurface: TerminalSurfaceRefMut {
     var isOwned: Bool = true
@@ -32,6 +75,10 @@ extension TerminalSurfaceRefMut {
     public func pollExitCode() -> Optional<Int32> {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
+
+    public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
+    }
 }
 public class TerminalSurfaceRef {
     var ptr: UnsafeMutableRawPointer
@@ -57,6 +104,14 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
     }
 
+    public func selectionText() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func hasSelection() -> Bool {
+        __swift_bridge__$TerminalSurface$has_selection(ptr)
+    }
+
     public func framesPresented() -> UInt64 {
         __swift_bridge__$TerminalSurface$frames_presented(ptr)
     }
@@ -71,6 +126,30 @@ extension TerminalSurfaceRef {
 
     public func isRendering() -> Bool {
         __swift_bridge__$TerminalSurface$is_rendering(ptr)
+    }
+
+    public func keyEvent<GenericIntoRustString: IntoRustString>(_ action: UInt8, _ keycode: UInt16, _ modifier_flags: UInt64, _ text: GenericIntoRustString, _ unshifted: UInt32, _ composing: Bool) {
+        __swift_bridge__$TerminalSurface$key_event(ptr, action, keycode, modifier_flags, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), unshifted, composing)
+    }
+
+    public func insertText<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
+        __swift_bridge__$TerminalSurface$paste(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), allow_unsafe)
+    }
+
+    public func setPreedit<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$set_preedit(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func cursorRect() -> CursorRect {
+        __swift_bridge__$TerminalSurface$cursor_rect(ptr).intoSwiftRepr()
+    }
+
+    public func mouseEvent(_ action: UInt8, _ button: UInt8, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$mouse_event(ptr, action, button, modifier_flags, x_px, y_px)
     }
 }
 extension TerminalSurface: Vectorizable {

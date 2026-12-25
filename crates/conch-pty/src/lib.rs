@@ -130,6 +130,16 @@ impl Pty {
         self.master.try_clone()
     }
 
+    /// A new handle for writing the program's input, typically moved to a writer thread.
+    /// Writes block while the program isn't reading and its input buffer is full.
+    ///
+    /// # Errors
+    ///
+    /// If the handle can't be duplicated (out of file descriptors).
+    pub fn writer(&self) -> io::Result<File> {
+        self.master.try_clone()
+    }
+
     /// Changes the window size. The kernel sends `SIGWINCH` to the program in the foreground, so
     /// full-screen programs like `vim` redraw at the new size.
     ///

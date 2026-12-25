@@ -28,6 +28,28 @@ pub struct CursorPosition {
     pub y: u16,
 }
 
+/// Where to move the viewport (see [`Terminal::scroll_viewport`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTo {
+    /// The oldest scrollback line.
+    Top,
+    /// The live screen.
+    Bottom,
+    /// By this many rows: negative up (older), positive down.
+    Delta(isize),
+}
+
+/// The viewport's place in the scrollable area (scrollback plus screen), in rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrollbar {
+    /// Rows in the whole area.
+    pub total: u64,
+    /// The first visible row.
+    pub offset: u64,
+    /// Visible rows.
+    pub len: u64,
+}
+
 /// A libghostty-vt terminal: it parses a stream of VT bytes (text and escape sequences, as a
 /// shell or program writes them) and keeps the resulting screen state.
 ///
@@ -84,6 +106,13 @@ pub struct Terminal {
     /// resets it when dropped; `Arc` identity also tells a render state which terminal it
     /// belongs to.
     render_state_out: Arc<AtomicBool>,
+    /// Grapheme clustering (mode 2027) is this terminal's default: turned back on after resets.
+    grapheme_clustering: bool,
+    /// The last byte written was ESC, so a following `c` completes a reset (RIS).
+    after_esc: bool,
+    /// The mouse selection gesture, created on first use and freed with the terminal (it
+    /// holds tracked references into the terminal's pages).
+    pub(crate) selector: Option<crate::selection::Selector>,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
@@ -131,9 +160,24 @@ impl Terminal {
             raw,
             callbacks,
             render_state_out: Arc::new(AtomicBool::new(false)),
+            grapheme_clustering: false,
+            after_esc: false,
+            selector: None,
         };
         terminal.install_callbacks()?;
         Ok(terminal)
+    }
+
+    /// Turns on grapheme clustering (mode 2027): multi-codepoint characters such as emoji ZWJ
+    /// sequences, skin tones and emoji variation selectors take the cells the user sees (one
+    /// wide character, not one cell per codepoint). Ghostty's default; programs can still turn it
+    /// off. [`crate::unicode::graphemes`] measures text the same way.
+    ///
+    /// It stays the default: a reset (`ESC c` from a program, as `reset` sends, or
+    /// [`reset`](Self::reset)) turns it back on, the way Ghostty restores its configured default.
+    pub fn enable_grapheme_clustering(&mut self) {
+        self.grapheme_clustering = true;
+        self.write_raw(b"\x1b[?2027h");
     }
 
     /// Feeds bytes to the terminal, exactly as a program wrote them to the pseudo-terminal.
@@ -144,6 +188,29 @@ impl Terminal {
     ///
     /// If the bytes contain queries, their replies are collected for [`Terminal::take_replies`].
     pub fn write(&mut self, bytes: &[u8]) {
+        if !self.grapheme_clustering || bytes.is_empty() {
+            self.write_raw(bytes);
+            return;
+        }
+        // Split the input right after each reset (`ESC c`, including one whose ESC ended the
+        // previous write) and turn clustering back on there, so text after it is laid out with
+        // it. (ESC never occurs inside UTF-8 sequences, so the byte pair can't be part of text.)
+        let mut rest = bytes;
+        if self.after_esc && rest[0] == b'c' {
+            self.write_raw(&rest[..1]);
+            self.write_raw(b"\x1b[?2027h");
+            rest = &rest[1..];
+        }
+        while let Some(at) = rest.windows(2).position(|pair| pair == b"\x1bc") {
+            self.write_raw(&rest[..at + 2]);
+            self.write_raw(b"\x1b[?2027h");
+            rest = &rest[at + 2..];
+        }
+        self.write_raw(rest);
+        self.after_esc = bytes.last() == Some(&0x1b);
+    }
+
+    fn write_raw(&mut self, bytes: &[u8]) {
         // SAFETY: `self.raw` is a live handle (created in `new`, freed only in `drop`), and
         // `&mut self` guarantees no other call on it is running. `bytes` is valid for reads of
         // `bytes.len()` bytes for the whole call, which processes the bytes before returning. The
@@ -234,8 +301,95 @@ impl Terminal {
     /// Resets the terminal to its initial state (like the `RIS` escape sequence): clears the
     /// screen and scrollback and resets modes. The size is kept.
     pub fn reset(&mut self) {
+        // A selection gesture in progress doesn't survive a reset.
+        self.select_reset();
         // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe { sys::ghostty_terminal_reset(self.raw.as_ptr()) }
+        self.after_esc = false;
+        if self.grapheme_clustering {
+            self.write_raw(b"\x1b[?2027h");
+        }
+    }
+
+    /// Moves the viewport through the scrollback (on the primary screen; the alternate screen
+    /// has no scrollback, so it stays put).
+    pub fn scroll_viewport(&mut self, to: ScrollTo) {
+        let (tag, delta) = match to {
+            ScrollTo::Top => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, 0),
+            ScrollTo::Bottom => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, 0),
+            ScrollTo::Delta(rows) => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, rows),
+        };
+        let behavior = sys::GhosttyTerminalScrollViewport {
+            tag,
+            value: sys::GhosttyTerminalScrollViewportValue { delta },
+        };
+        // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it;
+        // `behavior` is a fully initialised value of the documented type, passed by value.
+        let code = unsafe { sys::ghostty_terminal_scroll_viewport(self.raw.as_ptr(), behavior) };
+        // Only fails for an unknown tag or a null handle, neither possible here.
+        debug_assert!(Error::check(code).is_ok(), "scroll_viewport failed");
+    }
+
+    /// Where the viewport is in the scrollable area, in rows.
+    pub fn scrollbar(&self) -> Scrollbar {
+        let mut raw = sys::GhosttyTerminalScrollbar {
+            total: 0,
+            offset: 0,
+            len: 0,
+        };
+        // SAFETY: SCROLLBAR's documented output type is `GhosttyTerminalScrollbar *`; `raw` is a
+        // live, aligned value of that type; `self.raw` is a live handle and `Terminal` isn't
+        // `Sync`, so no other call runs during `&self`.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&raw mut raw).cast(),
+            )
+        };
+        if Error::check(code).is_err() {
+            return Scrollbar::default();
+        }
+        Scrollbar {
+            total: raw.total,
+            offset: raw.offset,
+            len: raw.len,
+        }
+    }
+
+    /// Whether DEC private mode `mode` (as in `ESC [ ? mode h`) is set. Unknown modes are unset.
+    pub fn dec_mode(&self, mode: u16) -> bool {
+        // Bit 15 marks ANSI modes; DEC private modes have it clear (modes.h).
+        let mut config = sys::GhosttyTerminalModeConfig {
+            mode: mode & 0x7fff,
+            value: false,
+        };
+        // SAFETY: MODE's documented in/out type is `GhosttyTerminalModeConfig *`, with `mode`
+        // set before the call; `config` is a live, aligned value of that type; `self.raw` is a
+        // live handle and `Terminal` isn't `Sync`.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_DATA_MODE,
+                (&raw mut config).cast(),
+            )
+        };
+        Error::check(code).is_ok() && config.value
+    }
+
+    /// Whether the program asked for mouse events (any tracking mode: 9, 1000, 1002, 1003).
+    pub fn mouse_tracking(&self) -> bool {
+        [9, 1000, 1002, 1003]
+            .into_iter()
+            .any(|mode| self.dec_mode(mode))
+    }
+
+    /// Whether the alternate screen (full-screen programs: vim, less…) is showing.
+    pub fn alternate_screen(&self) -> bool {
+        // SAFETY: ACTIVE_SCREEN's documented output type is `GhosttyTerminalScreen *`.
+        let screen: sys::GhosttyTerminalScreen =
+            unsafe { self.get(sys::GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN) };
+        screen == sys::GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
     /// The current size in cells.
@@ -330,6 +484,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // The selection gesture first, while the terminal it tracks is still alive.
+        if let Some(selector) = self.selector.take() {
+            selector.free(self.raw.as_ptr());
+        }
         // SAFETY: `self.raw` came from a successful `ghostty_terminal_new` and has not been freed:
         // this is the only place that frees it, `drop` runs at most once, and the handle is never
         // used again afterwards.
@@ -617,5 +775,99 @@ mod tests {
         term.write(b"\x1b[?2026h\x1b[6n");
         assert!(term.render_hold());
         assert_eq!(term.take_replies(), b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn grapheme_clustering_can_be_enabled() {
+        // Without mode 2027 a ZWJ emoji sequence takes a cell per emoji; with it, one wide cell.
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.write("👩‍💻|".as_bytes());
+        let text = terminal.screen_text().expect("text");
+        assert!(text.starts_with("👩‍💻|"), "{text:?}");
+        assert_eq!(terminal.cursor().x, 3, "two cells for the emoji, one for |");
+    }
+
+    #[test]
+    fn grapheme_clustering_survives_resets() {
+        // A program's RIS (`ESC c`, sent by `reset`), even split across writes, and `reset()`.
+        for split in [false, true] {
+            let mut terminal = Terminal::new(20, 2).expect("terminal");
+            terminal.enable_grapheme_clustering();
+            if split {
+                terminal.write(b"\x1b");
+                terminal.write(b"c");
+            } else {
+                terminal.write(b"\x1bc");
+            }
+            terminal.write("\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+            assert_eq!(
+                terminal.cursor().x,
+                3,
+                "split={split}: still clustered after RIS"
+            );
+        }
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.reset();
+        terminal.write("\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3, "still clustered after reset()");
+    }
+
+    #[test]
+    fn a_terminal_without_clustering_keeps_the_default_after_ris() {
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.write("\x1bc\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert!(
+            terminal.cursor().x > 3,
+            "one cell per codepoint without mode 2027"
+        );
+    }
+
+    #[test]
+    fn text_after_a_reset_in_the_same_write_is_clustered() {
+        let mut terminal = Terminal::new(20, 2).expect("terminal");
+        terminal.enable_grapheme_clustering();
+        terminal.write("\x1bc\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3);
+        // An empty write between ESC and c doesn't lose the pending ESC.
+        terminal.write(b"\x1b");
+        terminal.write(b"");
+        terminal.write("c\u{1f469}\u{200d}\u{1f4bb}|".as_bytes());
+        assert_eq!(terminal.cursor().x, 3);
+    }
+
+    #[test]
+    fn mouse_tracking_alternate_screen_and_alternate_scroll_modes() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        assert!(!terminal.mouse_tracking() && !terminal.alternate_screen());
+        // libghostty-vt (like Ghostty) starts with alternate scroll on.
+        assert!(terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1007l");
+        assert!(!terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1000h");
+        assert!(terminal.mouse_tracking());
+        terminal.write(b"\x1b[?1000l\x1b[?1003h");
+        assert!(terminal.mouse_tracking(), "any-event tracking counts too");
+        terminal.write(b"\x1b[?1049h\x1b[?1007h");
+        assert!(terminal.alternate_screen() && terminal.dec_mode(1007));
+        terminal.write(b"\x1b[?1049l");
+        assert!(!terminal.alternate_screen());
+    }
+
+    #[test]
+    fn the_viewport_scrolls_through_scrollback() {
+        let mut terminal = Terminal::new(20, 5).expect("terminal");
+        for line in 0..30 {
+            terminal.write(format!("line {line}\r\n").as_bytes());
+        }
+        let bottom = terminal.scrollbar();
+        assert_eq!(bottom.offset + bottom.len, bottom.total, "at the bottom");
+        terminal.scroll_viewport(ScrollTo::Delta(-10));
+        assert_eq!(terminal.scrollbar().offset, bottom.offset - 10);
+        terminal.scroll_viewport(ScrollTo::Top);
+        assert_eq!(terminal.scrollbar().offset, 0);
+        terminal.scroll_viewport(ScrollTo::Bottom);
+        assert_eq!(terminal.scrollbar(), bottom);
     }
 }

@@ -50,6 +50,26 @@ impl Terminal {
         // changed, bad bytes would show up as U+FFFD instead of crashing the terminal.
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+
+    /// The selected text, if anything is selected: plain text, wrapped lines joined back
+    /// together and trailing spaces trimmed (what Ghostty copies to the clipboard).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] if libghostty-vt can't allocate its formatter.
+    pub fn selection_text(&self) -> Result<Option<String>, Error> {
+        let Some(selection) = self.selection() else {
+            return Ok(None);
+        };
+        let formatter = Formatter::new(self)?;
+        formatter.select(&selection)?;
+        let bytes = formatter.format()?;
+        // Only blank cells selected: nothing to copy (an empty copy would wipe the clipboard).
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
 }
 
 /// A libghostty-vt formatter, set to its defaults (plain text, trimmed, no unwrapping).
@@ -80,6 +100,27 @@ impl<'a> Formatter<'a> {
             raw,
             _terminal: PhantomData,
         })
+    }
+
+    /// Formats only `selection`, with wrapped lines joined back together.
+    fn select(&self, selection: &sys::GhosttySelection) -> Result<(), Error> {
+        let unwrap = true;
+        // SAFETY: the formatter handle is live; each value points to the documented type
+        // (`bool` for UNWRAP, `GhosttySelection` for SELECTION) for the duration of the call,
+        // and the formatter copies what it keeps. The selection was read from the borrowed
+        // terminal, which can't change while the formatter borrows it.
+        unsafe {
+            Error::check(sys::ghostty_formatter_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_FORMATTER_OPT_UNWRAP,
+                (&raw const unwrap).cast(),
+            ))?;
+            Error::check(sys::ghostty_formatter_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_FORMATTER_OPT_SELECTION,
+                std::ptr::from_ref(selection).cast(),
+            ))
+        }
     }
 
     /// Formats the terminal's current screen into a new buffer.

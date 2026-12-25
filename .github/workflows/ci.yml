@@ -101,6 +101,12 @@ jobs:
       - name: Smoke-test macOS app
         run: scripts/smoke-test-app.sh app/build/Debug/Conch.app
 
+      # Swift Testing tests (app/ConchTests), hosted in the app.
+      - name: Test macOS app
+        run: >-
+          xcodebuild test -project app/Conch.xcodeproj -scheme Conch
+          -destination 'platform=macOS' -derivedDataPath app/build/DerivedData
+
   # Throughput benchmarks (ADR-0007). Report only: shared CI machines are too noisy to fail a PR
   # on, so this job never blocks merging (it's not a required check, and errors don't fail the
   # workflow). The numbers appear in the run's summary page.

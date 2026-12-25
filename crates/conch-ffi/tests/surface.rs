@@ -136,3 +136,237 @@ fn dropping_a_running_surface_is_quick() {
         started.elapsed()
     );
 }
+
+/// macOS virtual key codes (Carbon `kVK_*`).
+const KEY_H: u16 = 0x04;
+const KEY_I: u16 = 0x22;
+const KEY_RETURN: u16 = 0x24;
+const PRESS: u8 = 0;
+
+/// Waits until the program's screen contains `text`.
+fn screen_shows(surface: &TerminalSurface, text: &str) -> bool {
+    eventually(|| {
+        surface
+            .screen_text()
+            .is_some_and(|screen| screen.contains(text))
+    })
+}
+
+#[test]
+fn typed_keys_reach_the_program() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:$line\"; sleep 5"),
+    );
+    surface.key_event(PRESS, KEY_H, 0, "h".to_owned(), u32::from('h'), false);
+    surface.key_event(PRESS, KEY_I, 0, "i".to_owned(), u32::from('i'), false);
+    // Return's text is "\r", a control character: the encoder produces it from the key.
+    surface.key_event(PRESS, KEY_RETURN, 0, "\r".to_owned(), 0, false);
+    assert!(
+        screen_shows(&surface, "got:hi"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn committed_input_method_text_reaches_the_program() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:$line\"; sleep 5"),
+    );
+    surface.set_preedit("\u{306b}".to_owned()); // composing に…
+    surface.set_preedit(String::new()); // …committed:
+    surface.insert_text("\u{65e5}\u{672c}".to_owned()); // 日本
+    surface.key_event(PRESS, KEY_RETURN, 0, "\r".to_owned(), 0, false);
+    assert!(
+        screen_shows(&surface, "got:\u{65e5}\u{672c}"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn the_cursor_rect_is_reported_in_pixels() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf abc; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "abc"));
+    assert!(
+        eventually(|| surface.cursor_rect().x > 0.0),
+        "moved past abc"
+    );
+    let rect = surface.cursor_rect();
+    assert!(
+        rect.width > 0.0 && rect.height > rect.width,
+        "{} x {}",
+        rect.width,
+        rect.height
+    );
+}
+
+const KEY_LEFT: u16 = 0x7B;
+/// `NSEvent.ModifierFlags.option`.
+const OPTION: u64 = 1 << 19;
+
+#[test]
+fn option_arrow_keeps_its_modifier() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("stty raw -echo; dd bs=1 count=6 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+    );
+    assert!(eventually(|| surface.frames_presented() > 0));
+    std::thread::sleep(Duration::from_millis(300)); // stty has run
+    // Arrow keys report a private-use character as their text: it isn't typed text, so Option
+    // isn't "used up" by the layout and reaches the program (word-jump in shells).
+    surface.key_event(
+        PRESS,
+        KEY_LEFT,
+        OPTION,
+        "\u{F702}".to_owned(),
+        0xF702,
+        false,
+    );
+    assert!(
+        screen_shows(&surface, "1b 5b 31 3b 33 44"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn inserted_text_cannot_carry_control_characters() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    // ESC, CSI (C1) and other controls are dropped; a newline becomes Return.
+    surface.insert_text("a\u{1b}[31m\u{9b}b\u{7}\n".to_owned());
+    assert!(
+        screen_shows(&surface, "got:[a[31mb]"),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+/// A program that turns on SGR mouse reporting and prints the hex of the first `n` bytes it
+/// receives.
+fn mouse_program(n: u32) -> Command {
+    sh(&format!(
+        "printf '\\033[?1000h\\033[?1006h'; stty raw -echo; printf READY; \
+         dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+    ))
+}
+
+#[test]
+fn clicks_and_the_wheel_reach_a_program_tracking_the_mouse() {
+    if !has_gpu() {
+        return;
+    }
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, mouse_program(19));
+    assert!(eventually(|| surface.columns() > 0), "geometry known");
+    assert!(screen_shows(&surface, "READY"), "modes set, stty done");
+    // Just inside the padding (8 px at 2x): the first cell.
+    surface.mouse_event(0, 1, 0, 9.0, 9.0);
+    // One wheel notch towards older output: three wheel-up events (only the first is read).
+    surface.scroll(1.0, false, false, false, 0, 9.0, 9.0);
+    // ESC [ < 0 ; 1 ; 1 M  then  ESC [ < 6 4 ; 1 ; 1 M. Compared without whitespace: `od` and
+    // the terminal's own line wrapping split the hex dump in places that don't matter.
+    let expected = "1b5b3c303b313b314d1b5b3c36343b313b314d";
+    let compact = || {
+        surface
+            .screen_text()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<String>()
+    };
+    assert!(
+        eventually(|| compact().contains(expected)),
+        "{:?}",
+        surface.screen_text()
+    );
+}
+
+#[test]
+fn a_multi_line_paste_asks_first_then_pastes() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "READY"));
+    // 1: needs confirmation (two lines into a program without bracketed paste).
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), false), 1);
+    // 0: pasted.
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), true), 0);
+    assert!(
+        screen_shows(&surface, "got:[echo a]"),
+        "{:?}",
+        surface.screen_text()
+    );
+    // 2: nothing to paste.
+    assert_eq!(surface.paste(String::new(), false), 2);
+}
+
+#[test]
+fn a_triple_click_selects_the_line_for_copying() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf 'hello world'; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "hello world"));
+    assert_eq!(surface.selection_text(), None);
+    // Three quick clicks on the first row (inside the padding-adjusted first cell row).
+    for _ in 0..3 {
+        surface.mouse_event(0, 1, 0, 20.0, 20.0);
+        surface.mouse_event(1, 1, 0, 20.0, 20.0);
+    }
+    assert!(
+        eventually(|| surface.selection_text().as_deref() == Some("hello world")),
+        "{:?}",
+        surface.selection_text()
+    );
+}
