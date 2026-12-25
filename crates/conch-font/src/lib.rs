@@ -50,12 +50,20 @@ pub struct CellMetrics {
     pub strikethrough_thickness: u32,
 }
 
+/// Font size used when a requested size isn't a positive, finite number.
+pub const DEFAULT_SIZE_PX: f64 = 13.0;
+/// Smallest and largest font size accepted, in pixels; sizes outside are clamped.
+pub const SIZE_RANGE_PX: std::ops::RangeInclusive<f64> = 4.0..=512.0;
+/// Longest family name looked up; longer names fall back to the system font.
+const MAX_FAMILY_LEN: usize = 256;
+
 /// The terminal's fonts: a monospaced family in four styles at one pixel size.
 ///
 /// `Send`, so it can live on the render thread.
 #[derive(Debug)]
 pub struct FontSet {
     regular: CFRetained<CTFont>,
+    size_px: f64,
     bold: Option<CFRetained<CTFont>>,
     italic: Option<CFRetained<CTFont>>,
     bold_italic: Option<CFRetained<CTFont>>,
@@ -71,14 +79,25 @@ pub struct FontSet {
 unsafe impl Send for FontSet {}
 
 impl FontSet {
-    /// Loads `family` at `size_px` pixels. If the family isn't installed, or isn't monospaced
-    /// (a terminal grid needs equal widths), the system's monospaced font is used instead; see
-    /// [`fell_back`](Self::fell_back). Styles the family doesn't have fall back to regular.
+    /// Loads `family` (a family name like `"Menlo"`, or a PostScript name like `"Menlo-Regular"`)
+    /// at `size_px` pixels. If the family isn't installed, isn't monospaced (a terminal grid needs
+    /// equal widths), or the name is a full name like `"Menlo Bold"`, the system's monospaced font
+    /// is used instead; see [`fell_back`](Self::fell_back). Styles the family doesn't have (or
+    /// whose width differs) fall back to regular.
+    ///
+    /// `size_px` is clamped to [`SIZE_RANGE_PX`]; a size that isn't a positive, finite number
+    /// becomes [`DEFAULT_SIZE_PX`].
     ///
     /// # Panics
     ///
     /// If CoreText can't create even the system monospaced font (only on a broken system).
     pub fn new(family: &str, size_px: f64) -> Self {
+        let size_px = sanitize_size(size_px);
+        if family.len() > MAX_FAMILY_LEN {
+            let mut fonts = Self::system_monospaced(size_px);
+            fonts.fell_back = true;
+            return fonts;
+        }
         let name = CFString::from_str(family);
         // SAFETY: `name` is a valid CFString; a NULL matrix means the identity transform.
         // CTFontCreateWithName never returns NULL: for an unknown name it returns a substitute.
@@ -98,6 +117,7 @@ impl FontSet {
     ///
     /// If CoreText can't create it (only on a broken system).
     pub fn system_monospaced(size_px: f64) -> Self {
+        let size_px = sanitize_size(size_px);
         // SAFETY: a valid UI font type and size; `None` uses the user's language.
         let font = unsafe {
             CTFont::new_ui_font_for_language(CTFontUIFontType::UserFixedPitch, size_px, None)
@@ -107,19 +127,29 @@ impl FontSet {
     }
 
     fn from_regular(regular: CFRetained<CTFont>) -> Self {
+        let regular_advance = max_ascii_advance(&regular);
         let styled = |traits: CTFontSymbolicTraits| {
             let mask = CTFontSymbolicTraits::BoldTrait | CTFontSymbolicTraits::ItalicTrait;
             // SAFETY: `regular` is a valid font; size 0.0 keeps its size; NULL matrix = identity.
             // Returns `None` if the family has no face with these traits.
-            unsafe { regular.copy_with_symbolic_traits(0.0, ptr::null(), traits, mask) }
+            let font =
+                unsafe { regular.copy_with_symbolic_traits(0.0, ptr::null(), traits, mask) }?;
+            // Keep it only if it really has the traits and fits the grid (same advance).
+            // SAFETY: `font` is a valid font.
+            let has_traits = unsafe { font.symbolic_traits() }.contains(traits);
+            let same_width = (max_ascii_advance(&font) - regular_advance).abs() < 0.01;
+            (has_traits && same_width).then_some(font)
         };
         let bold = styled(CTFontSymbolicTraits::BoldTrait);
         let italic = styled(CTFontSymbolicTraits::ItalicTrait);
         let bold_italic =
             styled(CTFontSymbolicTraits::BoldTrait | CTFontSymbolicTraits::ItalicTrait);
         let metrics = measure(&regular);
+        // SAFETY: `regular` is a valid font.
+        let size_px = unsafe { regular.size() };
         Self {
             regular,
+            size_px,
             bold,
             italic,
             bold_italic,
@@ -171,6 +201,20 @@ impl FontSet {
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
     }
+
+    /// The font size in pixels (after clamping).
+    pub fn size_px(&self) -> f64 {
+        self.size_px
+    }
+}
+
+/// Clamps a requested size to [`SIZE_RANGE_PX`]; non-positive or non-finite becomes the default.
+fn sanitize_size(size_px: f64) -> f64 {
+    if size_px.is_finite() && size_px > 0.0 {
+        size_px.clamp(*SIZE_RANGE_PX.start(), *SIZE_RANGE_PX.end())
+    } else {
+        DEFAULT_SIZE_PX
+    }
 }
 
 /// Whether CoreText gave us the family that was asked for (it substitutes silently) and it's
@@ -209,8 +253,11 @@ fn measure(font: &CTFont) -> CellMetrics {
         )
     };
     let width = max_ascii_advance(font).ceil().max(1.0) as u32;
-    let height = (ascent + descent + leading).ceil().max(1.0) as u32;
+    let mut height = (ascent + descent + leading).ceil().max(1.0) as u32;
     let baseline = px(leading / 2.0 + ascent).clamp(1, height.saturating_sub(1).max(1));
+    // Rounding the baseline down can leave less than the full descent below it; grow the cell so
+    // descenders are never clipped.
+    height = height.max(baseline + descent.max(0.0).ceil() as u32);
     let thickness = px(underline_thick).max(1);
     // CoreText's underline position is the line's centre, relative to the baseline (negative =
     // below). Keep the whole line inside the cell.
@@ -236,8 +283,8 @@ fn measure(font: &CTFont) -> CellMetrics {
 fn max_ascii_advance(font: &CTFont) -> CGFloat {
     const COUNT: usize = 0x7F - 0x20;
     let mut chars = [0_u16; COUNT];
-    for (i, c) in chars.iter_mut().enumerate() {
-        *c = 0x20 + u16::try_from(i).unwrap_or(0);
+    for (c, code) in chars.iter_mut().zip(0x20_u16..) {
+        *c = code;
     }
     let mut glyphs = [0_u16; COUNT];
     let mut advances = [CGSize {
@@ -246,18 +293,18 @@ fn max_ascii_advance(font: &CTFont) -> CGFloat {
     }; COUNT];
     #[allow(clippy::cast_possible_wrap, reason = "COUNT is 95")]
     let count = COUNT as isize;
-    // SAFETY: `chars`, `glyphs` and `advances` each hold `COUNT` elements and outlive the calls;
-    // CoreText writes exactly `count` glyphs and advances. Characters without a glyph get glyph 0,
-    // whose advance is skipped below.
+    // Pointers to the whole arrays (not to their first elements), so they may access all `COUNT`
+    // elements.
+    let chars_ptr = NonNull::from(&mut chars).cast::<u16>();
+    let glyphs_ptr = NonNull::from(&mut glyphs).cast::<u16>();
+    // SAFETY: each pointer covers its whole array of `COUNT` elements, and the arrays outlive the
+    // calls; CoreText reads `count` characters and writes exactly `count` glyphs and advances.
+    // Characters without a glyph get glyph 0, whose advance is skipped below.
     unsafe {
-        font.glyphs_for_characters(
-            NonNull::from(&mut chars[0]),
-            NonNull::from(&mut glyphs[0]),
-            count,
-        );
+        font.glyphs_for_characters(chars_ptr, glyphs_ptr, count);
         font.advances_for_glyphs(
             CTFontOrientation::Horizontal,
-            NonNull::from(&mut glyphs[0]),
+            glyphs_ptr,
             advances.as_mut_ptr(),
             count,
         );
@@ -271,7 +318,7 @@ fn max_ascii_advance(font: &CTFont) -> CGFloat {
 }
 
 /// How many whole cells fit in a view of `width_px` × `height_px` pixels: `(cols, rows)`, each at
-/// least 1.
+/// least 1 (a terminal can't be smaller, even if the view is). Subtract any padding first.
 pub fn grid_size(width_px: u32, height_px: u32, cell: &CellMetrics) -> (u16, u16) {
     let fit = |space: u32, cell: u32| {
         let n = space.checked_div(cell).unwrap_or(1).max(1);
@@ -388,6 +435,87 @@ mod tests {
             (1, 1),
             "zero-sized cells don't divide by zero"
         );
+    }
+
+    /// Monospaced families that ship with macOS.
+    const FAMILIES: [&str; 4] = ["Menlo", "Monaco", "Courier New", "Andale Mono"];
+
+    #[test]
+    fn metrics_invariants_hold_across_sizes_and_families() {
+        for family in FAMILIES {
+            for tenth in (80..=400).step_by(5) {
+                let size = f64::from(tenth) / 10.0;
+                let fonts = FontSet::new(family, size);
+                assert!(!fonts.fell_back(), "{family} missing");
+                let m = fonts.metrics();
+                // SAFETY: a valid font; read-only getter.
+                let descent = unsafe { fonts.font(FontStyle::Regular).descent() };
+                let ctx = format!("{family} {size}px: {m:?}");
+                assert!(
+                    f64::from(m.height - m.baseline) >= descent.ceil(),
+                    "descent clipped: {ctx}"
+                );
+                assert!(m.baseline >= 1 && m.baseline < m.height, "{ctx}");
+                assert!(
+                    m.underline_position + m.underline_thickness <= m.height,
+                    "{ctx}"
+                );
+                assert!(
+                    m.strikethrough_position + m.strikethrough_thickness <= m.height,
+                    "{ctx}"
+                );
+                assert!(m.strikethrough_position < m.baseline, "{ctx}");
+            }
+        }
+    }
+
+    #[test]
+    fn monaco_has_no_bold_or_italic_face() {
+        let fonts = FontSet::new("Monaco", SIZE_PX);
+        assert!(!fonts.fell_back());
+        assert!(!fonts.has_style(FontStyle::Bold));
+        assert_eq!(fonts.postscript_name(FontStyle::Bold), "Monaco");
+    }
+
+    #[test]
+    fn styled_faces_have_the_cell_width() {
+        let fonts = FontSet::new("Menlo", SIZE_PX);
+        let regular = max_ascii_advance(fonts.font(FontStyle::Regular));
+        for style in [FontStyle::Bold, FontStyle::Italic, FontStyle::BoldItalic] {
+            assert!((max_ascii_advance(fonts.font(style)) - regular).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn postscript_names_are_accepted_but_full_names_fall_back() {
+        assert!(!FontSet::new("Menlo-Regular", SIZE_PX).fell_back());
+        assert!(FontSet::new("Menlo Bold", SIZE_PX).fell_back());
+    }
+
+    #[test]
+    fn invalid_sizes_are_sanitized() {
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let fonts = FontSet::new("Menlo", bad);
+            assert!((fonts.size_px() - DEFAULT_SIZE_PX).abs() < 1e-9, "{bad}");
+        }
+        assert!((FontSet::new("Menlo", 1e9).size_px() - 512.0).abs() < 1e-9);
+        assert!((FontSet::new("Menlo", 1.0).size_px() - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlong_family_names_fall_back() {
+        assert!(FontSet::new(&"M".repeat(10_000), SIZE_PX).fell_back());
+    }
+
+    #[test]
+    fn grid_size_with_a_zero_width_view() {
+        let m = CellMetrics {
+            width: 10,
+            height: 20,
+            ..CellMetrics::default()
+        };
+        assert_eq!(grid_size(0, 600, &m), (1, 30));
+        assert_eq!(grid_size(30, 60, &m), (3, 3), "exact multiples");
     }
 
     #[test]
