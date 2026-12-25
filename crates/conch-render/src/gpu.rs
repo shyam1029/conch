@@ -72,12 +72,26 @@ impl fmt::Display for GpuError {
 impl std::error::Error for GpuError {}
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+/// How many frames may be queued on the GPU at once (a `CAMetalLayer` has three drawables).
+const FRAMES_IN_FLIGHT: usize = 3;
 
 /// An atlas's GPU copy, recreated whenever the atlas's generation changes.
 struct AtlasTexture {
     texture: Texture,
     /// The atlas generation this texture holds (`None` before the first upload).
     generation: Option<u64>,
+}
+
+/// One in-flight frame's reusable instance buffers.
+#[derive(Default)]
+struct FrameSlot {
+    /// The last command buffer that read this slot's buffers.
+    submitted: Option<CommandBuffer>,
+    rects: Option<Buffer>,
+    glyphs: Option<Buffer>,
 }
 
 /// The GPU objects needed to draw frames: created once (compiling the shaders), reused for
@@ -93,13 +107,18 @@ pub struct GpuContext {
     /// Storage for textures the CPU writes: shared on unified-memory GPUs (all Apple silicon),
     /// managed otherwise.
     cpu_writable: MTLStorageMode,
+    slots: [FrameSlot; FRAMES_IN_FLIGHT],
+    next_slot: usize,
+    /// The first error the GPU reported for an earlier frame, not yet taken.
+    failed: Option<GpuError>,
 }
 
 // SAFETY: objc2-metal already marks the device, command queue, pipeline states and sampler
-// `Send + Sync`; only the textures (`MTLTexture`) aren't marked. Metal texture objects may be used
-// from any thread; only their *contents* need synchronising, and those are written only through
-// `&mut self` (atlas uploads) and read by GPU work this context submitted. Command buffers and
-// encoders are created and finished inside one call and never stored. Not `Sync`.
+// `Send + Sync`; textures, buffers and command buffers aren't marked. Metal objects may be used
+// from any thread; only the *contents* of textures and buffers need synchronising: they're written
+// only through `&mut self`, and only after the GPU work reading them has completed (each frame
+// slot waits for its previous command buffer; atlas writes wait for all of them). Encoders are
+// created and ended inside one call. Not `Sync`.
 unsafe impl Send for GpuContext {}
 
 impl fmt::Debug for GpuContext {
@@ -176,22 +195,43 @@ impl GpuContext {
             gray,
             color,
             cpu_writable,
+            slots: Default::default(),
+            next_slot: 0,
+            failed: None,
         })
     }
 
-    /// Encodes `frame` into `command_buffer`, drawing into `target` (a BGRA8 texture, such as a
-    /// window's drawable). Uploads atlas changes first. The caller commits the command buffer.
+    /// The Metal device (to configure a `CAMetalLayer` with).
+    pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.device
+    }
+
+    /// Draws `frame` into `target` (a BGRA8 texture, such as a window's drawable) and commits
+    /// the GPU work without waiting for it. `finish` runs just before the commit, to add more
+    /// work (present a drawable, copy the image out). At most three frames are queued: when
+    /// all are, this first waits for the oldest. Errors the GPU reports later are kept for
+    /// [`take_error`](Self::take_error).
     ///
     /// # Errors
     ///
-    /// Only when Metal can't allocate a texture, buffer or encoder.
-    pub fn encode<S: GlyphSource>(
+    /// When Metal can't allocate a texture, buffer or encoder, or `finish` fails.
+    pub fn draw<S: GlyphSource>(
         &mut self,
-        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
-        target: &ProtocolObject<dyn MTLTexture>,
         frame: &Frame,
         glyphs: &mut GlyphCache<S>,
-    ) -> Result<(), GpuError> {
+        target: &ProtocolObject<dyn MTLTexture>,
+        finish: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>) -> Result<(), GpuError>,
+    ) -> Result<CommandBuffer, GpuError> {
+        let slot = self.next_slot;
+        self.wait_for(slot);
+        // A changed area of an atlas is written into its texture in place: first wait until no
+        // queued frame can still read it. (A resized or cleared atlas gets a new texture instead;
+        // queued frames keep the old one alive, so no wait is needed.)
+        if writes_in_place(&self.gray, glyphs.atlas(AtlasFormat::Gray8))
+            || writes_in_place(&self.color, glyphs.atlas(AtlasFormat::Bgra8))
+        {
+            self.wait_all();
+        }
         sync_atlas(
             &self.device,
             self.cpu_writable,
@@ -204,7 +244,73 @@ impl GpuContext {
             &mut self.color,
             glyphs.atlas_mut(AtlasFormat::Bgra8),
         )?;
+        // Everything that can fail is created before the encoder: an encoder dropped without
+        // `endEncoding` makes Metal abort the process.
+        let rects = fill(
+            &self.device,
+            &mut self.slots[slot].rects,
+            bytemuck::cast_slice(&frame.rects),
+        )?;
+        let glyph_buffer = fill(
+            &self.device,
+            &mut self.slots[slot].glyphs,
+            bytemuck::cast_slice(&frame.glyphs),
+        )?;
+        let command_buffer = self
+            .queue
+            .commandBuffer()
+            .ok_or(GpuError::Resource("command buffer"))?;
+        self.encode(
+            &command_buffer,
+            target,
+            frame,
+            rects.as_deref(),
+            glyph_buffer.as_deref(),
+        )?;
+        finish(&command_buffer)?;
+        command_buffer.commit();
+        self.slots[slot].submitted = Some(command_buffer.clone());
+        self.next_slot = (slot + 1) % FRAMES_IN_FLIGHT;
+        Ok(command_buffer)
+    }
 
+    /// The first error the GPU reported for an earlier frame since the last call, if any.
+    pub fn take_error(&mut self) -> Option<GpuError> {
+        self.failed.take()
+    }
+
+    /// Waits for slot `slot`'s last frame, recording a GPU error.
+    fn wait_for(&mut self, slot: usize) {
+        if let Some(command_buffer) = self.slots[slot].submitted.take() {
+            command_buffer.waitUntilCompleted();
+            if command_buffer.status() != MTLCommandBufferStatus::Completed && self.failed.is_none()
+            {
+                let message = command_buffer.error().map_or_else(
+                    || "unknown".to_owned(),
+                    |e| e.localizedDescription().to_string(),
+                );
+                self.failed = Some(GpuError::Command(message));
+            }
+        }
+    }
+
+    /// Waits for every queued frame.
+    fn wait_all(&mut self) {
+        for slot in 0..FRAMES_IN_FLIGHT {
+            self.wait_for(slot);
+        }
+    }
+
+    /// Encodes `frame`'s draw calls into `command_buffer`. Nothing fallible happens after the
+    /// encoder is created.
+    fn encode(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        frame: &Frame,
+        rects: Option<&ProtocolObject<dyn MTLBuffer>>,
+        glyphs: Option<&ProtocolObject<dyn MTLBuffer>>,
+    ) -> Result<(), GpuError> {
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: index 0 always exists (render passes have at least one colour attachment).
         let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -218,14 +324,6 @@ impl GpuContext {
             blue: b,
             alpha: a,
         });
-        // Everything that can fail is created before the encoder: an encoder dropped without
-        // `endEncoding` makes Metal abort the process.
-        let rect_buffer = (!frame.rects.is_empty())
-            .then(|| self.buffer(bytemuck::cast_slice(&frame.rects)))
-            .transpose()?;
-        let glyph_buffer = (!frame.glyphs.is_empty())
-            .then(|| self.buffer(bytemuck::cast_slice(&frame.glyphs)))
-            .transpose()?;
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or(GpuError::Resource("render encoder"))?;
@@ -237,11 +335,11 @@ impl GpuContext {
         let viewport: [f32; 2] = [target.width() as f32, target.height() as f32];
         let uniforms = NonNull::from(&viewport).cast::<c_void>();
 
-        if let Some(buffer) = &rect_buffer {
+        if let Some(buffer) = rects {
             encoder.setRenderPipelineState(&self.rect_pipeline);
-            // SAFETY: buffer 0 holds `rects.len()` `RectInstance`s, matching the shader's `Rect`
-            // (32 bytes, same layout); buffer 1 is the 8-byte `Uniforms`, copied by Metal during
-            // the call. The instance count matches the buffer.
+            // SAFETY: buffer 0 holds at least `rects.len()` `RectInstance`s (filled this frame),
+            // matching the shader's `Rect` (32 bytes, same layout); buffer 1 is the 8-byte
+            // `Uniforms`, copied by Metal during the call.
             unsafe {
                 encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
                 encoder.setVertexBytes_length_atIndex(uniforms, size_of_val(&viewport), 1);
@@ -253,7 +351,7 @@ impl GpuContext {
                 );
             }
         }
-        if let Some(buffer) = &glyph_buffer {
+        if let Some(buffer) = glyphs {
             encoder.setRenderPipelineState(&self.glyph_pipeline);
             // SAFETY: as above, with 64-byte `GlyphInstance`s matching the shader's `Glyph`;
             // textures 0/1 and sampler 0 are the ones the fragment shader declares.
@@ -312,38 +410,37 @@ impl GpuContext {
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or(GpuError::Resource("readback buffer"))?;
-        let command_buffer = self
-            .queue
-            .commandBuffer()
-            .ok_or(GpuError::Resource("command buffer"))?;
-        self.encode(&command_buffer, &target, frame, glyphs)?;
-        let blit = command_buffer
-            .blitCommandEncoder()
-            .ok_or(GpuError::Resource("blit encoder"))?;
-        // SAFETY: the source region is the whole texture (slice 0, level 0); the buffer holds
-        // exactly `h` rows of `w * 4` bytes, which is what the copy writes.
-        unsafe {
-            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
-                &target,
-                0,
-                0,
-                MTLOrigin { x: 0, y: 0, z: 0 },
-                MTLSize { width: w, height: h, depth: 1 },
-                &readback,
-                0,
-                w * 4,
-                len,
-            );
-        }
-        blit.endEncoding();
-        command_buffer.commit();
-        command_buffer.waitUntilCompleted();
-        if command_buffer.status() != MTLCommandBufferStatus::Completed {
-            let message = command_buffer.error().map_or_else(
-                || "unknown".to_owned(),
-                |e| e.localizedDescription().to_string(),
-            );
-            return Err(GpuError::Command(message));
+        // Errors of earlier frames aren't this image's.
+        self.wait_all();
+        let earlier = self.failed.take();
+        let drawn = self.draw(frame, glyphs, &target, |command_buffer| {
+            let blit = command_buffer
+                .blitCommandEncoder()
+                .ok_or(GpuError::Resource("blit encoder"))?;
+            // SAFETY: the source region is the whole texture (slice 0, level 0); the buffer holds
+            // exactly `h` rows of `w * 4` bytes, which is what the copy writes.
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                    &target,
+                    0,
+                    0,
+                    MTLOrigin { x: 0, y: 0, z: 0 },
+                    MTLSize { width: w, height: h, depth: 1 },
+                    &readback,
+                    0,
+                    w * 4,
+                    len,
+                );
+            }
+            blit.endEncoding();
+            Ok(())
+        });
+        self.wait_all();
+        // This image's GPU error (if any) is returned; earlier frames' error is kept.
+        let failed = std::mem::replace(&mut self.failed, earlier);
+        drawn?;
+        if let Some(err) = failed {
+            return Err(err);
         }
         // SAFETY: the buffer is `len` bytes of shared memory, written by GPU work that has
         // completed; nothing else references it, and it outlives this copy.
@@ -359,21 +456,51 @@ impl GpuContext {
             pixels: bgra,
         })
     }
+}
 
-    /// A GPU buffer holding a copy of `bytes` (not empty).
-    fn buffer(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, GpuError> {
-        let pointer = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
-            .ok_or(GpuError::Resource("instance buffer"))?;
-        // SAFETY: `pointer` is valid for `bytes.len()` bytes, which Metal copies during the call.
-        unsafe {
-            self.device.newBufferWithBytes_length_options(
-                pointer,
-                bytes.len(),
-                MTLResourceOptions::StorageModeShared,
-            )
-        }
-        .ok_or(GpuError::Resource("instance buffer"))
+/// Whether syncing `atlas` would write into `gpu`'s existing texture (rather than make a new one).
+fn writes_in_place(gpu: &AtlasTexture, atlas: &Atlas) -> bool {
+    atlas.dirty().is_some()
+        && gpu.generation == Some(atlas.generation())
+        && gpu.texture.width() == atlas.size() as usize
+}
+
+/// Copies `bytes` into `slot`'s buffer, replacing it with a bigger one if needed. `None` for no
+/// bytes. The caller must have waited for the GPU work last reading the buffer.
+fn fill(
+    device: &ProtocolObject<dyn MTLDevice>,
+    slot: &mut Option<Buffer>,
+    bytes: &[u8],
+) -> Result<Option<Buffer>, GpuError> {
+    if bytes.is_empty() {
+        return Ok(None);
     }
+    let fits = slot.as_ref().is_some_and(|b| b.length() >= bytes.len());
+    if !fits {
+        // Doubling sizes, so a growing screen reallocates rarely.
+        let capacity = bytes
+            .len()
+            .checked_next_power_of_two()
+            .unwrap_or(bytes.len())
+            .max(4096);
+        *slot = Some(
+            device
+                .newBufferWithLength_options(capacity, MTLResourceOptions::StorageModeShared)
+                .ok_or(GpuError::Resource("instance buffer"))?,
+        );
+    }
+    let buffer = slot.clone().ok_or(GpuError::Resource("instance buffer"))?;
+    // SAFETY: the buffer is shared (CPU-visible) memory at least `bytes.len()` long (checked or
+    // just allocated); the GPU work that last read it has completed (the caller waited), so
+    // nothing else accesses it; the regions can't overlap (Rust memory vs Metal's allocation).
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            buffer.contents().as_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+    }
+    Ok(Some(buffer))
 }
 
 /// Creates a render pipeline drawing premultiplied BGRA8 output.

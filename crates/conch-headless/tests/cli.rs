@@ -169,3 +169,72 @@ fn help_and_version() {
         "conch-headless 0.0.0 (libghostty-vt 1.1.0)\n"
     );
 }
+
+/// `--png` draws the final screen with the real renderer (render thread, CoreText, Metal) and
+/// writes it as a PNG, as well as printing the text.
+#[test]
+fn png_screenshot_is_written() {
+    let path = std::env::temp_dir().join(format!("conch-headless-{}.png", std::process::id()));
+    let path_arg = path.to_str().expect("utf-8 temp path");
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--cols",
+        "20",
+        "--rows",
+        "4",
+        "--cmd",
+        "printf hello",
+        "--png",
+        path_arg,
+    ]);
+    if stderr(&output).contains("no Metal device")
+        && std::env::var_os("CONCH_REQUIRE_METAL").is_none()
+    {
+        eprintln!("no Metal device: screenshot test skipped");
+        return;
+    }
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "hello\n");
+    let image = conch_render::Image::load_png(&path).expect("PNG written");
+    let _ = std::fs::remove_file(&path);
+    // Whole cells: 20 x 4 of them (Menlo 13 pt at 2x is 16 x 31 px).
+    assert_eq!((image.width % 20, image.height % 4), (0, 0));
+    assert!(
+        image.width >= 20 * 8 && image.height >= 4 * 16,
+        "{}x{}",
+        image.width,
+        image.height
+    );
+    let bright = image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200)
+        .count();
+    assert!(bright > 20, "the text is drawn ({bright} bright pixels)");
+}
+
+#[test]
+fn png_to_an_unwritable_path_fails() {
+    let output = headless(&[
+        "--shell",
+        "/bin/sh",
+        "--cmd",
+        "true",
+        "--png",
+        "/nonexistent-dir/x.png",
+    ]);
+    if stderr(&output).contains("no Metal device")
+        && std::env::var_os("CONCH_REQUIRE_METAL").is_none()
+    {
+        return;
+    }
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("can't write"),
+        "{}",
+        stderr(&output)
+    );
+}

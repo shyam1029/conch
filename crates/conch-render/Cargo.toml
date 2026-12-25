@@ -15,8 +15,10 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 conch-font = { path = "../conch-font" }
 conch-vt = { path = "../conch-vt" }
 objc2 = "0.6.5"
+objc2-core-foundation = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
 png = "0.18.1"
 
 [dev-dependencies]
