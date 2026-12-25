@@ -5,6 +5,9 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Manual runs: the "Run workflow" button on the Actions page (any branch), or
+  # `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
 
 # The workflow only reads the repository; it never writes to it.
 permissions:
@@ -21,8 +24,10 @@ env:
 jobs:
   checks:
     name: checks
-    # Apple Silicon, macOS 27 + Xcode 27: the same platform Conch is built for (ADR-0006).
-    runs-on: xcode-27
+    # Apple Silicon, macOS 26 + Xcode 26 (`macos-26`). Conch targets macOS 14+, so Xcode 26 builds it.
+    # Temporarily off `xcode-27` (macOS 27 + Xcode 27, the dev platform, ADR-0006): its runners
+    # weren't picking up jobs (actions/runner-images#15291). Switch back once they're reliable.
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       # Third-party actions are pinned to a full commit SHA, so a moved tag can't change our CI.
@@ -96,9 +101,14 @@ jobs:
   # Throughput benchmarks (ADR-0007). Report only: shared CI machines are too noisy to fail a PR
   # on, so this job never blocks merging (it's not a required check, and errors don't fail the
   # workflow). The numbers appear in the run's summary page.
+  #
+  # Runs on pushes to main (after a merge) and on manual runs, not on pull requests: each PR run
+  # then needs one macOS machine instead of two, which matters while GitHub's macOS runners are
+  # short (actions/runner-images#15291). Benchmarks can also be run locally with `cargo bench`.
   bench:
     name: bench (report only)
-    runs-on: xcode-27
+    if: github.event_name != 'pull_request'
+    runs-on: macos-26
     timeout-minutes: 30
     continue-on-error: true
     steps:
