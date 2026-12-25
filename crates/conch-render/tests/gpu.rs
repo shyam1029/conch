@@ -13,8 +13,12 @@
 
 use std::path::PathBuf;
 
-use conch_font::{CellMetrics, GlyphCache, SyntheticSource};
-use conch_render::{CellGrid, Frame, FrameBuilder, FrameOptions, GpuContext, GpuError, Image};
+use conch_font::{
+    AtlasFormat, CellMetrics, FontStyle, GlyphCache, GlyphSource, RasterGlyph, SyntheticSource,
+};
+use conch_render::{
+    CellGrid, Frame, FrameBuilder, FrameOptions, GpuContext, GpuError, Image, MAX_IMAGE_SIDE,
+};
 use conch_vt::Terminal;
 
 const CELL: CellMetrics = CellMetrics {
@@ -39,21 +43,33 @@ fn gpu() -> Option<GpuContext> {
     }
 }
 
-/// Draws `input` (cursor hidden unless the input shows it) on a `cols` × `rows` grid.
+/// Draws `input` (cursor hidden unless the input shows it) on a `cols` × `rows` grid, with a
+/// fresh glyph cache.
 fn render(gpu: &mut GpuContext, cols: u16, rows: u16, input: &[u8]) -> (Frame, Image) {
+    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+    render_with(gpu, &mut glyphs, cols, rows, input)
+}
+
+/// Like [`render`], with the caller's glyph cache (kept between frames).
+fn render_with<S: GlyphSource>(
+    gpu: &mut GpuContext,
+    glyphs: &mut GlyphCache<S>,
+    cols: u16,
+    rows: u16,
+    input: &[u8],
+) -> (Frame, Image) {
     let mut terminal = Terminal::new(cols, rows).expect("terminal");
     terminal.write(input);
     let state = terminal.take_render_state().expect("render state");
     let mut state = state.update(&mut terminal).expect("update");
     let mut grid = CellGrid::new();
     grid.update(&mut state);
-    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
     let frame = FrameBuilder::new(CELL)
-        .build(&grid, &mut glyphs, &FrameOptions::default())
+        .build(&grid, glyphs, &FrameOptions::default())
         .clone();
     let (width, height) = (u32::from(cols) * CELL.width, u32::from(rows) * CELL.height);
     let image = gpu
-        .render_to_image(&frame, &mut glyphs, width, height)
+        .render_to_image(&frame, glyphs, width, height)
         .expect("render");
     (frame, image)
 }
@@ -165,17 +181,138 @@ fn compare_with_reference(name: &str, image: &Image) {
         .max()
         .unwrap_or(0);
     if worst > 1 {
+        let differing = image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.pixels.as_chunks::<4>().0)
+            .filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 1))
+            .count();
         let actual = path.with_extension("actual.png");
         image.save_png(&actual).expect("write actual");
         panic!(
-            "{name}: differs from the reference by up to {worst}; actual image written to {}",
+            "{name}: {differing} pixels differ from the reference (by up to {worst}); actual \
+             image written to {}",
             actual.display()
         );
     }
 }
 
 #[test]
-fn gpu_context_is_send() {
-    fn assert_send<T: Send>() {}
-    assert_send::<GpuContext>();
+fn image_sizes_outside_the_limits_are_refused() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+    let frame = Frame::default();
+    for (w, h) in [(0, 8), (8, 0), (MAX_IMAGE_SIDE + 1, 8), (8, u32::MAX)] {
+        let result = gpu.render_to_image(&frame, &mut glyphs, w, h);
+        assert!(
+            matches!(result, Err(GpuError::ImageSize { .. })),
+            "{w}x{h}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_frame_is_just_the_clear_colour() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+    let frame = Frame {
+        clear_color: [1.0, 0.0, 0.0, 1.0],
+        ..Frame::default()
+    };
+    let image = gpu
+        .render_to_image(&frame, &mut glyphs, 1, 1)
+        .expect("render");
+    assert_eq!(image.pixel(0, 0), [255, 0, 0, 255]);
+}
+
+/// One context and one glyph cache over several frames (as in the app) must draw exactly what a
+/// fresh context draws: covers incremental atlas uploads, atlas growth and clearing.
+#[test]
+fn successive_frames_match_a_fresh_context() {
+    let Some(mut gpu) = gpu() else { return };
+    // A tiny atlas, so later frames make it grow.
+    let mut glyphs = GlyphCache::with_atlas_size(SyntheticSource::new(CELL), 16);
+    let frames: [&[u8]; 4] = [
+        b"\x1b[?25lab",
+        b"\x1b[?25labcdefghij\r\nklmnop", // new glyphs: dirty uploads, growth
+        "\x1b[?25l\x1b[1mBOLD\x1b[0m 世 🙂".as_bytes(), // both atlases in one frame
+        b"\x1b[?25lafter clear",
+    ];
+    for (i, input) in frames.iter().enumerate() {
+        if i == 3 {
+            glyphs.clear();
+        }
+        let (_, reused) = render_with(&mut gpu, &mut glyphs, 12, 3, input);
+        let (_, fresh) = render(&mut gpu_or_skip(), 12, 3, input);
+        assert_eq!(
+            reused,
+            fresh,
+            "frame {i}: {:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    assert!(
+        glyphs.atlas(AtlasFormat::Gray8).size() > 16,
+        "the atlas grew during the test"
+    );
+}
+
+fn gpu_or_skip() -> GpuContext {
+    gpu().expect("GPU present (checked by the caller)")
+}
+
+#[test]
+fn a_full_screen_draws() {
+    let Some(mut gpu) = gpu() else { return };
+    let line: String = ('!'..='~').cycle().take(200).collect();
+    let input = format!("\x1b[?25l{}", vec![line; 60].join("\r\n"));
+    let (frame, image) = render(&mut gpu, 200, 60, input.as_bytes());
+    assert_eq!(frame.glyphs.len(), 200 * 60, "every cell has a glyph");
+    assert_eq!((image.width, image.height), (1600, 960));
+    let last = frame.glyphs.last().expect("glyphs");
+    let (x, y) = (last.origin[0] as u32, last.origin[1] as u32);
+    assert_eq!(
+        image.pixel(x, y),
+        [255, 255, 255, 255],
+        "the last glyph is drawn"
+    );
+}
+
+/// A colour glyph bigger than its cells: scaled down by the GPU.
+struct BigEmoji;
+
+impl GlyphSource for BigEmoji {
+    fn rasterize(&mut self, _grapheme: &str, _style: FontStyle) -> Option<RasterGlyph> {
+        // Opaque blue, premultiplied BGRA.
+        let pixel = [255, 0, 0, 255];
+        Some(RasterGlyph {
+            width: 40,
+            height: 40,
+            left: 0,
+            top: -10,
+            format: AtlasFormat::Bgra8,
+            pixels: pixel.repeat(40 * 40),
+        })
+    }
+}
+
+#[test]
+fn oversized_colour_glyphs_are_scaled_into_their_cells() {
+    let Some(mut gpu) = gpu() else { return };
+    let mut glyphs = GlyphCache::new(BigEmoji);
+    let (frame, image) = render_with(&mut gpu, &mut glyphs, 4, 2, "\x1b[?25l🙂".as_bytes());
+    let g = frame.glyphs[0];
+    assert_eq!(g.size, [16.0, 16.0]);
+    assert_eq!(
+        image.pixel(8, 8),
+        [0, 0, 255, 255],
+        "inside: the glyph's colour"
+    );
+    assert_eq!(
+        image.pixel(17, 8),
+        [0, 0, 0, 255],
+        "beyond its two cells: background"
+    );
 }

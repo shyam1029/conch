@@ -12,12 +12,13 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBlendFactor, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin,
-    MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode,
-    MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+    MTLBlendFactor, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice,
+    MTLDevice, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 
 use crate::frame::Frame;
@@ -25,6 +26,9 @@ use crate::image::Image;
 
 /// The shader source, compiled when a [`GpuContext`] is created.
 const SHADERS: &str = include_str!("../shaders/cell.metal");
+
+/// Largest offscreen image side, in pixels (Metal's 2D texture limit on Apple GPUs).
+pub const MAX_IMAGE_SIDE: u32 = 16_384;
 
 /// Why the GPU can't draw.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +44,13 @@ pub enum GpuError {
     Resource(&'static str),
     /// The GPU reported an error while drawing.
     Command(String),
+    /// An offscreen image side was 0 or larger than [`MAX_IMAGE_SIDE`].
+    ImageSize {
+        /// Requested width.
+        width: u32,
+        /// Requested height.
+        height: u32,
+    },
 }
 
 impl fmt::Display for GpuError {
@@ -50,6 +61,10 @@ impl fmt::Display for GpuError {
             Self::Pipeline(msg) => write!(f, "pipeline creation failed: {msg}"),
             Self::Resource(what) => write!(f, "could not create {what}"),
             Self::Command(msg) => write!(f, "GPU command failed: {msg}"),
+            Self::ImageSize { width, height } => write!(
+                f,
+                "image size {width}x{height} outside 1..={MAX_IMAGE_SIDE} per side"
+            ),
         }
     }
 }
@@ -75,13 +90,16 @@ pub struct GpuContext {
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     gray: AtlasTexture,
     color: AtlasTexture,
+    /// Storage for textures the CPU writes: shared on unified-memory GPUs (all Apple silicon),
+    /// managed otherwise.
+    cpu_writable: MTLStorageMode,
 }
 
-// SAFETY: Metal devices, command queues, pipeline states, samplers and textures are documented
-// as thread-safe ("you can use them from any thread"); only command buffers and encoders are
-// single-threaded, and those are created and finished inside one `encode`/`render_to_image`
-// call. objc2 marks the device, queue and sampler `Send + Sync` already; textures and pipeline
-// states are the same kind of immutable-or-internally-synchronised Metal objects.
+// SAFETY: objc2-metal already marks the device, command queue, pipeline states and sampler
+// `Send + Sync`; only the textures (`MTLTexture`) aren't marked. Metal texture objects may be used
+// from any thread; only their *contents* need synchronising, and those are written only through
+// `&mut self` (atlas uploads) and read by GPU work this context submitted. Command buffers and
+// encoders are created and finished inside one call and never stored. Not `Sync`.
 unsafe impl Send for GpuContext {}
 
 impl fmt::Debug for GpuContext {
@@ -121,6 +139,11 @@ impl GpuContext {
             .newSamplerStateWithDescriptor(&sampler_descriptor)
             .ok_or(GpuError::Resource("sampler"))?;
 
+        let cpu_writable = if device.hasUnifiedMemory() {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        };
         // 1×1 placeholders until the first frame uploads the atlases.
         let gray = AtlasTexture {
             texture: texture(
@@ -129,6 +152,7 @@ impl GpuContext {
                 1,
                 1,
                 MTLTextureUsage::ShaderRead,
+                cpu_writable,
             )?,
             generation: None,
         };
@@ -139,6 +163,7 @@ impl GpuContext {
                 1,
                 1,
                 MTLTextureUsage::ShaderRead,
+                cpu_writable,
             )?,
             generation: None,
         };
@@ -150,6 +175,7 @@ impl GpuContext {
             sampler,
             gray,
             color,
+            cpu_writable,
         })
     }
 
@@ -168,11 +194,13 @@ impl GpuContext {
     ) -> Result<(), GpuError> {
         sync_atlas(
             &self.device,
+            self.cpu_writable,
             &mut self.gray,
             glyphs.atlas_mut(AtlasFormat::Gray8),
         )?;
         sync_atlas(
             &self.device,
+            self.cpu_writable,
             &mut self.color,
             glyphs.atlas_mut(AtlasFormat::Bgra8),
         )?;
@@ -190,6 +218,14 @@ impl GpuContext {
             blue: b,
             alpha: a,
         });
+        // Everything that can fail is created before the encoder: an encoder dropped without
+        // `endEncoding` makes Metal abort the process.
+        let rect_buffer = (!frame.rects.is_empty())
+            .then(|| self.buffer(bytemuck::cast_slice(&frame.rects)))
+            .transpose()?;
+        let glyph_buffer = (!frame.glyphs.is_empty())
+            .then(|| self.buffer(bytemuck::cast_slice(&frame.glyphs)))
+            .transpose()?;
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&pass)
             .ok_or(GpuError::Resource("render encoder"))?;
@@ -201,14 +237,13 @@ impl GpuContext {
         let viewport: [f32; 2] = [target.width() as f32, target.height() as f32];
         let uniforms = NonNull::from(&viewport).cast::<c_void>();
 
-        if !frame.rects.is_empty() {
-            let buffer = self.buffer(bytemuck::cast_slice(&frame.rects))?;
+        if let Some(buffer) = &rect_buffer {
             encoder.setRenderPipelineState(&self.rect_pipeline);
             // SAFETY: buffer 0 holds `rects.len()` `RectInstance`s, matching the shader's `Rect`
             // (32 bytes, same layout); buffer 1 is the 8-byte `Uniforms`, copied by Metal during
             // the call. The instance count matches the buffer.
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
                 encoder.setVertexBytes_length_atIndex(uniforms, size_of_val(&viewport), 1);
                 encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                     MTLPrimitiveType::TriangleStrip,
@@ -218,13 +253,12 @@ impl GpuContext {
                 );
             }
         }
-        if !frame.glyphs.is_empty() {
-            let buffer = self.buffer(bytemuck::cast_slice(&frame.glyphs))?;
+        if let Some(buffer) = &glyph_buffer {
             encoder.setRenderPipelineState(&self.glyph_pipeline);
             // SAFETY: as above, with 64-byte `GlyphInstance`s matching the shader's `Glyph`;
             // textures 0/1 and sampler 0 are the ones the fragment shader declares.
             unsafe {
-                encoder.setVertexBuffer_offset_atIndex(Some(&buffer), 0, 0);
+                encoder.setVertexBuffer_offset_atIndex(Some(buffer), 0, 0);
                 encoder.setVertexBytes_length_atIndex(uniforms, size_of_val(&viewport), 1);
                 encoder.setFragmentTexture_atIndex(Some(&self.gray.texture), 0);
                 encoder.setFragmentTexture_atIndex(Some(&self.color.texture), 1);
@@ -242,11 +276,12 @@ impl GpuContext {
     }
 
     /// Draws `frame` into a new `width` × `height` image and waits for the GPU (tests,
-    /// screenshots).
+    /// screenshots). Each side must be 1 to [`MAX_IMAGE_SIDE`].
     ///
     /// # Errors
     ///
-    /// When Metal can't allocate, or the GPU reports an error.
+    /// [`GpuError::ImageSize`] for a side of 0 or above [`MAX_IMAGE_SIDE`]; otherwise when Metal
+    /// can't allocate, or the GPU reports an error.
     pub fn render_to_image<S: GlyphSource>(
         &mut self,
         frame: &Frame,
@@ -254,19 +289,53 @@ impl GpuContext {
         width: u32,
         height: u32,
     ) -> Result<Image, GpuError> {
-        let (w, h) = (width.max(1) as usize, height.max(1) as usize);
+        if !(1..=MAX_IMAGE_SIDE).contains(&width) || !(1..=MAX_IMAGE_SIDE).contains(&height) {
+            return Err(GpuError::ImageSize { width, height });
+        }
+        let (w, h) = (width as usize, height as usize);
+        // At most 16384² × 4 = 1 GiB: fits in usize on 64-bit macOS.
+        let len = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(GpuError::ImageSize { width, height })?;
+        // Drawn into GPU-only memory, then copied into a CPU-readable buffer with a blit: works
+        // on every Metal GPU, unified memory or not.
         let target = texture(
             &self.device,
             MTLPixelFormat::BGRA8Unorm,
             w,
             h,
-            MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
+            MTLTextureUsage::RenderTarget,
+            MTLStorageMode::Private,
         )?;
+        let readback = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or(GpuError::Resource("readback buffer"))?;
         let command_buffer = self
             .queue
             .commandBuffer()
             .ok_or(GpuError::Resource("command buffer"))?;
         self.encode(&command_buffer, &target, frame, glyphs)?;
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .ok_or(GpuError::Resource("blit encoder"))?;
+        // SAFETY: the source region is the whole texture (slice 0, level 0); the buffer holds
+        // exactly `h` rows of `w * 4` bytes, which is what the copy writes.
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+                &target,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize { width: w, height: h, depth: 1 },
+                &readback,
+                0,
+                w * 4,
+                len,
+            );
+        }
+        blit.endEncoding();
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
         if command_buffer.status() != MTLCommandBufferStatus::Completed {
@@ -276,32 +345,23 @@ impl GpuContext {
             );
             return Err(GpuError::Command(message));
         }
-        let mut bgra = vec![0_u8; w * h * 4];
-        // SAFETY: `bgra` holds exactly `h` rows of `w * 4` bytes; the region is the whole
-        // (shared-storage) texture, and the GPU work writing it has completed.
-        unsafe {
-            target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::new(bgra.as_mut_ptr().cast()).ok_or(GpuError::Resource("pixels"))?,
-                w * 4,
-                region(0, 0, w, h),
-                0,
-            );
-        }
+        // SAFETY: the buffer is `len` bytes of shared memory, written by GPU work that has
+        // completed; nothing else references it, and it outlives this copy.
+        let mut bgra =
+            unsafe { std::slice::from_raw_parts(readback.contents().as_ptr().cast::<u8>(), len) }
+                .to_vec();
         for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2); // BGRA → RGBA
         }
         Ok(Image {
-            width: u32::try_from(w).unwrap_or(u32::MAX),
-            height: u32::try_from(h).unwrap_or(u32::MAX),
+            width,
+            height,
             pixels: bgra,
         })
     }
 
     /// A GPU buffer holding a copy of `bytes` (not empty).
-    fn buffer(
-        &self,
-        bytes: &[u8],
-    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLBuffer>>, GpuError> {
+    fn buffer(&self, bytes: &[u8]) -> Result<Retained<ProtocolObject<dyn MTLBuffer>>, GpuError> {
         let pointer = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
             .ok_or(GpuError::Resource("instance buffer"))?;
         // SAFETY: `pointer` is valid for `bytes.len()` bytes, which Metal copies during the call.
@@ -345,13 +405,14 @@ fn pipeline(
         .map_err(|err| GpuError::Pipeline(err.localizedDescription().to_string()))
 }
 
-/// Creates a shared-storage 2D texture.
+/// Creates a 2D texture.
 fn texture(
     device: &ProtocolObject<dyn MTLDevice>,
     format: MTLPixelFormat,
     width: usize,
     height: usize,
     usage: MTLTextureUsage,
+    storage: MTLStorageMode,
 ) -> Result<Texture, GpuError> {
     // SAFETY: a valid pixel format and non-zero size; no mipmaps.
     let descriptor = unsafe {
@@ -360,7 +421,7 @@ fn texture(
         )
     };
     descriptor.setUsage(usage);
-    descriptor.setStorageMode(MTLStorageMode::Shared);
+    descriptor.setStorageMode(storage);
     device
         .newTextureWithDescriptor(&descriptor)
         .ok_or(GpuError::Resource("texture"))
@@ -370,6 +431,7 @@ fn texture(
 /// resized or cleared, otherwise only its changed area.
 fn sync_atlas(
     device: &ProtocolObject<dyn MTLDevice>,
+    storage: MTLStorageMode,
     gpu: &mut AtlasTexture,
     atlas: &mut Atlas,
 ) -> Result<(), GpuError> {
@@ -379,11 +441,20 @@ fn sync_atlas(
             AtlasFormat::Gray8 => MTLPixelFormat::R8Unorm,
             AtlasFormat::Bgra8 => MTLPixelFormat::BGRA8Unorm,
         };
-        gpu.texture = texture(device, format, size, size, MTLTextureUsage::ShaderRead)?;
+        let texture = texture(
+            device,
+            format,
+            size,
+            size,
+            MTLTextureUsage::ShaderRead,
+            storage,
+        )?;
+        upload(&texture, atlas, 0, 0, size, size)?;
+        // Recorded only once the upload succeeded, so a failure retries next frame.
+        gpu.texture = texture;
         gpu.generation = Some(atlas.generation());
         atlas.take_dirty();
-        upload(&gpu.texture, atlas, 0, 0, size, size)?;
-    } else if let Some(dirty) = atlas.take_dirty() {
+    } else if let Some(dirty) = atlas.dirty() {
         upload(
             &gpu.texture,
             atlas,
@@ -392,6 +463,7 @@ fn sync_atlas(
             dirty.width as usize,
             dirty.height as usize,
         )?;
+        atlas.take_dirty();
     }
     Ok(())
 }
@@ -405,19 +477,31 @@ fn upload(
     width: usize,
     height: usize,
 ) -> Result<(), GpuError> {
+    let size = atlas.size() as usize;
+    let inside = |offset: usize, len: usize| offset.checked_add(len).is_some_and(|e| e <= size);
+    if width == 0
+        || height == 0
+        || !inside(x, width)
+        || !inside(y, height)
+        || texture.width() != size
+        || texture.height() != size
+    {
+        return Err(GpuError::Resource("atlas region"));
+    }
     let bpp = atlas.format().bytes_per_pixel() as usize;
-    let stride = atlas.size() as usize * bpp;
+    let stride = size * bpp;
+    // Can't overflow: every term is below size² × 4 ≤ 8192² × 4, and the atlas data is that big.
     let start = y * stride + x * bpp;
-    let end = start + (height.saturating_sub(1)) * stride + width * bpp;
+    let end = start + (height - 1) * stride + width * bpp;
     let bytes = atlas
         .data()
         .get(start..end)
         .ok_or(GpuError::Resource("atlas region"))?;
     let pointer = NonNull::new(bytes.as_ptr().cast_mut().cast::<c_void>())
         .ok_or(GpuError::Resource("atlas region"))?;
-    // SAFETY: `bytes` covers the region's rows at `stride` bytes apart (checked by `get` above);
-    // the region lies inside the texture, which has the atlas's size and format; Metal copies the
-    // bytes during the call and only reads through the pointer.
+    // SAFETY: the region is non-empty and inside the texture, which has the atlas's size (checked
+    // above) and format (set when it was created); `bytes` covers the region's rows at `stride`
+    // bytes apart (checked by `get`); Metal copies the bytes during the call and only reads.
     unsafe {
         texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
             region(x, y, width, height),

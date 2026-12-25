@@ -32,6 +32,9 @@ struct Glyph {
     uint reserved2;
 };
 
+static_assert(sizeof(Rect) == 32, "must match RectInstance in frame.rs");
+static_assert(sizeof(Glyph) == 64, "must match GlyphInstance in frame.rs");
+
 struct RectOut {
     float4 position [[position]];
     float4 color;
