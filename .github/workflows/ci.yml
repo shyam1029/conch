@@ -21,8 +21,10 @@ env:
 jobs:
   checks:
     name: checks
-    # Apple Silicon, macOS 27 + Xcode 27: the same platform Conch is built for (ADR-0006).
-    runs-on: xcode-27
+    # Apple Silicon, macOS 26 + Xcode 26 (`macos-26`). Conch targets macOS 14+, so Xcode 26 builds it.
+    # Temporarily off `xcode-27` (macOS 27 + Xcode 27, the dev platform, ADR-0006): its runners
+    # weren't picking up jobs (actions/runner-images#15291). Switch back once they're reliable.
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       # Third-party actions are pinned to a full commit SHA, so a moved tag can't change our CI.
@@ -103,7 +105,7 @@ jobs:
   bench:
     name: bench (report only)
     if: github.event_name == 'push'
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     continue-on-error: true
     steps:
