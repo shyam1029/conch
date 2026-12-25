@@ -58,6 +58,10 @@ mod ffi {
         fn set_focused(&self, focused: bool);
         #[swift_bridge(swift_name = "pollExitCode")]
         fn poll_exit_code(&mut self) -> Option<i32>;
+        #[swift_bridge(swift_name = "selectionText")]
+        fn selection_text(&self) -> Option<String>;
+        #[swift_bridge(swift_name = "hasSelection")]
+        fn has_selection(&self) -> bool;
         #[swift_bridge(swift_name = "framesPresented")]
         fn frames_presented(&self) -> u64;
         fn columns(&self) -> u16;
@@ -76,6 +80,7 @@ mod ffi {
         );
         #[swift_bridge(swift_name = "insertText")]
         fn insert_text(&self, text: String);
+        fn paste(&self, text: String, allow_unsafe: bool) -> u8;
         #[swift_bridge(swift_name = "setPreedit")]
         fn set_preedit(&self, text: String);
         #[swift_bridge(swift_name = "cursorRect")]
@@ -111,7 +116,7 @@ impl TerminalSurface {
     }
 }
 
-/// The Conch core version, for example `"0.0.0"`. Swift: `conchVersion()`.
+/// The Conch core version, for example `"0.1.0"`. Swift: `conchVersion()`.
 fn conch_version() -> String {
     conch_core::VERSION.to_owned()
 }

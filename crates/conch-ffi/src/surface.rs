@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use conch_core::{Event, ScrollAccumulator, ScrollEvent, Session};
+use conch_core::{Event, PasteOutcome, ScrollAccumulator, ScrollEvent, Session};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
@@ -200,8 +200,12 @@ impl TerminalSurface {
     /// releases go to another window).
     pub fn set_focused(&self, focused: bool) {
         self.send(RenderMsg::Focus(focused));
-        if !focused && let Ok(running) = &self.running {
-            let _ = running.session.reset_mouse_buttons();
+        if let Ok(running) = &self.running {
+            // Programs that asked (mode 1004) are told; held buttons are forgotten on loss.
+            let _ = running.session.set_focused(focused);
+            if !focused {
+                let _ = running.session.reset_mouse_buttons();
+            }
         }
     }
 
@@ -263,6 +267,21 @@ impl TerminalSurface {
         };
         // Fails only once the session has stopped.
         let _ = running.session.send_key(event);
+    }
+
+    /// Pastes clipboard text the way the program expects (see `conch_core::Session::paste`).
+    /// Returns 0 if pasted, 1 if it needs confirmation first (line breaks into a program
+    /// without bracketed paste: ask, then call again with `allow_unsafe`), 2 if there was
+    /// nothing to paste or the terminal isn't running, 3 if it couldn't be written (the program
+    /// isn't reading its input). Waits briefly for the session's answer.
+    pub fn paste(&self, text: String, allow_unsafe: bool) -> u8 {
+        let Ok(running) = &self.running else { return 2 };
+        match running.session.paste(text, allow_unsafe) {
+            Ok(PasteOutcome::Pasted) => 0,
+            Ok(PasteOutcome::NeedsConfirmation) => 1,
+            Ok(PasteOutcome::Empty) | Err(_) => 2,
+            Ok(PasteOutcome::Failed) => 3,
+        }
     }
 
     /// Text inserted without a key press: an input method committing its composition, the
@@ -393,6 +412,25 @@ impl TerminalSurface {
     /// running.
     pub fn screen_text(&self) -> Option<String> {
         self.running.as_ref().ok()?.session.screen_text().ok()
+    }
+
+    /// The selected text, for the pasteboard (copy-on-select and Edit > Copy), or `None` if
+    /// nothing is selected or the terminal isn't running.
+    pub fn selection_text(&self) -> Option<String> {
+        self.running
+            .as_ref()
+            .ok()?
+            .session
+            .selection_text()
+            .ok()
+            .flatten()
+    }
+
+    /// Whether anything is selected, without waiting (for enabling Edit > Copy).
+    pub fn has_selection(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.has_selection())
     }
 
     /// Frames drawn into the layer so far.

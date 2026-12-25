@@ -318,3 +318,55 @@ fn clicks_and_the_wheel_reach_a_program_tracking_the_mouse() {
         surface.screen_text()
     );
 }
+
+#[test]
+fn a_multi_line_paste_asks_first_then_pastes() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "READY"));
+    // 1: needs confirmation (two lines into a program without bracketed paste).
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), false), 1);
+    // 0: pasted.
+    assert_eq!(surface.paste("echo a\necho b".to_owned(), true), 0);
+    assert!(
+        screen_shows(&surface, "got:[echo a]"),
+        "{:?}",
+        surface.screen_text()
+    );
+    // 2: nothing to paste.
+    assert_eq!(surface.paste(String::new(), false), 2);
+}
+
+#[test]
+fn a_triple_click_selects_the_line_for_copying() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf 'hello world'; sleep 5"),
+    );
+    assert!(screen_shows(&surface, "hello world"));
+    assert_eq!(surface.selection_text(), None);
+    // Three quick clicks on the first row (inside the padding-adjusted first cell row).
+    for _ in 0..3 {
+        surface.mouse_event(0, 1, 0, 20.0, 20.0);
+        surface.mouse_event(1, 1, 0, 20.0, 20.0);
+    }
+    assert!(
+        eventually(|| surface.selection_text().as_deref() == Some("hello world")),
+        "{:?}",
+        surface.selection_text()
+    );
+}

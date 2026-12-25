@@ -27,7 +27,9 @@ mod shell;
 
 pub use error::SessionError;
 pub use scroll::ScrollAccumulator;
-pub use session::{Event, FrameSink, RenderStateReturn, ScrollEvent, Session, SessionResizer};
+pub use session::{
+    Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session, SessionResizer,
+};
 pub use shell::{login_shell, login_shell_with};
 
 /// The version of the Conch core crate, taken from `Cargo.toml` at compile time.
@@ -39,6 +41,6 @@ mod tests {
 
     #[test]
     fn version_matches_cargo_manifest() {
-        assert_eq!(VERSION, "0.0.0");
+        assert_eq!(VERSION, "0.1.0");
     }
 }

@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ use conch_pty::{Pty, WindowSize};
 use conch_vt::{
     GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton, MouseEncoder,
     MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar, Terminal,
-    UpdatingRenderState,
+    UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
@@ -72,6 +74,21 @@ impl SessionResizer {
             .send(Message::Resize(size))
             .map_err(|_| SessionError::Closed)
     }
+}
+
+/// What happened to a paste (see [`Session::paste`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteOutcome {
+    /// Written to the program.
+    Pasted,
+    /// Not written: it has line breaks and the program doesn't use bracketed paste, so each
+    /// line would run as a command. Ask the person, then paste again allowing it.
+    NeedsConfirmation,
+    /// Nothing to paste.
+    Empty,
+    /// Not written: the program hasn't read its earlier input for so long that more can't be
+    /// queued, or the text couldn't be encoded.
+    Failed,
 }
 
 /// Scrolling from a wheel or trackpad: whole lines (see [`crate::ScrollAccumulator`]) at a
@@ -148,6 +165,12 @@ enum Message {
     Scrollbar(Sender<Scrollbar>),
     /// Forget held mouse buttons (focus was lost; their releases won't arrive).
     ResetMouse,
+    /// Text to paste; `true` allows a paste that needs confirmation. The outcome is replied.
+    Paste(String, bool, Sender<PasteOutcome>),
+    /// The window gained or lost keyboard focus.
+    Focus(bool),
+    /// A request for the selected text.
+    SelectionText(Sender<Option<String>>),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -177,6 +200,8 @@ pub struct Session {
     messages: Sender<Message>,
     events: Receiver<Event>,
     io_thread: Option<JoinHandle<()>>,
+    /// Whether anything is selected, kept current by the IO thread (read without waiting).
+    selected: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -227,6 +252,7 @@ impl Session {
         let (messages, inbox) = mpsc::channel();
         let (event_sender, events) = mpsc::channel();
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
+        let selected = Arc::new(AtomicBool::new(false));
 
         let reader_messages = messages.clone();
         // The reader thread is detached on purpose: it stops by itself once the program side of
@@ -236,14 +262,26 @@ impl Session {
             .name("conch-pty-reader".into())
             .spawn(move || read_loop(reader, &reader_messages))?;
 
-        let io_thread = thread::Builder::new()
-            .name("conch-io".into())
-            .spawn(move || io_loop(terminal, pty, &writer, renderer, &inbox, &event_sender))?;
+        let io_thread = thread::Builder::new().name("conch-io".into()).spawn({
+            let selected = Arc::clone(&selected);
+            move || {
+                io_loop(
+                    terminal,
+                    pty,
+                    &writer,
+                    renderer,
+                    &inbox,
+                    &event_sender,
+                    &selected,
+                );
+            }
+        })?;
 
         Ok(Self {
             messages,
             events,
             io_thread: Some(io_thread),
+            selected,
         })
     }
 
@@ -319,6 +357,56 @@ impl Session {
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn scroll(&self, event: ScrollEvent, geometry: MouseGeometry) -> Result<(), SessionError> {
         self.send(Message::Scroll(event, geometry))
+    }
+
+    /// Pastes `text` the way the program expects: marked as a paste (bracketed, mode 2004) if
+    /// it asked, with newlines as Return otherwise, and without control characters either way
+    /// (so a paste can't carry escape sequences). A paste with line breaks into a program that
+    /// doesn't use bracketed paste would run each line as a command, so unless `allow_unsafe`
+    /// it isn't written and [`PasteOutcome::NeedsConfirmation`] comes back. Returns the view to
+    /// the bottom. Waits for the IO thread's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn paste(&self, text: String, allow_unsafe: bool) -> Result<PasteOutcome, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::Paste(text, allow_unsafe, reply))?;
+        answer.recv().map_err(|_| SessionError::Closed)
+    }
+
+    /// The selected text, if anything is selected (wrapped lines joined, trailing spaces
+    /// trimmed). Waits for the IO thread's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn selection_text(&self) -> Result<Option<String>, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::SelectionText(reply))?;
+        // Bounded: under a flood of output the IO thread may be far behind, and the caller is
+        // usually the main thread. No answer in time means nothing to copy this time.
+        match answer.recv_timeout(SELECTION_WAIT) {
+            Ok(text) => Ok(text),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
+        }
+    }
+
+    /// Whether anything is selected, without waiting for the IO thread (for enabling Edit >
+    /// Copy). Current as of the last message the IO thread handled.
+    pub fn has_selection(&self) -> bool {
+        self.selected.load(Ordering::Relaxed)
+    }
+
+    /// Tells programs that asked for focus reports (mode 1004) that the window gained or lost
+    /// keyboard focus.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn set_focused(&self, focused: bool) -> Result<(), SessionError> {
+        self.send(Message::Focus(focused))
     }
 
     /// Forgets which mouse buttons are held, for when their releases can't arrive (the window
@@ -409,8 +497,11 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
 /// …) back to the program as input. Programs that ask usually wait for the answer: fish, for
 /// example, won't draw its prompt until it gets one.
 fn send_replies(terminal: &mut Terminal, writer: &Writer, events: &Sender<Event>) {
-    writer.send(&terminal.take_replies(), events);
+    let _ = writer.send(&terminal.take_replies(), events);
 }
+
+/// How long `Session::selection_text` waits for the IO thread.
+const SELECTION_WAIT: Duration = Duration::from_millis(500);
 
 /// Chunks of input waiting for the program; beyond this, more input is dropped.
 const WRITE_QUEUE_CHUNKS: usize = 256;
@@ -442,15 +533,22 @@ impl Writer {
 
     /// Typed input and query replies. If the program has stopped reading for so long that the
     /// queue is full, the input is dropped with an error rather than freezing the terminal.
-    fn send(&self, bytes: &[u8], events: &Sender<Event>) {
+    /// Returns whether the bytes were queued (empty bytes count as queued).
+    fn send(&self, bytes: &[u8], events: &Sender<Event>) -> bool {
         if bytes.is_empty() {
-            return;
+            return true;
         }
-        if let Err(TrySendError::Full(_)) = self.queue.try_send(bytes.to_vec()) {
-            let _ = events.send(Event::Error(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "the program isn't reading its input: input dropped",
-            )));
+        match self.queue.try_send(bytes.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                let _ = events.send(Event::Error(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the program isn't reading its input: input dropped",
+                )));
+                false
+            }
+            // The writer thread ended (the program side closed): nothing can be written.
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
@@ -596,15 +694,113 @@ fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Se
     }
 }
 
-/// Typing returns the view to the live screen, as in every terminal.
+/// Where the left button's press went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grab {
+    None,
+    Program,
+    Select,
+}
+
+/// Where a mouse event goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Program,
+    Select,
+    Nowhere,
+}
+
+/// Programs that track the mouse get it, unless Shift is held at the press (Shift-drag selects
+/// in every terminal); otherwise the left button selects text. A left drag and release follow
+/// their press.
+fn route_mouse(terminal: &Terminal, grab: &mut Grab, event: &MouseEvent) -> Route {
+    let program = terminal.mouse_tracking();
+    let left = event.button == Some(MouseButton::Left);
+    match (event.action, left) {
+        (MouseAction::Press, true) => {
+            *grab = if program && !event.mods.contains(Mods::SHIFT) {
+                Grab::Program
+            } else {
+                Grab::Select
+            };
+        }
+        (MouseAction::Motion | MouseAction::Release, true) if *grab != Grab::None => {}
+        // Other buttons, plain motion, or a left event without its press: the program's, if
+        // it tracks the mouse.
+        _ => {
+            return if program {
+                Route::Program
+            } else {
+                Route::Nowhere
+            };
+        }
+    }
+    let route = if *grab == Grab::Program {
+        Route::Program
+    } else {
+        Route::Select
+    };
+    if event.action == MouseAction::Release {
+        *grab = Grab::None;
+    }
+    route
+}
+
+/// Applies a left-button event (already routed to selection) to the selection.
+fn select(terminal: &mut Terminal, event: &MouseEvent, geometry: MouseGeometry, started: Instant) {
+    match event.action {
+        MouseAction::Press => {
+            // Nanoseconds since the session started; wraps after centuries.
+            let now = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            terminal.select_press(geometry, event.x, event.y, now);
+        }
+        MouseAction::Motion => terminal.select_drag(geometry, event.x, event.y),
+        MouseAction::Release => terminal.select_release(geometry, event.x, event.y),
+    }
+}
+
+/// Writes a paste the way the program expects (see [`Session::paste`]).
+fn paste(
+    terminal: &mut Terminal,
+    writer: &Writer,
+    text: &str,
+    allow_unsafe: bool,
+    events: &Sender<Event>,
+) -> PasteOutcome {
+    if text.is_empty() {
+        return PasteOutcome::Empty;
+    }
+    let bracketed = terminal.dec_mode(2004);
+    // Inside a bracketed paste, line breaks are safe and the end marker can't be injected (the
+    // encoder strips ESC); outside one, each line break runs a command.
+    if !bracketed && !allow_unsafe && !paste_is_safe(text) {
+        return PasteOutcome::NeedsConfirmation;
+    }
+    // (When the kitty clipboard protocol comes, `ghostty_terminal_paste` replaces this: it adds
+    // paste events for mode 5522 and applies the same rules.)
+    match encode_paste(text, bracketed) {
+        Ok(bytes) if writer.send(&bytes, events) => PasteOutcome::Pasted,
+        _ => PasteOutcome::Failed,
+    }
+}
+
+/// Typing returns the view to the live screen, as in every terminal, and clears the selection
+/// (as in Ghostty).
 fn scroll_to_bottom(
     terminal: &mut Terminal,
     renderer: &mut Option<Renderer>,
     events: &Sender<Event>,
 ) {
     let bar = terminal.scrollbar();
-    if bar.offset + bar.len < bar.total {
+    let scrolled = bar.offset + bar.len < bar.total;
+    if scrolled {
         terminal.scroll_viewport(ScrollTo::Bottom);
+    }
+    let selected = terminal.has_selection();
+    if selected {
+        terminal.clear_selection();
+    }
+    if scrolled || selected {
         changed(renderer, terminal, events);
     }
 }
@@ -706,16 +902,24 @@ fn io_loop(
     mut renderer: Option<Renderer>,
     inbox: &Receiver<Message>,
     events: &Sender<Event>,
+    selected: &AtomicBool,
 ) {
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
+    let mut last_focus: Option<bool> = None;
+    // Where the left button's press went, so its drags and release follow it whatever Shift or
+    // the program's mouse mode do meanwhile.
+    let mut grab = Grab::None;
+    // The clock for telling double and triple clicks apart.
+    let started = Instant::now();
     let mut key_bytes = Vec::new();
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
     }
     loop {
+        selected.store(terminal.has_selection(), Ordering::Relaxed);
         // Normally wait for the next message; while a frame waits only for time (a render hold to
         // time out, a retry), wake up then.
         let deadline = renderer.as_ref().and_then(Renderer::deadline);
@@ -758,7 +962,7 @@ fn io_loop(
                 if !bytes.is_empty() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
-                writer.send(&bytes, events);
+                let _ = writer.send(&bytes, events);
             }
             Message::Key(event) => {
                 key_bytes.clear();
@@ -768,15 +972,53 @@ fn io_loop(
                 if !key_bytes.is_empty() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
-                writer.send(&key_bytes, events);
+                let _ = writer.send(&key_bytes, events);
             }
             Message::OptionAsAlt(option_as_alt) => keys.set_option_as_alt(option_as_alt),
-            Message::Mouse(event, geometry) => {
-                key_bytes.clear();
-                mouse.encode(&terminal, geometry, &event, &mut key_bytes);
-                writer.send_droppable(&key_bytes);
+            Message::Mouse(event, geometry) => match route_mouse(&terminal, &mut grab, &event) {
+                Route::Program => {
+                    // A click for the program ends any selection (so releasing it doesn't copy
+                    // an old one again).
+                    if event.action == MouseAction::Press && terminal.has_selection() {
+                        terminal.clear_selection();
+                        changed(&mut renderer, &mut terminal, events);
+                    }
+                    key_bytes.clear();
+                    mouse.encode(&terminal, geometry, &event, &mut key_bytes);
+                    writer.send_droppable(&key_bytes);
+                }
+                Route::Select => {
+                    select(&mut terminal, &event, geometry, started);
+                    changed(&mut renderer, &mut terminal, events);
+                }
+                Route::Nowhere => {}
+            },
+            Message::ResetMouse => {
+                mouse.reset_buttons();
+                terminal.select_reset();
+                grab = Grab::None;
             }
-            Message::ResetMouse => mouse.reset_buttons(),
+            Message::SelectionText(reply) => {
+                // The requester may have given up waiting; then the answer is simply dropped.
+                let _ = reply.send(terminal.selection_text().ok().flatten());
+            }
+            Message::Paste(text, allow_unsafe, reply) => {
+                let outcome = paste(&mut terminal, writer, &text, allow_unsafe, events);
+                if outcome == PasteOutcome::Pasted {
+                    scroll_to_bottom(&mut terminal, &mut renderer, events);
+                }
+                // The requester may have given up waiting; then the answer is simply dropped.
+                let _ = reply.send(outcome);
+            }
+            Message::Focus(focused) => {
+                // Programs that asked hear about changes only, not repeats.
+                if last_focus != Some(focused) {
+                    last_focus = Some(focused);
+                    if terminal.dec_mode(1004) {
+                        let _ = writer.send(&encode_focus(focused), events);
+                    }
+                }
+            }
             Message::Scroll(event, geometry) => {
                 key_bytes.clear();
                 let target = route_scroll(
@@ -1475,7 +1717,10 @@ mod key_tests {
 
     use conch_vt::{MouseAction, MouseButton, MouseEvent, MouseGeometry};
 
-    use super::ScrollEvent;
+    use std::fs::File;
+    use std::sync::mpsc;
+
+    use super::{PasteOutcome, ScrollEvent, WRITE_QUEUE_CHUNKS, Writer};
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1684,5 +1929,214 @@ mod key_tests {
             Ok(true),
             "the session stopped responding"
         );
+    }
+
+    /// A program that prints the hex of the first `n` bytes it reads, after `setup` (escape
+    /// sequences turning modes on).
+    fn hex_reader(setup: &str, n: u32) -> Command {
+        sh(&format!(
+            "printf '{setup}'; stty raw -echo; printf READY; \
+             dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+        ))
+    }
+
+    #[test]
+    fn a_paste_is_bracketed_for_programs_that_asked() {
+        let session = Session::spawn(hex_reader("\\033[?2004h", 15), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        // Line breaks are fine inside a bracketed paste: no confirmation needed.
+        let outcome = session.paste("a\nb".to_owned(), false).expect("paste");
+        assert_eq!(outcome, PasteOutcome::Pasted);
+        // ESC[200~ a \n b ESC[201~
+        let expected = "1b 5b 32 30 30 7e 61 0a 62 1b 5b 32 30 31 7e";
+        let screen = wait_for_screen(&session, expected);
+        assert!(screen.contains(expected), "{screen}");
+    }
+
+    #[test]
+    fn a_multi_line_paste_into_a_plain_program_needs_confirmation() {
+        let session = Session::spawn(
+            sh("printf READY; read line; echo \"got:[$line]\"; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        assert_eq!(
+            session
+                .paste("echo one\necho two".to_owned(), false)
+                .expect("paste"),
+            PasteOutcome::NeedsConfirmation,
+            "each line would run as a command"
+        );
+        assert_eq!(
+            session
+                .paste("echo one\necho two".to_owned(), true)
+                .expect("paste"),
+            PasteOutcome::Pasted
+        );
+        let screen = wait_for_screen(&session, "got:[echo one]");
+        assert!(screen.contains("got:[echo one]"), "{screen}");
+        assert_eq!(
+            session.paste(String::new(), false).expect("paste"),
+            PasteOutcome::Empty
+        );
+    }
+
+    #[test]
+    fn focus_changes_are_reported_to_programs_that_asked() {
+        let session = Session::spawn(hex_reader("\\033[?1004h", 3), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.set_focused(false).expect("focus");
+        let screen = wait_for_screen(&session, "1b 5b 4f");
+        assert!(screen.contains("1b 5b 4f"), "ESC [ O: {screen}");
+    }
+
+    #[test]
+    fn repeated_focus_changes_are_reported_once() {
+        let session = Session::spawn(hex_reader("\\033[?1004h", 6), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.set_focused(false).expect("focus");
+        session.set_focused(false).expect("focus");
+        session.set_focused(true).expect("focus");
+        // ESC [ O  then  ESC [ I, nothing for the repeat.
+        let screen = wait_for_screen(&session, "1b 5b 4f 1b 5b 49");
+        assert!(screen.contains("1b 5b 4f 1b 5b 49"), "{screen}");
+    }
+
+    #[test]
+    fn the_writer_reports_input_it_had_to_drop() {
+        // A pipe nobody reads: the writer thread blocks, then the queue fills.
+        let (_reader, pipe) = std::io::pipe().expect("pipe");
+        let file = File::from(std::os::fd::OwnedFd::from(pipe));
+        let (events, _received) = mpsc::channel();
+        let writer = Writer::spawn(file, events).expect("writer");
+        let chunk = vec![b'x'; 64 * 1024];
+        let accepted = (0..WRITE_QUEUE_CHUNKS * 2)
+            .take_while(|_| writer.send(&chunk, &mpsc::channel().0))
+            .count();
+        assert!(accepted < WRITE_QUEUE_CHUNKS * 2, "the queue never filled");
+        assert!(!writer.send(&chunk, &mpsc::channel().0), "still full");
+    }
+
+    fn left(action: MouseAction, x: f32, y: f32, mods: conch_vt::Mods) -> MouseEvent {
+        MouseEvent {
+            action,
+            button: Some(MouseButton::Left),
+            mods,
+            x,
+            y,
+        }
+    }
+
+    #[test]
+    fn dragging_selects_text_when_the_program_does_not_track_the_mouse() {
+        let session = Session::spawn(sh("printf 'hello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let none = conch_vt::Mods::NONE;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
+        // Typing clears it.
+        session.write_input(b"x".to_vec()).expect("input");
+        assert_eq!(session.selection_text().expect("text"), None);
+    }
+
+    #[test]
+    fn shift_selects_even_when_the_program_tracks_the_mouse() {
+        let session =
+            Session::spawn(sh("printf '\\033[?1000hhello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let none = conch_vt::Mods::NONE;
+        // Without Shift the program gets the clicks: nothing is selected.
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(session.selection_text().expect("text"), None);
+        let shift = conch_vt::Mods::SHIFT;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
+    }
+
+    #[test]
+    fn a_release_follows_the_press_whatever_shift_does_meanwhile() {
+        // Press without Shift goes to the program, so its release must too (even with Shift).
+        let session =
+            Session::spawn(hex_reader("\\033[?1000h\\033[?1006h", 18), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        let none = conch_vt::Mods::NONE;
+        let shift = conch_vt::Mods::SHIFT;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        // ESC [ < 0 ; 1 ; 1 M  then  ESC [ < 4 ; 1 ; 1 m (4 = Shift held on release).
+        let screen = wait_for_screen(&session, "6d");
+        assert!(
+            screen.contains("4d") && screen.contains("6d"),
+            "press and release: {screen}"
+        );
+        assert_eq!(session.selection_text().expect("text"), None);
+    }
+
+    #[test]
+    fn a_click_for_the_program_clears_an_old_selection() {
+        let session =
+            Session::spawn(sh("printf '\\033[?1000hhello world'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "hello world");
+        let shift = conch_vt::Mods::SHIFT;
+        let none = conch_vt::Mods::NONE;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Motion, 49.0, 10.0, shift), GEOMETRY)
+            .expect("mouse");
+        // Shift let go before the button: the selection still ends normally.
+        session
+            .send_mouse(left(MouseAction::Release, 49.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(
+            session.selection_text().expect("text").as_deref(),
+            Some("hello")
+        );
+        assert!(session.has_selection());
+        // A later plain click goes to the program; the old selection mustn't be copied again.
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        session
+            .send_mouse(left(MouseAction::Release, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        assert_eq!(session.selection_text().expect("text"), None);
+        assert!(!session.has_selection());
     }
 }

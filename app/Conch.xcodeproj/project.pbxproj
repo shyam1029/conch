@@ -8,18 +8,44 @@
 
 /* Begin PBXFileReference section */
 		C0C0A0000000000000000004 /* Conch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Conch.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		C0C0A0000000000000000011 /* ConchTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ConchTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		C0C0A000000000000000001C /* Exceptions for "Conch" folder in "ConchTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				SecureInput.swift,
+			);
+			target = C0C0A0000000000000000016 /* ConchTests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		C0C0A0000000000000000005 /* Conch */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				C0C0A000000000000000001C /* Exceptions for "Conch" folder in "ConchTests" target */,
+			);
 			path = Conch;
+			sourceTree = "<group>";
+		};
+		C0C0A0000000000000000012 /* ConchTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ConchTests;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		C0C0A0000000000000000009 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0C0A0000000000000000014 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -33,6 +59,7 @@
 			isa = PBXGroup;
 			children = (
 				C0C0A0000000000000000005 /* Conch */,
+				C0C0A0000000000000000012 /* ConchTests */,
 				C0C0A0000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -41,6 +68,7 @@
 			isa = PBXGroup;
 			children = (
 				C0C0A0000000000000000004 /* Conch.app */,
+				C0C0A0000000000000000011 /* ConchTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -69,6 +97,26 @@
 			productReference = C0C0A0000000000000000004 /* Conch.app */;
 			productType = "com.apple.product-type.application";
 		};
+		C0C0A0000000000000000016 /* ConchTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C0C0A0000000000000000019 /* Build configuration list for PBXNativeTarget "ConchTests" */;
+			buildPhases = (
+				C0C0A0000000000000000013 /* Sources */,
+				C0C0A0000000000000000014 /* Frameworks */,
+				C0C0A0000000000000000015 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C0C0A0000000000000000012 /* ConchTests */,
+			);
+			name = ConchTests;
+			productName = ConchTests;
+			productReference = C0C0A0000000000000000011 /* ConchTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -80,6 +128,9 @@
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					C0C0A0000000000000000006 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					C0C0A0000000000000000016 = {
 						CreatedOnToolsVersion = 27.0;
 					};
 				};
@@ -99,12 +150,20 @@
 			projectRoot = "";
 			targets = (
 				C0C0A0000000000000000006 /* Conch */,
+				C0C0A0000000000000000016 /* ConchTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
 		C0C0A000000000000000000A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0C0A0000000000000000015 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -137,6 +196,13 @@
 
 /* Begin PBXSourcesBuildPhase section */
 		C0C0A0000000000000000008 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0C0A0000000000000000013 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -194,7 +260,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.0;
+				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
@@ -232,7 +298,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 0.0.0;
+				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"$(SRCROOT)/../target/$(CONCH_RUST_PROFILE)/libconch_ffi.a",
@@ -249,6 +315,32 @@
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "ConchFFI/bridging-header.h";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		C0C0A000000000000000001A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		C0C0A000000000000000001B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.shyam1029.conch.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 6.0;
 			};
 			name = Release;
@@ -270,6 +362,15 @@
 			buildConfigurations = (
 				C0C0A000000000000000000F /* Debug */,
 				C0C0A0000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C0C0A0000000000000000019 /* Build configuration list for PBXNativeTarget "ConchTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0C0A000000000000000001A /* Debug */,
+				C0C0A000000000000000001B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

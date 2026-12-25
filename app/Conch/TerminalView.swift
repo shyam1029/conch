@@ -36,6 +36,8 @@ final class TerminalView: NSView {
     private var keysDown: Set<UInt16> = []
     /// This view's own tracking area (for mouse-moved events), replaced when it updates.
     private var mouseArea: NSTrackingArea?
+    /// Whether a paste confirmation sheet is up (only one at a time).
+    private var confirmingPaste = false
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -332,6 +334,84 @@ extension TerminalView {
     }
 }
 
+// MARK: - Copy and paste
+
+extension TerminalView: NSMenuItemValidation {
+    /// Edit > Paste (⌘V): pasted the way the program expects (marked as a paste if it asked,
+    /// without control characters). Several lines into a program that would run each one as a
+    /// command are pasted only after confirmation.
+    @objc func paste(_ sender: Any?) {
+        guard let surface, !confirmingPaste,
+            let text = NSPasteboard.general.string(forType: .string)
+        else { return }
+        switch surface.paste(text, false) {
+        case 1: confirmPaste(text)
+        case 3: NSSound.beep()  // the program isn't reading its input
+        default: break
+        }
+    }
+
+    /// Edit > Copy (⌘C): the selection to the pasteboard.
+    @objc func copy(_ sender: Any?) {
+        copySelection()
+    }
+
+    /// Puts the selected text on the general pasteboard; nothing happens without a selection.
+    func copySelection() {
+        // Asks for the text directly: `hasSelection()` can lag the mouse events just sent (a fast
+        // double click), while this request is queued behind them. It waits at most 500 ms.
+        guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
+        guard pasteboard.string(forType: .string) != text else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) {
+            return surface?.hasSelection() == true
+        }
+        if menuItem.action == #selector(paste(_:)) {
+            // Asks whether there's text without reading it (it may be large or provided lazily).
+            return surface != nil && !confirmingPaste
+                && NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
+        }
+        return true
+    }
+
+    private func confirmPaste(_ text: String) {
+        guard let window else { return }
+        var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        if lines.count > 1, lines.last?.isEmpty == true {
+            lines.removeLast()  // a final line break doesn't start another line
+        }
+        let preview = lines.prefix(3)
+            .map { $0.count > 80 ? $0.prefix(80) + "…" : $0 }
+            .joined(separator: "\n")
+        let alert = NSAlert()
+        alert.messageText =
+            lines.count == 1 ? "Paste text with a line break?" : "Paste \(lines.count) lines?"
+        alert.informativeText =
+            "The program here doesn't mark pasted text, so each line may run as a command.\n\n"
+            + preview + (lines.count > 3 ? "\n…" : "")
+        let pasteButton = alert.addButton(withTitle: "Paste")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        // Return cancels; pasting takes a deliberate click (or Space on the button).
+        pasteButton.keyEquivalent = ""
+        cancelButton.keyEquivalent = "\r"
+        confirmingPaste = true
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            confirmingPaste = false
+            guard response == .alertFirstButtonReturn, let surface else { return }
+            if surface.paste(text, true) == 3 {
+                NSSound.beep()
+            }
+        }
+    }
+}
+
 // MARK: - Mouse
 
 extension TerminalView {
@@ -401,6 +481,10 @@ extension TerminalView {
         let position = pixelPosition(of: event)
         surface.mouseEvent(
             action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
+        // Copy-on-select: whatever the left button selected goes to the pasteboard on release.
+        if action == 1, button == 1 {
+            copySelection()
+        }
     }
 
     /// The event's position in pixels from the view's top-left, as Rust measures.

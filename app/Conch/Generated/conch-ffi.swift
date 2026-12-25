@@ -104,6 +104,14 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
     }
 
+    public func selectionText() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func hasSelection() -> Bool {
+        __swift_bridge__$TerminalSurface$has_selection(ptr)
+    }
+
     public func framesPresented() -> UInt64 {
         __swift_bridge__$TerminalSurface$frames_presented(ptr)
     }
@@ -126,6 +134,10 @@ extension TerminalSurfaceRef {
 
     public func insertText<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
         __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
+        __swift_bridge__$TerminalSurface$paste(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), allow_unsafe)
     }
 
     public func setPreedit<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
