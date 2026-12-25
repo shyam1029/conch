@@ -1,8 +1,10 @@
 //! Conch's config file, `~/.config/conch/config.toml`: the options, their defaults, and messages
 //! (with line and column) for anything wrong in the file.
 //!
-//! The file is TOML. Each option that is missing or invalid keeps its default, so one mistake
-//! doesn't undo the rest; whether to apply a file that has errors is up to the caller.
+//! The file is TOML. Each option that is missing or has an invalid value keeps its default, so one
+//! invalid value doesn't undo the rest (a file that isn't valid TOML at all, such as one with an
+//! unquoted text value, gives all defaults). Whether to apply a file that has errors is up to the
+//! caller.
 //!
 //! ```
 //! let loaded = conch_config::Config::parse("font-size = 15\n");
@@ -128,9 +130,9 @@ impl Loaded {
 /// Something wrong (or suspicious) in the file, at a place in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// 1-based line.
+    /// 1-based line; 0 for a problem with the file as a whole.
     pub line: usize,
-    /// 1-based column, in characters.
+    /// 1-based column, in characters; 0 for a problem with the file as a whole.
     pub column: usize,
     /// How bad it is.
     pub severity: Severity,
@@ -144,7 +146,11 @@ impl fmt::Display for Diagnostic {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        write!(f, "{}:{}: {kind}: {}", self.line, self.column, self.message)
+        if self.line == 0 {
+            write!(f, "{kind}: {}", self.message)
+        } else {
+            write!(f, "{}:{}: {kind}: {}", self.line, self.column, self.message)
+        }
     }
 }
 
@@ -204,26 +210,35 @@ impl Config {
                 .get_key_value(name)
                 .and_then(|(key, _)| key.span())
                 .map_or(0, |span| span.start);
-            if !Self::KEYS.contains(&name) {
-                let (line, column) = line_column(text, key_start);
-                diagnostics.push(Diagnostic {
-                    line,
-                    column,
-                    severity: Severity::Warning,
-                    message: format!("unknown option `{name}` (ignored)"),
-                });
-                continue;
-            }
-            if let Err(problem) = config.set(name, item) {
-                let start = item.span().map_or(key_start, |span| span.start);
-                let (line, column) = line_column(text, start);
-                diagnostics.push(Diagnostic {
-                    line,
-                    column,
-                    severity: Severity::Error,
-                    message: format!("`{name}`: {problem}, found {}", describe(item)),
-                });
-            }
+            let (severity, start, message) = match config.set(name, item) {
+                Ok(true) => continue,
+                Ok(false) if item.is_table() || item.is_table_like() => (
+                    Severity::Warning,
+                    key_start,
+                    format!(
+                        "`{}` is a section, but Conch's options all go at the top level, \
+                         without [sections] (for example `font-size = 13`); ignored",
+                        name.escape_debug()
+                    ),
+                ),
+                Ok(false) => (
+                    Severity::Warning,
+                    key_start,
+                    format!("unknown option `{}` (ignored)", name.escape_debug()),
+                ),
+                Err(problem) => (
+                    Severity::Error,
+                    item.span().map_or(key_start, |span| span.start),
+                    format!("`{name}`: {problem}, found {}", describe(item)),
+                ),
+            };
+            let (line, column) = line_column(text, start);
+            diagnostics.push(Diagnostic {
+                line,
+                column,
+                severity,
+                message,
+            });
         }
         Loaded {
             config,
@@ -231,8 +246,9 @@ impl Config {
         }
     }
 
-    /// Sets one option from the file; the reason it's invalid otherwise.
-    fn set(&mut self, name: &str, item: &Item) -> Result<(), String> {
+    /// Sets one option from the file: `Ok(false)` if there's no such option, the reason if the
+    /// value is invalid.
+    fn set(&mut self, name: &str, item: &Item) -> Result<bool, String> {
         match name {
             "font-family" => text(item, "a font family name")?.clone_into(&mut self.font_family),
             "font-size" => self.font_size = number(item, 4.0, 200.0)?,
@@ -265,15 +281,18 @@ impl Config {
                 )?;
             }
             "confirm-paste" => self.confirm_paste = boolean(item)?,
-            _ => unreachable!("only names in Config::KEYS reach `set`"),
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// A non-empty string.
+/// A non-empty string without control characters.
 fn text<'a>(item: &'a Item, what: &str) -> Result<&'a str, String> {
     match item.as_str().map(str::trim) {
+        Some(value) if value.chars().any(char::is_control) => {
+            Err(format!("expected {what} without control characters"))
+        }
         Some(value) if !value.is_empty() => Ok(value),
         _ => Err(format!("expected {what} in quotes")),
     }
@@ -289,7 +308,8 @@ fn number(item: &Item, min: f64, max: f64) -> Result<f64, String> {
         _ => return Err(expected()),
     };
     if value.is_finite() && (min..=max).contains(&value) {
-        Ok(value)
+        // `+ 0.0` turns -0 into 0.
+        Ok(value + 0.0)
     } else {
         Err(expected())
     }
@@ -353,9 +373,10 @@ fn theme_pair_error() -> String {
 /// What a value is, for messages.
 fn describe(item: &Item) -> String {
     match item {
-        Item::Value(Value::String(s)) => format!("\"{}\"", s.value()),
+        // Debug formatting quotes strings and escapes line breaks, and shows `10.0` as such.
+        Item::Value(Value::String(s)) => format!("{:?}", s.value()),
         Item::Value(Value::Integer(n)) => n.value().to_string(),
-        Item::Value(Value::Float(n)) => n.value().to_string(),
+        Item::Value(Value::Float(n)) => format!("{:?}", n.value()),
         Item::Value(Value::Boolean(b)) => b.value().to_string(),
         Item::Value(Value::Datetime(_)) => "a date".to_owned(),
         Item::Value(Value::Array(_)) | Item::ArrayOfTables(_) => "a list".to_owned(),
@@ -367,6 +388,8 @@ fn describe(item: &Item) -> String {
 /// The 1-based line and column (in characters) of a byte offset.
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
     let before = text.get(..offset.min(text.len())).unwrap_or(text);
+    // A byte-order mark at the start isn't a column.
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
     (line, column)
@@ -392,33 +415,88 @@ pub fn config_path(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Opti
     Some(base.join("conch").join("config.toml"))
 }
 
-/// Reads the config file, or on first launch (no file yet) writes [`DEFAULT_FILE`] there and
-/// returns the defaults. An existing file is never rewritten.
+/// Reads the config file (for reloading: it never creates one). A missing file is an error of kind
+/// `NotFound`; errors name the file.
 ///
 /// # Errors
 ///
-/// If the file exists but can't be read (permissions, not UTF-8), or can't be created.
-pub fn load_or_create(path: &Path) -> io::Result<Loaded> {
+/// If the file is missing, can't be read (permissions, a folder, not UTF-8) or is a broken
+/// symbolic link.
+pub fn load(path: &Path) -> io::Result<Loaded> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Config::parse(&text)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            if let Some(folder) = path.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            // `create_new`: if another process created it meanwhile, leave theirs alone.
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(mut file) => file.write_all(DEFAULT_FILE.as_bytes())?,
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    return Ok(Config::parse(&fs::read_to_string(path)?));
-                }
-                Err(err) => return Err(err),
-            }
-            Ok(Config::parse(DEFAULT_FILE))
+        Err(err) => {
+            let message = if is_broken_link(path, &err) {
+                format!("{} is a broken symbolic link", path.display())
+            } else {
+                format!("{}: {err}", path.display())
+            };
+            Err(io::Error::new(err.kind(), message))
         }
-        Err(err) => Err(err),
     }
+}
+
+/// Reads the config file, or on first launch (no file yet) writes [`DEFAULT_FILE`] there and
+/// returns the defaults. An existing file is never rewritten. If the file can't be created (a
+/// read-only folder), the defaults come back with a warning.
+///
+/// # Errors
+///
+/// If the file exists but can't be read (see [`load`]).
+pub fn load_or_create(path: &Path) -> io::Result<Loaded> {
+    match load(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !is_link(path) => Ok(create(path)),
+        other => other,
+    }
+}
+
+/// Writes the default file; the defaults (with a warning if it couldn't be written).
+fn create(path: &Path) -> Loaded {
+    let mut loaded = Config::parse(DEFAULT_FILE);
+    let problem = match write_new(path) {
+        Ok(()) => return loaded,
+        // Something is there already: another process's new file counts; otherwise (a broken
+        // link in the way, say) say why there's no file.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => match load(path) {
+            Ok(theirs) => return theirs,
+            Err(err) => err.to_string(),
+        },
+        Err(err) => format!("{}: {err}", path.display()),
+    };
+    loaded.diagnostics.push(Diagnostic {
+        line: 0,
+        column: 0,
+        severity: Severity::Warning,
+        message: format!("couldn't create the config file ({problem}); using the defaults"),
+    });
+    loaded
+}
+
+/// Writes [`DEFAULT_FILE`] at `path` unless something is there already. It's written to a
+/// temporary file first and hard-linked into place, so a failed write never leaves a partial
+/// config behind and an existing file is never replaced.
+fn write_new(path: &Path) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".new-{}", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| file.write_all(DEFAULT_FILE.as_bytes()));
+    let linked = written.and_then(|()| fs::hard_link(&temporary, path));
+    let _ = fs::remove_file(&temporary);
+    linked
+}
+
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// A symbolic link whose target is missing reads as "not found".
+fn is_broken_link(path: &Path, err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound && is_link(path)
 }

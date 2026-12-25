@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use conch_config::{
-    Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt, Severity, Theme, config_path,
+    Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt, Severity, Theme, config_path, load,
     load_or_create,
 };
 
@@ -170,16 +170,29 @@ fn a_syntax_error_is_one_error_with_its_place_and_all_defaults() {
 }
 
 #[test]
-fn the_default_file_documents_every_option_and_parses_to_the_defaults() {
+fn the_default_file_documents_every_option_with_its_real_default() {
     let loaded = parse(DEFAULT_FILE);
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
-    assert_eq!(loaded.config, Config::default());
+    // Uncomment every documented option: the values shown must be the real defaults.
+    let mut uncommented = String::new();
+    for line in DEFAULT_FILE.lines() {
+        let option = Config::KEYS
+            .iter()
+            .any(|key| line.starts_with(&format!("# {key} = ")));
+        uncommented.push_str(if option { &line[2..] } else { line });
+        uncommented.push('\n');
+    }
     for key in Config::KEYS {
         assert!(
-            DEFAULT_FILE.contains(&format!("# {key} = ")),
+            uncommented
+                .lines()
+                .any(|l| l.starts_with(&format!("{key} = "))),
             "{key} isn't documented"
         );
     }
+    let loaded = parse(&uncommented);
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config, Config::default());
 }
 
 #[test]
@@ -221,4 +234,125 @@ fn first_launch_writes_the_commented_defaults_and_later_launches_read_the_file()
         "font-size = 18\n",
         "an existing file is never rewritten"
     );
+}
+
+#[test]
+fn options_under_a_section_are_explained() {
+    for text in ["[font]\nfont-size = 20\n", "font.size = 20\n"] {
+        let loaded = parse(text);
+        assert_eq!(
+            loaded.diagnostics.len(),
+            1,
+            "{text}: {:?}",
+            loaded.diagnostics
+        );
+        let message = &loaded.diagnostics[0].message;
+        assert!(message.contains("top level"), "{text}: {message}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_doesnt_shift_columns() {
+    let loaded = parse("\u{feff}font-size = \"x\"\n");
+    assert_eq!(
+        (loaded.diagnostics[0].line, loaded.diagnostics[0].column),
+        (1, 13)
+    );
+}
+
+#[test]
+fn messages_show_values_exactly() {
+    let loaded = parse("scrollback-lines = 10.0");
+    assert!(
+        loaded.diagnostics[0].message.ends_with("found 10.0"),
+        "{}",
+        loaded.diagnostics[0]
+    );
+    let loaded = parse("font-size = \"a\\nb\"");
+    let shown = loaded.diagnostics[0].to_string();
+    assert!(!shown.contains('\n') && shown.contains("\\n"), "{shown}");
+    assert!(shown.starts_with("1:13: error: `font-size`"), "{shown}");
+}
+
+#[test]
+fn control_characters_are_rejected_in_names() {
+    assert!(parse("font-family = \"Menlo\\u0000\"").has_errors());
+    assert!(parse("theme = \"Dra\\ncula\"").has_errors());
+}
+
+#[test]
+fn range_limits_are_inclusive() {
+    for text in [
+        "font-size = 4",
+        "font-size = 200",
+        "scrollback-lines = 0",
+        "window-columns = 10",
+        "window-rows = 1000",
+        "window-padding = 0",
+    ] {
+        assert!(!parse(text).has_errors(), "{text}");
+    }
+    assert!(parse("window-rows = 1001").has_errors());
+    let loaded = parse("window-padding = -0.0");
+    assert!(
+        loaded.config.window_padding.is_sign_positive(),
+        "-0 is stored as 0"
+    );
+}
+
+#[test]
+fn reloading_never_creates_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let err = load(&path).expect_err("missing");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    assert!(!path.exists(), "load must not write the default file");
+    std::fs::write(&path, "font-size = 16\n").expect("write");
+    assert!((load(&path).expect("load").config.font_size - 16.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn a_folder_that_cant_be_written_gives_the_defaults_and_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).expect("mkdir");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let loaded = load_or_create(&locked.join("config.toml")).expect("defaults, not an error");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    assert_eq!(loaded.config, Config::default());
+    assert_eq!(loaded.diagnostics.len(), 1, "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.diagnostics[0].severity, Severity::Warning);
+    assert!(!loaded.has_errors());
+}
+
+#[test]
+fn read_errors_name_the_file_and_broken_links_are_explained() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("a-folder");
+    std::fs::create_dir(&folder).expect("mkdir");
+    let err = load_or_create(&folder).expect_err("a folder isn't a file");
+    assert!(err.to_string().contains("a-folder"), "{err}");
+
+    let link = dir.path().join("config.toml");
+    std::os::unix::fs::symlink(dir.path().join("missing.toml"), &link).expect("symlink");
+    let err = load_or_create(&link).expect_err("broken link");
+    assert!(err.to_string().contains("broken symbolic link"), "{err}");
+
+    let target = dir.path().join("real.toml");
+    std::fs::write(&target, "font-size = 20\n").expect("write");
+    let good = dir.path().join("good-link.toml");
+    std::os::unix::fs::symlink(&target, &good).expect("symlink");
+    assert!((load_or_create(&good).expect("load").config.font_size - 20.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn a_broken_link_as_the_folder_gives_the_defaults_with_a_warning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("conch");
+    std::os::unix::fs::symlink(dir.path().join("missing-folder"), &folder).expect("symlink");
+    let loaded = load_or_create(&folder.join("config.toml")).expect("defaults");
+    assert_eq!(loaded.config, Config::default());
+    assert_eq!(loaded.diagnostics.len(), 1, "say why the file isn't there");
+    assert_eq!(loaded.diagnostics[0].severity, Severity::Warning);
 }

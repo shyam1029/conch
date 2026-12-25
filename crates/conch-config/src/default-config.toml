@@ -2,7 +2,7 @@
 #
 # Every option is listed below with its default value, commented out. To change one, remove the
 # "# " in front of it and edit the value. Lines starting with "#" are comments.
-# Conch reads this file at launch.
+# Conch reads this file when it starts.
 
 # --- Font ---
 
