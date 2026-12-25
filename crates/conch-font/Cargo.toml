@@ -1,0 +1,15 @@
+[package]
+name = "conch-font"
+description = "Fonts for Conch: the CoreText font set and terminal cell metrics."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+objc2-core-foundation = "0.3.2"
+objc2-core-text = "0.3.2"
