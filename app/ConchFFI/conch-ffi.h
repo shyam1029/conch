@@ -38,6 +38,7 @@ void* __swift_bridge__$config_reload(void);
 void* __swift_bridge__$config_path(void);
 bool __swift_bridge__$config_copy_on_select(void);
 bool __swift_bridge__$config_confirm_paste(void);
+bool __swift_bridge__$config_create_if_missing(void);
 void* __swift_bridge__$TerminalSurface$new(uintptr_t layer_ptr, uint32_t width_px, uint32_t height_px, double scale);
 void* __swift_bridge__$TerminalSurface$start_error(void* self);
 void __swift_bridge__$TerminalSurface$resize(void* self, uint32_t width_px, uint32_t height_px, double scale);

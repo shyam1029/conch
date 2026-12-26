@@ -34,7 +34,7 @@ struct ConchApp: App {
             CommandGroup(after: .appSettings) {
                 Button("Open Config File") { AppConfig.shared.openFile() }
                     .keyboardShortcut(",", modifiers: .command)
-                Button("Reload Config") { AppConfig.shared.reload() }
+                Button("Reload Config") { AppConfig.shared.reload(userInitiated: true) }
                     .keyboardShortcut(",", modifiers: [.command, .shift])
                 Divider()
                 SecureKeyboardEntryToggle(controller: appDelegate.secureInput)

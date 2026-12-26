@@ -13,6 +13,8 @@ final class AppConfig {
     private var launchReport: ConfigReport?
     /// The problems last shown, so saving a file with the same mistake doesn't alert again.
     private var lastShown = ""
+    /// The config alert on screen, if any (only one at a time).
+    private var alert: NSAlert?
 
     /// Before any terminal starts: terminals read the config when they start.
     func loadAtLaunch() {
@@ -22,128 +24,205 @@ final class AppConfig {
         }
     }
 
-    /// Once the app is running: shows launch problems and starts watching the file.
+    /// Once the app is running: starts watching the file, then shows any launch problems (after
+    /// launch finishes, so they never hold it up).
     func start() {
+        let path = configPath().toString()
+        if !path.isEmpty {
+            watcher = ConfigWatcher(path: path) { [weak self] in
+                self?.reload()
+            }
+            log("watching config")
+        }
         if let report = launchReport {
             launchReport = nil
-            show(report)
-        }
-        let path = configPath().toString()
-        guard !path.isEmpty else { return }
-        watcher = ConfigWatcher(path: path) { [weak self] in
-            self?.reload()
+            DispatchQueue.main.async { [weak self] in
+                self?.show(report, always: true)
+            }
         }
     }
 
-    /// The file changed, or Conch > Reload Config was chosen. A file with errors keeps the
-    /// previous settings (and says so).
-    func reload() {
+    /// The file changed, or (`userInitiated`) Conch > Reload Config was chosen. A file with errors
+    /// keeps the previous settings, and says so.
+    func reload(userInitiated: Bool = false) {
         let report = configReload()
         if report.applied() {
             TerminalViews.shared.applyConfig()
         }
-        // For scripts/smoke-test-app.sh (unbuffered, so it's there even if the app stops).
-        let line = "Conch: config reloaded (\(report.applied() ? "applied" : "kept previous"))\n"
-        FileHandle.standardOutput.write(Data(line.utf8))
+        log("config reloaded (\(report.applied() ? "applied" : "kept previous"))")
         if report.messages().toString().isEmpty {
             lastShown = ""
+            dismissAlert()
         } else {
-            show(report)
+            // Asked for explicitly: show the problems even if they're the ones shown before.
+            show(report, always: userInitiated)
         }
     }
 
-    /// Conch > Open Config File (⌘,).
+    /// Conch > Open Config File (⌘,). Recreates the file (with the commented defaults) if it
+    /// was deleted.
     func openFile() {
         let path = configPath().toString()
-        guard !path.isEmpty else { return }
+        guard !path.isEmpty, configCreateIfMissing() else {
+            fail("Conch couldn't find or create its config file.", detail: path)
+            return
+        }
         let url = URL(fileURLWithPath: path)
         // Many Macs have no app for .toml files; TextEdit can always open it.
-        if NSWorkspace.shared.urlForApplication(toOpen: url) != nil {
-            NSWorkspace.shared.open(url)
-        } else {
-            let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
-            NSWorkspace.shared.open(
-                [url], withApplicationAt: textEdit, configuration: NSWorkspace.OpenConfiguration())
+        let app =
+            NSWorkspace.shared.urlForApplication(toOpen: url)
+            ?? URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: .init()) {
+            [weak self] _, error in
+            guard let error else { return }
+            let detail = "\(path)\n\n\(error.localizedDescription)"
+            DispatchQueue.main.async {
+                self?.fail("Conch couldn't open its config file.", detail: detail)
+            }
         }
     }
 
-    private func show(_ report: ConfigReport) {
+    private func show(_ report: ConfigReport, always: Bool) {
         let messages = report.messages().toString()
-        guard messages != lastShown else { return }
+        guard always || messages != lastShown else { return }
         lastShown = messages
         let alert = NSAlert()
         alert.alertStyle = report.hasErrors() ? .warning : .informational
         if !report.applied() {
-            alert.messageText = "The config file has errors. The previous settings stay until it's fixed."
+            alert.messageText =
+                "The config file has errors. The previous settings stay until it's fixed."
         } else if report.hasErrors() {
-            alert.messageText = "Some settings in the config file are invalid and were left at their defaults."
+            alert.messageText =
+                "Some settings in the config file are invalid and were left at their defaults."
         } else {
             alert.messageText = "The config file has warnings."
         }
-        alert.informativeText = "\(report.path().toString())\n\n\(messages)"
+        let path = report.path().toString()
+        alert.informativeText = path.isEmpty ? messages : "\(path)\n\n\(messages)"
         alert.addButton(withTitle: "OK")
         alert.addButton(withTitle: "Open Config File")
-        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+        present(alert) { [weak self] response in
             if response == .alertSecondButtonReturn {
                 self?.openFile()
             }
         }
-        if let window = NSApp.keyWindow ?? NSApp.windows.first(where: \.isVisible) {
-            alert.beginSheetModal(for: window, completionHandler: finish)
-        } else {
-            finish(alert.runModal())
+    }
+
+    private func fail(_ message: String, detail: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = message
+        alert.informativeText = detail
+        present(alert) { _ in }
+    }
+
+    /// Shows `alert` as a sheet on a terminal window (replacing an earlier config alert), or as a
+    /// dialog when there's no window.
+    private func present(
+        _ alert: NSAlert, then finish: @escaping (NSApplication.ModalResponse) -> Void
+    ) {
+        dismissAlert()
+        self.alert = alert
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            if self?.alert === alert {
+                self?.alert = nil
+            }
+            finish(response)
         }
+        if let window = terminalWindow() {
+            alert.beginSheetModal(for: window, completionHandler: done)
+        } else {
+            done(alert.runModal())
+        }
+    }
+
+    /// Closes the config alert on screen (the file was fixed, or a newer alert replaces it).
+    private func dismissAlert() {
+        guard let alert else { return }
+        self.alert = nil
+        alert.window.sheetParent?.endSheet(alert.window, returnCode: .cancel)
+    }
+
+    /// A window to attach a sheet to: a terminal window, not a sheet or panel (minimized, or
+    /// with the app hidden, is fine: the sheet waits there instead of blocking as a dialog).
+    private func terminalWindow() -> NSWindow? {
+        let candidates = NSApp.windows.filter {
+            $0.sheetParent == nil && !($0 is NSPanel) && $0.canBecomeMain
+                && ($0.isVisible || $0.isMiniaturized || NSApp.isHidden)
+        }
+        if let main = NSApp.mainWindow, candidates.contains(main) {
+            return main
+        }
+        return candidates.first
+    }
+
+    /// One line on stdout for scripts/smoke-test-app.sh (unbuffered: it's there even if the app
+    /// stops right after).
+    private func log(_ event: String) {
+        FileHandle.standardOutput.write(Data("Conch: \(event)\n".utf8))
     }
 }
 
-/// Calls back (once, shortly after the last event) when the config file changes. Watches both
-/// the file and its folder: editors often save by writing a new file and renaming it over the old
-/// one, which the folder sees; the file watch catches in-place writes.
+/// Calls back when the config file changes, by checking twice a second whether the file (found
+/// through symbolic links) has a different identity, size or modification time. Unlike watching
+/// file descriptors, this keeps working however the file is replaced: an editor's rename-style
+/// save, a symlinked file whose target is swapped, the folder deleted and recreated, or a folder
+/// that didn't exist at first. It acts once the file has stopped changing (editors write in
+/// several steps).
 @MainActor
 final class ConfigWatcher {
+    /// What identifies a version of the file; `nil` while there's no file.
+    private struct Signature: Equatable {
+        let device: Int32
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+    }
+
     private let path: String
     private let onChange: @MainActor () -> Void
-    private var folderSource: DispatchSourceFileSystemObject?
-    private var fileSource: DispatchSourceFileSystemObject?
-    private var pending: DispatchWorkItem?
+    private var timer: Timer?
+    private var current: Signature?
+    /// A new signature seen on the last check, applied once it's unchanged on the next.
+    private var settling: Signature??
 
     init(path: String, onChange: @escaping @MainActor () -> Void) {
         self.path = path
         self.onChange = onChange
-        let folder = (path as NSString).deletingLastPathComponent
-        folderSource = watch(folder, events: [.write, .rename, .delete])
-        watchFile()
-    }
-
-    private func watch(_ path: String, events: DispatchSource.FileSystemEvent)
-        -> DispatchSourceFileSystemObject?
-    {
-        let descriptor = open(path, O_EVTONLY)
-        guard descriptor >= 0 else { return nil }
-        let source = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: descriptor, eventMask: events, queue: .main)
-        source.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.changed() }
+        current = Self.signature(of: path)
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.check() }
         }
-        source.setCancelHandler { close(descriptor) }
-        source.resume()
-        return source
+        // Checks with some slack (fewer wake-ups) and keeps checking while an alert is up.
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
-    /// (Re)watches the file itself: after a rename-style save it's a new file.
-    private func watchFile() {
-        fileSource?.cancel()
-        fileSource = watch(path, events: [.write, .extend, .delete, .rename])
-    }
-
-    private func changed() {
-        watchFile()
-        // Editors write in several steps; act once they're done.
-        pending?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            MainActor.assumeIsolated { self?.onChange() }
+    private func check() {
+        let now = Self.signature(of: path)
+        guard now != current else {
+            settling = nil
+            return
         }
-        pending = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        if settling == .some(now) {
+            current = now
+            settling = nil
+            onChange()
+        } else {
+            settling = .some(now)
+        }
+    }
+
+    private static func signature(of path: String) -> Signature? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return Signature(
+            device: info.st_dev,
+            inode: info.st_ino,
+            size: info.st_size,
+            modifiedSeconds: info.st_mtimespec.tv_sec,
+            modifiedNanoseconds: info.st_mtimespec.tv_nsec)
     }
 }

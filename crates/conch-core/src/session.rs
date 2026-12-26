@@ -934,6 +934,8 @@ fn io_loop(
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
     let mut last_focus: Option<bool> = None;
+    // The config settings applied so far (see `Message::Configure`).
+    let mut applied: Option<TerminalSettings> = None;
     // Where the left button's press went, so its drags and release follow it whatever Shift or
     // the program's mouse mode do meanwhile.
     let mut grab = Grab::None;
@@ -1024,11 +1026,20 @@ fn io_loop(
                 grab = Grab::None;
             }
             Message::Configure(settings) => {
-                terminal.set_scrollback_lines(settings.scrollback_lines);
-                terminal.set_default_cursor(settings.cursor_style, settings.cursor_blink);
+                // Only what changed: re-applying the default cursor would undo a program's
+                // cursor-blink choice, and re-applying scrollback is pointless.
+                let before = applied.replace(settings);
+                if before.is_none_or(|b| b.scrollback_lines != settings.scrollback_lines) {
+                    terminal.set_scrollback_lines(settings.scrollback_lines);
+                    // A lower limit drops history at once: a scrolled-up view must redraw.
+                    changed(&mut renderer, &mut terminal, events);
+                }
+                let cursor = (settings.cursor_style, settings.cursor_blink);
+                if before.is_none_or(|b| (b.cursor_style, b.cursor_blink) != cursor) {
+                    terminal.set_default_cursor(settings.cursor_style, settings.cursor_blink);
+                    changed(&mut renderer, &mut terminal, events);
+                }
                 keys.set_option_as_alt(settings.option_as_alt);
-                // The cursor may look different now.
-                changed(&mut renderer, &mut terminal, events);
             }
             Message::SelectionText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.

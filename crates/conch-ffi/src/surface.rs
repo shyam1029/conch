@@ -411,6 +411,7 @@ impl TerminalSurface {
     /// Applies the current config's terminal settings (after the config file was reloaded).
     pub fn apply_config(&self) {
         if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
             let _ = running
                 .session
                 .configure(crate::config::terminal_settings());
@@ -503,6 +504,7 @@ fn start(
         Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
             .map_err(|err| format!("can't start the shell: {err}"))?;
     // The config's terminal settings (scrollback, default cursor, Option-as-Alt) from the start.
+    // Fails only if the session has already stopped.
     let _ = session.configure(crate::config::terminal_settings());
     stats.scale.store(scale.to_bits(), Ordering::Relaxed);
     let resizer = session.resizer();

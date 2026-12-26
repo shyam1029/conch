@@ -35,22 +35,31 @@ for _ in $(seq 1 300); do
     sleep 0.1
 done
 
-# Saving the config reloads it (a valid change is applied).
-if [[ -f "${CONFIG}" ]]; then
-    sleep 1
-    printf 'scrollback-lines = 5000\n' >>"${CONFIG}"
+# Saving the config reloads it (a valid change is applied), both for a write in place and for
+# an editor-style save (a new file renamed over the old one).
+reloads() { grep -c '^Conch: config reloaded (applied)$' "${OUT}" || true; }
+wait_for_reloads() {
     for _ in $(seq 1 50); do
-        grep -q 'config reloaded' "${OUT}" && break
+        [[ "$(reloads)" -ge "$1" ]] && return 0
         sleep 0.1
     done
+}
+for _ in $(seq 1 50); do
+    grep -q '^Conch: watching config$' "${OUT}" && break
+    sleep 0.1
+done
+if [[ -f "${CONFIG}" ]]; then
+    printf 'scrollback-lines = 5000\n' >>"${CONFIG}"
+    wait_for_reloads 1
+    printf 'scrollback-lines = 6000\n' >"${CONFIG}.new" && mv "${CONFIG}.new" "${CONFIG}"
+    wait_for_reloads 2
 fi
 kill "${PID}" 2>/dev/null || true
 wait "${PID}" 2>/dev/null || true
 
 version="$(grep -E '^Conch [0-9.]+ \(libghostty-vt [0-9.]+\)$' "${OUT}" || true)"
 frame="$(grep -E '^Conch: first frame presented \([0-9]+x[0-9]+\)$' "${OUT}" || true)"
-reloaded="$(grep -E '^Conch: config reloaded \(applied\)$' "${OUT}" || true)"
-if [[ -n "${version}" && -n "${frame}" && -f "${CONFIG}" && -n "${reloaded}" ]]; then
+if [[ -n "${version}" && -n "${frame}" && -f "${CONFIG}" && "$(reloads)" -ge 2 ]]; then
     echo "smoke test passed: ${version}; ${frame#Conch: }; config created and reloaded"
 else
     echo "smoke test failed; app output:" >&2

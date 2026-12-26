@@ -39,6 +39,9 @@ pub enum ScrollTo {
     Delta(isize),
 }
 
+/// The most memory one terminal's scrollback may use (256 MiB), however many lines are asked for.
+pub const SCROLLBACK_MAX_BYTES: usize = 256 * 1024 * 1024;
+
 /// The viewport's place in the scrollable area (scrollback plus screen), in rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Scrollbar {
@@ -313,11 +316,12 @@ impl Terminal {
 
     /// Keeps about `lines` lines of scrollback (libghostty-vt keeps whole pages, so usually a few
     /// dozen more); 0 keeps none. Lowering it drops the oldest history at once. The byte limit
-    /// (10,000 bytes, about one page, by default) is lifted so the line count is what counts.
+    /// (10,000 bytes, about one page, by default) is raised to [`SCROLLBACK_MAX_BYTES`], so the
+    /// line count is what counts in practice while memory stays bounded.
     pub fn set_scrollback_lines(&mut self, lines: u32) {
         // Lines are pruned a page at a time, so a line limit of 0 still keeps a page; a byte
         // limit of 0 is what turns history off.
-        let bytes = if lines == 0 { 0 } else { usize::MAX };
+        let bytes = if lines == 0 { 0 } else { SCROLLBACK_MAX_BYTES };
         let lines = usize::try_from(lines).unwrap_or(usize::MAX);
         // SAFETY: both options take a `size_t *` (terminal.h), and each points to a live
         // `usize` for the call; the library copies the value. `&mut self` makes this the only

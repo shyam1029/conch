@@ -62,6 +62,8 @@ mod ffi {
         fn config_copy_on_select() -> bool;
         #[swift_bridge(swift_name = "configConfirmPaste")]
         fn config_confirm_paste() -> bool;
+        #[swift_bridge(swift_name = "configCreateIfMissing")]
+        fn config_create_if_missing() -> bool;
     }
 
     extern "Rust" {
@@ -159,7 +161,14 @@ fn config_reload() -> ConfigReport {
 
 /// The report when there's no home folder to find the config in.
 fn no_home() -> ConfigReport {
-    config::load_at_launch_from(std::path::Path::new(""))
+    config::no_home()
+}
+
+/// Writes the commented default config file if there's none; whether it exists now.
+/// Swift: `configCreateIfMissing()`.
+fn config_create_if_missing() -> bool {
+    config::default_path()
+        .is_some_and(|path| config::create_if_missing(&path).is_ok() && path.exists())
 }
 
 /// The config file's path (empty without a home folder). Swift: `configPath()`.

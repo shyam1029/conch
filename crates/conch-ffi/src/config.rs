@@ -88,17 +88,46 @@ pub fn load_at_launch_from(path: &Path) -> ConfigReport {
 /// After the file changed: applies it only if it has no errors (warnings are fine); otherwise,
 /// or if the file is missing or unreadable, the previous settings stay. Never creates the file.
 pub fn reload_from(path: &Path) -> ConfigReport {
-    match load(path) {
-        Ok(loaded) => {
-            let applied = !loaded.has_errors();
-            let report = report(path, &loaded, applied);
-            if applied {
-                store(loaded.config);
-            }
-            report
-        }
-        Err(err) => ConfigReport::problem(path, format!("error: {err}"), false),
+    // Read once, so the emptiness check and the settings come from the same version of the file.
+    let Ok(text) = std::fs::read_to_string(path) else {
+        // `load` fails the same way and words the error (naming the file, broken links).
+        let message = load(path).err().map_or_else(
+            || "error: the file couldn't be read".to_owned(),
+            |err| format!("error: {err}"),
+        );
+        return ConfigReport::problem(path, message, false);
+    };
+    // Caught half-way through a save, an empty file would reset every setting.
+    if text.trim().is_empty() {
+        return ConfigReport::problem(path, "error: the file is empty".to_owned(), false);
     }
+    let loaded = Config::parse(&text);
+    let applied = !loaded.has_errors();
+    let report = report(path, &loaded, applied);
+    if applied {
+        store(loaded.config);
+    }
+    report
+}
+
+/// The report when there's no home folder to find the config in. Nothing is read, written or
+/// changed (the config in effect stays; before the first load that's the defaults).
+pub fn no_home() -> ConfigReport {
+    ConfigReport::problem(
+        Path::new(""),
+        "error: there's no home folder ($HOME) to find the config file in".to_owned(),
+        false,
+    )
+}
+
+/// Writes the commented default file if there's none (for Open Config File after the file was
+/// deleted). The config in effect doesn't change.
+///
+/// # Errors
+///
+/// If the file can't be created or an existing one can't be read.
+pub fn create_if_missing(path: &Path) -> std::io::Result<()> {
+    load_or_create(path).map(|_| ())
 }
 
 fn report(path: &Path, loaded: &Loaded, applied: bool) -> ConfigReport {

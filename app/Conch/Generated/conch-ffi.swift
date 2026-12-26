@@ -19,6 +19,9 @@ public func configCopyOnSelect() -> Bool {
 public func configConfirmPaste() -> Bool {
     __swift_bridge__$config_confirm_paste()
 }
+public func configCreateIfMissing() -> Bool {
+    __swift_bridge__$config_create_if_missing()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
