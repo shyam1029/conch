@@ -191,3 +191,23 @@ fn a_font_that_isnt_installed_is_a_warning() {
     write(&path, "font-family = \"Menlo\"\n");
     assert_eq!(config::reload_from(&path).messages(), "");
 }
+
+#[test]
+fn a_rejected_file_doesnt_warn_about_its_font() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "font-family = \"Menlo\"\n");
+    config::load_at_launch_from(&path);
+    write(
+        &path,
+        "font-family = \"No Such Font Xyzzy\"\nfont-size = \"big\"\n",
+    );
+    let report = config::reload_from(&path);
+    assert!(!report.applied());
+    assert!(
+        !report.messages().contains("No Such Font"),
+        "{}",
+        report.messages()
+    );
+}

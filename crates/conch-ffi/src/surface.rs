@@ -33,6 +33,8 @@ struct FontSpec {
 
 /// Text sizes a terminal can be set to (⌘+ / ⌘−), in points; the config allows the same range.
 const FONT_POINTS_RANGE: std::ops::RangeInclusive<f64> = 4.0..=200.0;
+/// Sizes closer than this (in points) count as the same.
+const SAME_SIZE: f64 = 1e-6;
 
 /// The font, size and padding from the config in effect.
 fn configured_font() -> (FontSpec, f64) {
@@ -452,24 +454,25 @@ impl TerminalSurface {
     }
 
     /// Makes the text `steps` points bigger (or smaller, if negative) in this terminal only. The
-    /// size stays until [`reset_font_size`](Self::reset_font_size), even across config reloads.
+    /// size stays until [`reset_font_size`](Self::reset_font_size), even across config reloads;
+    /// stepping back to the config's size follows the config again. At the smallest or largest
+    /// size, a further step does nothing.
     pub fn adjust_font_size(&mut self, steps: i32) {
         let Ok(running) = &mut self.running else {
             return;
         };
-        let current = running
-            .font
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .points;
-        let points = (current + f64::from(steps))
-            .clamp(*FONT_POINTS_RANGE.start(), *FONT_POINTS_RANGE.end());
-        running.size_override = Some(points);
         let mut font = running
             .font
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let points = (font.points + f64::from(steps))
+            .clamp(*FONT_POINTS_RANGE.start(), *FONT_POINTS_RANGE.end());
+        if (points - font.points).abs() < SAME_SIZE {
+            return;
+        }
+        let configured = configured_font().0.points;
+        running.size_override = ((points - configured).abs() >= SAME_SIZE).then_some(points);
         font.points = points;
         let padding_pt = running.padding_pt;
         Self::set_font(running, &self.stats, font, padding_pt);

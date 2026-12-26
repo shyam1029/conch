@@ -23,7 +23,7 @@ final class TerminalView: NSView {
         surface?.applyConfig()
     }
 
-    /// View > Make Text Bigger (⌘=): this terminal only, until Make Text Normal Size.
+    /// View > Make Text Bigger (⌘+, or ⌘=): this terminal only, until Make Text Normal Size.
     @objc func makeTextBigger(_ sender: Any?) {
         surface?.adjustFontSize(1)
     }
@@ -321,6 +321,13 @@ extension TerminalView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.control) && !flags.contains(.command) {
             keyDown(with: event)
+            return true
+        }
+        // ⌘= (⌘+ without Shift on many layouts) makes text bigger too; the menu item is ⌘+.
+        if flags.intersection([.command, .shift, .option, .control]) == .command,
+            event.charactersIgnoringModifiers == "="
+        {
+            makeTextBigger(nil)
             return true
         }
         return super.performKeyEquivalent(with: event)

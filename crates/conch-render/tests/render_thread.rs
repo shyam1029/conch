@@ -70,6 +70,8 @@ struct Harness {
     returned: Receiver<RenderState>,
     grid_sizes: Receiver<(GridSize, CellMetrics)>,
     font_scales: Arc<Mutex<Vec<f64>>>,
+    /// The cell size the font factory builds (tests change it to simulate a font change).
+    font_cell: Arc<Mutex<CellMetrics>>,
 }
 
 fn harness(blink: Duration) -> Harness {
@@ -78,6 +80,8 @@ fn harness(blink: Duration) -> Harness {
     let (grid_tx, grid_sizes) = mpsc::channel();
     let font_scales = Arc::new(Mutex::new(Vec::new()));
     let scales = Arc::clone(&font_scales);
+    let font_cell = Arc::new(Mutex::new(CELL));
+    let factory_cell = Arc::clone(&font_cell);
     let (sender, receiver) = render_channel();
     let thread = RenderThread::spawn(
         receiver,
@@ -86,7 +90,8 @@ fn harness(blink: Duration) -> Harness {
             surface: RecordingSurface(Arc::clone(&recording)),
             fonts: Box::new(move |scale| {
                 scales.lock().expect("lock").push(scale);
-                (SyntheticSource::new(CELL), CELL)
+                let cell = *factory_cell.lock().expect("lock");
+                (SyntheticSource::new(cell), cell)
             }),
             give_back: Box::new(move |state| {
                 let _ = returned_tx.send(state);
@@ -106,6 +111,7 @@ fn harness(blink: Duration) -> Harness {
         returned,
         grid_sizes,
         font_scales,
+        font_cell,
     }
 }
 
@@ -217,6 +223,35 @@ fn a_font_change_rebuilds_the_fonts_and_reports_the_new_grid() {
         .recv_timeout(Duration::from_secs(5))
         .expect("new grid");
     assert_eq!(grid, conch_render::grid_for(800, 480, 2.0, 10.0, &CELL));
+}
+
+#[test]
+fn a_font_change_with_new_cell_metrics_reports_them() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 800,
+        height: 480,
+        scale: 2.0,
+    });
+    h.thread.flush();
+    let _ = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first grid");
+    let bigger = CellMetrics {
+        width: CELL.width * 2,
+        height: CELL.height * 2,
+        ..CELL
+    };
+    *h.font_cell.lock().expect("lock") = bigger;
+    h.sender.send(RenderMsg::Refont { padding_pt: 0.0 });
+    h.thread.flush();
+    let (grid, cell) = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("new grid");
+    assert_eq!(cell, bigger, "the new font's cells are used");
+    assert_eq!(grid, conch_render::grid_for(800, 480, 2.0, 0.0, &bigger));
 }
 
 #[test]

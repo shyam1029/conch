@@ -132,7 +132,8 @@ pub fn create_if_missing(path: &Path) -> std::io::Result<()> {
 
 fn report(path: &Path, loaded: &Loaded, applied: bool) -> ConfigReport {
     let mut messages: Vec<String> = loaded.diagnostics.iter().map(ToString::to_string).collect();
-    if let Some(warning) = font_warning(&loaded.config.font_family) {
+    // Only about a font that's now in use: a rejected file changes nothing.
+    if applied && let Some(warning) = font_warning(&loaded.config.font_family) {
         messages.push(warning);
     }
     ConfigReport {
@@ -149,10 +150,17 @@ fn font_warning(family: &str) -> Option<String> {
     conch_font::FontSet::new(family, conch_font::DEFAULT_SIZE_PX)
         .fell_back()
         .then(|| {
+            // Long names are shortened so the message stays readable.
+            let shown: String = family.chars().take(64).collect();
+            let ellipsis = if shown.len() < family.len() {
+                "…"
+            } else {
+                ""
+            };
             format!(
-                "warning: font-family \"{}\" isn't installed or isn't monospaced; using the \
-                 system's monospaced font",
-                family.escape_debug()
+                "warning: font-family \"{}{ellipsis}\" isn't installed or isn't monospaced; \
+                 using the system's monospaced font",
+                shown.escape_debug()
             )
         })
 }

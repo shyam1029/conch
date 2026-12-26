@@ -37,7 +37,8 @@ struct ConchApp: App {
                 Button("Make Text Bigger") {
                     NSApp.sendAction(#selector(TerminalView.makeTextBigger(_:)), to: nil, from: nil)
                 }
-                .keyboardShortcut("=", modifiers: .command)
+                // ⌘+ (and the keypad's +); ⌘= works too (TerminalView.performKeyEquivalent).
+                .keyboardShortcut("+", modifiers: .command)
                 Button("Make Text Smaller") {
                     NSApp.sendAction(#selector(TerminalView.makeTextSmaller(_:)), to: nil, from: nil)
                 }
