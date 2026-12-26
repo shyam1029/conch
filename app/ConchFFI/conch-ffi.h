@@ -43,6 +43,7 @@ bool __swift_bridge__$config_confirm_paste(void);
 bool __swift_bridge__$config_create_if_missing(void);
 void __swift_bridge__$config_set_dark_appearance(bool dark);
 struct __swift_bridge__$WindowSize __swift_bridge__$config_window_size(double scale);
+double __swift_bridge__$config_unfocused_split_opacity(void);
 void* __swift_bridge__$TerminalSurface$new(uintptr_t layer_ptr, uint32_t width_px, uint32_t height_px, double scale);
 void* __swift_bridge__$TerminalSurface$start_error(void* self);
 void __swift_bridge__$TerminalSurface$resize(void* self, uint32_t width_px, uint32_t height_px, double scale);

@@ -107,13 +107,18 @@ final class TerminalView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // Moving to another window (or out of one) ends this terminal; a new one starts in the
-        // new window. (Views don't move between windows in M1.)
-        stop()
-        if window != nil {
-            // A new window is the one case that starts a fresh terminal.
-            ended = false
+        // A terminal lives as long as its view is in use, not as long as it's in one window:
+        // splitting re-parents views, which takes them out of the window for a moment. Its
+        // window controller ends it (`end()`) when its pane or window closes.
+        stopWatchingWindow()
+        guard let window else { return }
+        if surface == nil {
             start()
+        } else {
+            (layer as? CAMetalLayer)?.contentsScale = window.backingScaleFactor
+            observe(window)
+            surface?.setFocused(window.isKeyWindow && window.firstResponder === self)
+            sendSize()
         }
     }
 
@@ -171,15 +176,20 @@ final class TerminalView: NSView {
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
-        for observer in observers {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        observers = []
+        stopWatchingWindow()
         cancelComposition()
         surface = nil
         lastSize = nil
         keyText = nil
         keysDown = []
+    }
+
+    /// Stops following the window's key, visibility and closing notifications.
+    private func stopWatchingWindow() {
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        observers = []
     }
 
     /// Stops the terminal for good: no later resize starts another one.

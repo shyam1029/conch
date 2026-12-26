@@ -274,6 +274,11 @@ pub fn window_content_size(scale: f64) -> crate::WindowSize {
     }
 }
 
+/// `unfocused-split-opacity`.
+pub fn unfocused_split_opacity() -> f64 {
+    current().unfocused_split_opacity
+}
+
 /// `copy-on-select`.
 pub fn copy_on_select() -> bool {
     current().copy_on_select

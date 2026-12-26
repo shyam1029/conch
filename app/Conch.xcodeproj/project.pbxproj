@@ -16,6 +16,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				SecureInput.swift,
+				SplitTree.swift,
 			);
 			target = C0C0A0000000000000000016 /* ConchTests */;
 		};

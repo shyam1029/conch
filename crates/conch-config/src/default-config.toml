@@ -52,3 +52,6 @@
 
 # Ask before pasting several lines into a program that would run each one as a command.
 # confirm-paste = true
+
+# How visible the panes without focus are when a tab is split, from 0 (hidden) to 1 (not dimmed).
+# unfocused-split-opacity = 0.85

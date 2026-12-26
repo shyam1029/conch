@@ -75,6 +75,8 @@ mod ffi {
         fn config_set_dark_appearance(dark: bool);
         #[swift_bridge(swift_name = "configWindowSize")]
         fn config_window_size(scale: f64) -> WindowSize;
+        #[swift_bridge(swift_name = "configUnfocusedSplitOpacity")]
+        fn config_unfocused_split_opacity() -> f64;
     }
 
     extern "Rust" {
@@ -208,6 +210,11 @@ fn config_set_dark_appearance(dark: bool) {
 /// [`config::window_content_size`]).
 fn config_window_size(scale: f64) -> WindowSize {
     config::window_content_size(scale)
+}
+
+/// Swift: `configUnfocusedSplitOpacity()`.
+fn config_unfocused_split_opacity() -> f64 {
+    config::unfocused_split_opacity()
 }
 
 /// Swift: `configConfirmPaste()`.

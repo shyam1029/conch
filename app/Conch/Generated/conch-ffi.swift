@@ -28,6 +28,9 @@ public func configSetDarkAppearance(_ dark: Bool) {
 public func configWindowSize(_ scale: Double) -> WindowSize {
     __swift_bridge__$config_window_size(scale).intoSwiftRepr()
 }
+public func configUnfocusedSplitOpacity() -> Double {
+    __swift_bridge__$config_unfocused_split_opacity()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
