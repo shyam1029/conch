@@ -573,23 +573,9 @@ impl TerminalSurface {
     pub fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64) {
         let Ok(running) = &self.running else { return };
         let geometry = self.stats.geometry();
-        let height = f64::from(geometry.height);
-        let beyond = if y_px < 0.0 {
-            y_px
-        } else if y_px > height {
-            y_px - height
-        } else {
+        let Some(rows) = autoscroll_rows(y_px, geometry.height, geometry.cell_height) else {
             return;
         };
-        if !beyond.is_finite() {
-            return;
-        }
-        let cell = f64::from(geometry.cell_height.max(1));
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "clamped to 1..=5 rows before the cast"
-        )]
-        let rows = ((beyond.abs() / cell).ceil().clamp(1.0, 5.0) as i32) * beyond.signum() as i32;
         let event = MouseEvent {
             action: MouseAction::Motion,
             button: Some(MouseButton::Left),
@@ -911,6 +897,32 @@ fn start(
     })
 }
 
+/// How many rows to autoscroll for a pointer at `y_px` (pixels from the view's top; the view
+/// is `height` pixels tall, rows `cell_height`): negative above the view, positive below, one
+/// to five rows further out; `None` inside the view (or for a position that isn't finite).
+fn autoscroll_rows(y_px: f64, height: u32, cell_height: u32) -> Option<i32> {
+    let height = f64::from(height);
+    let beyond = if y_px < 0.0 {
+        y_px
+    } else if y_px > height {
+        y_px - height
+    } else {
+        return None;
+    };
+    if !beyond.is_finite() {
+        return None;
+    }
+    let rows = (beyond.abs() / f64::from(cell_height.max(1)))
+        .ceil()
+        .clamp(1.0, 5.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "clamped to 1..=5 just above"
+    )]
+    let rows = rows as i32;
+    Some(if beyond < 0.0 { -rows } else { rows })
+}
+
 /// A position from the view as `f32`, inside `0..size` pixels (the nearest edge for drags that
 /// left the view); anything not finite becomes 0.
 fn pixel(value: f64, size: u32) -> f32 {
@@ -934,4 +946,27 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .code()
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autoscroll_rows;
+
+    #[test]
+    fn autoscroll_goes_the_way_the_pointer_is_and_faster_further_out() {
+        // A 480-pixel view with 20-pixel rows.
+        assert_eq!(autoscroll_rows(100.0, 480, 20), None, "inside");
+        assert_eq!(autoscroll_rows(0.0, 480, 20), None, "on the edge");
+        assert_eq!(autoscroll_rows(-1.0, 480, 20), Some(-1));
+        assert_eq!(autoscroll_rows(-45.0, 480, 20), Some(-3));
+        assert_eq!(autoscroll_rows(500.0, 480, 20), Some(1));
+        assert_eq!(
+            autoscroll_rows(-10_000.0, 480, 20),
+            Some(-5),
+            "at most five"
+        );
+        assert_eq!(autoscroll_rows(10_000.0, 480, 20), Some(5));
+        assert_eq!(autoscroll_rows(f64::NAN, 480, 20), None);
+        assert_eq!(autoscroll_rows(f64::NEG_INFINITY, 480, 20), None);
+    }
 }

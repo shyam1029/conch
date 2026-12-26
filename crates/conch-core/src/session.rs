@@ -2461,17 +2461,40 @@ mod key_tests {
     #[test]
     fn sideways_scrolling_goes_only_to_a_program_tracking_the_mouse() {
         let session = Session::spawn(
-            sh("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; printf READY; dd bs=1 count=10 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+            sh("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; printf READY; dd bs=1 count=20 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
             SIZE,
         )
         .expect("spawn");
         wait_for_screen(&session, "READY");
+        // Left, then momentum (which doesn't reach the program), then right.
         session
             .scroll_sideways(scroll(-1), GEOMETRY)
             .expect("scroll");
-        // ESC [ < 6 6 ; 1 ; 1 M: button 6, wheel left.
-        let screen = wait_for_screen(&session, "1b 5b 3c 36 36 3b 31 3b 31 4d");
-        assert!(screen.contains("1b 5b 3c 36 36 3b 31 3b 31 4d"), "{screen}");
+        let mut flick = scroll(-2);
+        flick.momentum = true;
+        session.scroll_sideways(flick, GEOMETRY).expect("scroll");
+        session
+            .scroll_sideways(scroll(1), GEOMETRY)
+            .expect("scroll");
+        // ESC [ < 6 6 ; 1 ; 1 M (button 6, wheel left), then ESC [ < 6 7 ; 1 ; 1 M (wheel
+        // right), nothing between them. Compared without whitespace (the dump wraps).
+        let deadline = Instant::now() + TIMEOUT;
+        let mut dump = String::new();
+        while Instant::now() < deadline {
+            dump = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            if dump.matches("3b314d").count() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dump.contains("1b5b3c36363b313b314d1b5b3c36373b313b314d"),
+            "{dump}"
+        );
         // Without mouse tracking it changes nothing.
         let plain = Session::spawn(sh("seq 1 100; sleep 5"), SIZE).expect("spawn");
         wait_for_screen(&plain, "100");
