@@ -307,3 +307,73 @@ fn a_theme_file_next_to_the_config_is_found() {
         Some(conch_vt::Rgb { r: 1, g: 2, b: 3 })
     );
 }
+
+#[test]
+fn every_theme_colour_goes_to_its_place() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(
+        &dir.path().join("themes").join("Seven"),
+        "background = #000001\nforeground = #000002\ncursor-color = #000003\ncursor-text = #000004\nselection-background = #000005\nselection-foreground = #000006\npalette = 9=#000007\n",
+    );
+    write(&path, "theme = \"Seven\"\n");
+    assert_eq!(config::load_at_launch_from(&path).messages(), "");
+    let rgb = |b| Some(conch_vt::Rgb { r: 0, g: 0, b });
+    let colors = config::terminal_settings().colors;
+    assert_eq!(
+        (
+            colors.background,
+            colors.foreground,
+            colors.cursor,
+            colors.palette[9]
+        ),
+        (rgb(1), rgb(2), rgb(3), rgb(7))
+    );
+    assert_eq!(colors.palette[1], None);
+    let overrides = config::theme_overrides();
+    assert_eq!(
+        (
+            overrides.cursor_text,
+            overrides.selection_background,
+            overrides.selection_foreground
+        ),
+        (rgb(4), rgb(5), rgb(6))
+    );
+}
+
+#[test]
+fn both_halves_of_a_theme_pair_are_checked() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"light:Rose Pine Dawn,dark:Rose Pyne\"\n");
+    config::set_dark_appearance(false);
+    let report = config::load_at_launch_from(&path);
+    assert!(
+        report.messages().contains("Rose Pyne"),
+        "{}",
+        report.messages()
+    );
+}
+
+#[test]
+fn theme_files_are_read_once_per_load() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let theme = dir.path().join("themes").join("Mine");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(&theme, "background = #010101\n");
+    write(&path, "theme = \"Mine\"\n");
+    config::load_at_launch_from(&path);
+    // Changed (or half-saved) after loading: what's in effect stays until the next reload.
+    write(&theme, "background = nope\n");
+    let rgb = Some(conch_vt::Rgb { r: 1, g: 1, b: 1 });
+    assert_eq!(config::terminal_settings().colors.background, rgb);
+    write(&theme, "background = #020202\n");
+    config::reload_from(&path);
+    let rgb = Some(conch_vt::Rgb { r: 2, g: 2, b: 2 });
+    assert_eq!(config::terminal_settings().colors.background, rgb);
+}

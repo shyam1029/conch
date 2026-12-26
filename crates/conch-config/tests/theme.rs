@@ -137,3 +137,70 @@ fn theme_names_cant_reach_other_files() {
         assert!(find_theme(name, Some(&themes)).is_err(), "{name:?}");
     }
 }
+
+#[test]
+fn more_of_ghosttys_theme_format_is_accepted() {
+    let theme = parse_theme(
+        "\u{feff}background = #123\nforeground = \"#a0b0c0\"\ncursor-color =\ncursor-text = cell-background\nselection-foreground = cell-foreground\nselection-background = 'abcdef'\r\n",
+    )
+    .expect("valid");
+    assert_eq!(
+        theme.background,
+        Some(Color {
+            r: 0x11,
+            g: 0x22,
+            b: 0x33
+        }),
+        "#rgb, after a BOM"
+    );
+    assert_eq!(
+        theme.foreground,
+        Some(Color {
+            r: 0xa0,
+            g: 0xb0,
+            b: 0xc0
+        }),
+        "quoted"
+    );
+    assert_eq!(theme.cursor, None, "empty: unset");
+    assert_eq!(theme.cursor_text, None, "cell-background: Conch's default");
+    assert_eq!(
+        theme.selection_foreground, None,
+        "cell-foreground: Conch's default"
+    );
+    assert_eq!(
+        theme.selection_background,
+        Some(Color {
+            r: 0xab,
+            g: 0xcd,
+            b: 0xef
+        })
+    );
+}
+
+#[test]
+fn colours_are_only_hex_digits() {
+    for value in ["#+1+2+3", "#12345g", "#1234", "# 123456"] {
+        assert!(
+            parse_theme(&format!("background = {value}\n")).is_err(),
+            "{value:?}"
+        );
+    }
+}
+
+#[test]
+fn errors_quote_at_most_a_short_piece_of_the_line() {
+    let long = "x".repeat(5000);
+    let err = parse_theme(&format!("background = {long}\n")).expect_err("invalid");
+    assert!(err.len() < 200, "{} bytes", err.len());
+}
+
+#[test]
+fn a_huge_theme_file_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut text = "background = #010203\n".to_owned();
+    text.push_str(&"# padding\n".repeat(20_000));
+    std::fs::write(dir.path().join("Big"), text).expect("write");
+    let err = find_theme("Big", Some(dir.path())).expect_err("too big");
+    assert!(err.contains("Big") && err.contains("large"), "{err}");
+}

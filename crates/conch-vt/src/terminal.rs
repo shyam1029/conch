@@ -48,9 +48,10 @@ pub const DEFAULT_FOREGROUND: Rgb = Rgb {
 /// The background a new terminal uses (black).
 pub const DEFAULT_BACKGROUND: Rgb = Rgb { r: 0, g: 0, b: 0 };
 
-/// A theme's colours for the terminal. `None` keeps libghostty-vt's built-in colour. Programs
-/// can still change colours (OSC 4/10/11/12); these are the defaults they start from and reset
-/// to, and what colour queries report.
+/// A theme's colours for the terminal. `None` keeps the built-in colour (white text on black for
+/// the foreground and background, libghostty-vt's palette). Programs can still change colours
+/// (OSC 4/10/11/12, which outlive a theme change); these are the defaults they reset to (OSC
+/// 104/110/111/112) and what colour queries report when a program hasn't changed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalColors {
     /// The default foreground.
@@ -391,7 +392,8 @@ impl Terminal {
             b: c.b,
         };
         // Clearing the foreground or background (NULL) leaves the render state reporting the last
-        // colour, so "no theme colour" sets the built-in ones a new terminal reports.
+        // colour, so "no theme colour" sets the built-in white and black explicitly. (Unlike a
+        // terminal never given colours, OSC 10/11 queries are then answered.)
         let single = [
             (
                 sys::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
@@ -409,7 +411,9 @@ impl Terminal {
                 .as_ref()
                 .map_or(std::ptr::null(), |value| std::ptr::from_ref(value).cast());
             // SAFETY: these options take a `GhosttyColorRgb *`, or NULL to go back to the
-            // built-in colour (terminal.h); `value` lives for the call and the library copies it.
+            // built-in colour (terminal.h). `value` lives for the call; libghostty-vt 1.1.0 keeps
+            // the colour by value (the header doesn't say so: the render-state tests read the
+            // colours back after `value` is gone, and are rerun on every library update).
             // `&mut self` makes this the only call on the live handle.
             let code = unsafe { sys::ghostty_terminal_set(self.raw.as_ptr(), option, pointer) };
             debug_assert!(
@@ -436,7 +440,8 @@ impl Terminal {
                 }
             }
             // SAFETY: PALETTE takes a pointer to exactly 256 `GhosttyColorRgb` (terminal.h);
-            // `palette` is that array, alive for the call; the library copies it. As above.
+            // `palette` is that array, alive for the call and kept by value, as above. `&mut self`
+            // makes this the only call on the live handle.
             unsafe {
                 sys::ghostty_terminal_set(
                     self.raw.as_ptr(),

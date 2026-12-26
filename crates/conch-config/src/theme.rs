@@ -89,15 +89,23 @@ pub const BUNDLED: [(&str, &str); 10] = [
 /// The theme that keeps Conch's own colours.
 pub const DEFAULT: &str = "default";
 
+/// The largest theme file read (theme files are about 1 KB).
+pub const MAX_THEME_BYTES: u64 = 64 * 1024;
+
+/// How much of a bad line an error quotes.
+const QUOTED_CHARS: usize = 60;
+
 /// Reads a theme file. Keys other than the colours are ignored (Ghostty theme files may set other
-/// options).
+/// options). Values may be quoted; an empty value, or `cell-foreground` / `cell-background` (which
+/// Ghostty allows for the cursor and selection), leaves the colour to Conch's default.
 ///
 /// # Errors
 ///
 /// A message starting with `line N:` for a line that isn't `key = value`, a colour that isn't
-/// `#rrggbb` (or `rrggbb`), or a palette index outside 0–255.
+/// `#rrggbb` or `#rgb` (the `#` is optional), or a palette index outside 0–255.
 pub fn parse_theme(text: &str) -> Result<ThemeColors, String> {
     let mut theme = ThemeColors::default();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -106,8 +114,8 @@ pub fn parse_theme(text: &str) -> Result<ThemeColors, String> {
         let at = |problem: String| format!("line {}: {problem}", number + 1);
         let (key, value) = line
             .split_once('=')
-            .ok_or_else(|| at(format!("expected `key = value`, found {line:?}")))?;
-        let (key, value) = (key.trim(), value.trim());
+            .ok_or_else(|| at(format!("expected `key = value`, found {}", quote(line))))?;
+        let (key, value) = (key.trim(), unquote(value.trim()));
         let slot = match key {
             "background" => &mut theme.background,
             "foreground" => &mut theme.foreground,
@@ -117,7 +125,10 @@ pub fn parse_theme(text: &str) -> Result<ThemeColors, String> {
             "selection-foreground" => &mut theme.selection_foreground,
             "palette" => {
                 let (index, color) = value.split_once('=').ok_or_else(|| {
-                    at(format!("expected `palette = N=#rrggbb`, found {value:?}"))
+                    at(format!(
+                        "expected `palette = N=#rrggbb`, found {}",
+                        quote(value)
+                    ))
                 })?;
                 let index: usize =
                     index
@@ -126,29 +137,65 @@ pub fn parse_theme(text: &str) -> Result<ThemeColors, String> {
                         .ok()
                         .filter(|&i| i < 256)
                         .ok_or_else(|| {
-                            at(format!("palette index {:?} isn't 0 to 255", index.trim()))
+                            at(format!(
+                                "palette index {} isn't 0 to 255",
+                                quote(index.trim())
+                            ))
                         })?;
-                theme.palette[index] = Some(parse_color(color.trim()).map_err(at)?);
+                theme.palette[index] = parse_color(unquote(color.trim())).map_err(at)?;
                 continue;
             }
             _ => continue,
         };
-        *slot = Some(parse_color(value).map_err(at)?);
+        *slot = parse_color(value).map_err(at)?;
     }
     Ok(theme)
 }
 
-/// `#rrggbb` or `rrggbb`.
-fn parse_color(value: &str) -> Result<Color, String> {
-    let hex = value.strip_prefix('#').unwrap_or(value);
-    let channel = |range: std::ops::Range<usize>| {
-        hex.get(range)
-            .and_then(|digits| u8::from_str_radix(digits, 16).ok())
-    };
-    match (hex.len(), channel(0..2), channel(2..4), channel(4..6)) {
-        (6, Some(r), Some(g), Some(b)) if hex.is_ascii() => Ok(Color { r, g, b }),
-        _ => Err(format!("expected a colour like #1a2b3c, found {value:?}")),
+/// A value without surrounding quotes (`"…"` or `'…'`).
+fn unquote(value: &str) -> &str {
+    for q in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(q).and_then(|v| v.strip_suffix(q)) {
+            return inner;
+        }
     }
+    value
+}
+
+/// `text` for an error message: quoted, escaped, and shortened.
+fn quote(text: &str) -> String {
+    let short: String = text.chars().take(QUOTED_CHARS).collect();
+    let ellipsis = if short.len() < text.len() { "…" } else { "" };
+    format!("\"{}{ellipsis}\"", short.escape_debug())
+}
+
+/// `#rrggbb`, `#rgb` (each without `#` too), or no colour of the theme's own: empty,
+/// `cell-foreground` or `cell-background`.
+fn parse_color(value: &str) -> Result<Option<Color>, String> {
+    if value.is_empty() || value == "cell-foreground" || value == "cell-background" {
+        return Ok(None);
+    }
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    let digits: Option<Vec<u8>> = hex
+        .chars()
+        .map(|c| c.to_digit(16).and_then(|d| u8::try_from(d).ok()))
+        .collect();
+    let color = match digits.as_deref() {
+        Some(&[r, g, b]) => Some(Color {
+            r: r * 17,
+            g: g * 17,
+            b: b * 17,
+        }),
+        Some(&[r1, r0, g1, g0, b1, b0]) => Some(Color {
+            r: r1 * 16 + r0,
+            g: g1 * 16 + g0,
+            b: b1 * 16 + b0,
+        }),
+        _ => None,
+    };
+    color
+        .map(Some)
+        .ok_or_else(|| format!("expected a colour like #1a2b3c, found {}", quote(value)))
 }
 
 /// The theme called `name`: [`DEFAULT`] (no colours of its own), a file of that name in
@@ -173,7 +220,7 @@ pub fn find_theme(name: &str, themes_dir: Option<&Path>) -> Result<ThemeColors, 
     if let Some(dir) = themes_dir {
         let path = dir.join(name);
         if path.is_file() {
-            let text = std::fs::read_to_string(&path)
+            let text = read_theme_file(&path)
                 .map_err(|err| format!("theme \"{name}\" ({}): {err}", path.display()))?;
             return parse_theme(&text).map_err(|err| format!("theme \"{name}\": {err}"));
         }
@@ -189,4 +236,18 @@ pub fn find_theme(name: &str, themes_dir: Option<&Path>) -> Result<ThemeColors, 
         "there's no theme named \"{name}\" (bundled: {}; or a file in the themes folder)",
         names.join(", ")
     ))
+}
+
+/// Reads a theme file of at most [`MAX_THEME_BYTES`].
+fn read_theme_file(path: &Path) -> Result<String, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut text = String::new();
+    file.take(MAX_THEME_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|err| err.to_string())?;
+    if text.len() as u64 > MAX_THEME_BYTES {
+        return Err(format!("too large (over {} KB)", MAX_THEME_BYTES / 1024));
+    }
+    Ok(text)
 }

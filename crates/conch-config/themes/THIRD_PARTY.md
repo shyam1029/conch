@@ -1,7 +1,8 @@
 # Third-party themes
 
 Conch bundles these colour themes (in `crates/conch-config/themes/`), taken unchanged from the Ghostty-format files of the
-[iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) collection, whose `licenses.yml` records each theme's licence.
+[iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) collection at commit
+`a2c9cece16eee4ebbb5b8381c0a459dad302acf4` (`ghostty/` folder), whose `licenses.yml` records each theme's licence.
 
 | Themes | Upstream | Licence |
 |---|---|---|
@@ -9,7 +10,7 @@ Conch bundles these colour themes (in `crates/conch-config/themes/`), taken unch
 | GitHub Light Default, GitHub Dark Default | [primer/github-vscode-theme](https://github.com/primer/github-vscode-theme) | MIT, Copyright (c) 2020 Primer |
 | One Half Light, One Half Dark | [sonph/onehalf](https://github.com/sonph/onehalf) | MIT, Copyright (c) 2019 Son A. Pham |
 | Rose Pine Dawn, Rose Pine | [rose-pine/build](https://github.com/rose-pine/build) | MIT, Copyright (c) mvllow |
-| TokyoNight Day, TokyoNight | [folke/tokyonight.nvim](https://github.com/folke/tokyonight.nvim) | Apache-2.0 |
+| TokyoNight Day, TokyoNight | [folke/tokyonight.nvim](https://github.com/folke/tokyonight.nvim) | Apache-2.0, by Folke Lemaitre (no NOTICE file upstream) |
 | (the collection) | [mbadolato/iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) | MIT, Copyright (c) 2011 to Present Mark Badolato |
 
 ## MIT licence

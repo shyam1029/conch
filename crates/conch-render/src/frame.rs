@@ -555,8 +555,8 @@ fn mix(a: Rgb, b: Rgb) -> Rgb {
     }
 }
 
-/// A cell's foreground and background after defaults and inverse video (and selection, drawn as
-/// inverse until selection colours arrive).
+/// A cell's foreground and background after defaults, inverse video and selection (the theme's
+/// selection colours, or inverted without them).
 fn resolve(
     cell: &GridCell,
     default_foreground: Rgb,
@@ -565,18 +565,14 @@ fn resolve(
 ) -> (Rgb, Rgb) {
     let fg = cell.fg.unwrap_or(default_foreground);
     let bg = cell.bg.unwrap_or(default_background);
-    let (fg, bg) = if cell.style.inverse() {
-        (bg, fg)
-    } else {
-        (fg, bg)
-    };
-    if !cell.selected {
-        return (fg, bg);
-    }
-    match theme.selection_background {
-        Some(selection) => (theme.selection_foreground.unwrap_or(fg), selection),
-        // No selection colours: selected cells are drawn inverted.
-        None => (bg, fg),
+    match (cell.selected, theme.selection_background) {
+        // The theme's selection colours; without a selection foreground the text keeps its own
+        // (un-inverted) colour, which reads on the selection whether or not the cell is inverse.
+        (true, Some(selection)) => (theme.selection_foreground.unwrap_or(fg), selection),
+        // No selection colours: a selection is drawn inverted, so selected inverse text shows
+        // un-inverted.
+        (selected, _) if cell.style.inverse() == selected => (fg, bg),
+        _ => (bg, fg),
     }
 }
 
@@ -903,8 +899,14 @@ mod tests {
 
     /// A grid of "ab" with the first cell selected (a drag over it).
     fn grid_with_a_selected_cell() -> CellGrid {
+        selected_first_cell(b"ab")
+    }
+
+    /// A grid of `input` (cursor hidden) with the first cell selected.
+    fn selected_first_cell(input: &[u8]) -> CellGrid {
         let mut terminal = Terminal::new(10, 3).expect("terminal");
-        terminal.write(b"\x1b[?25lab");
+        terminal.write(b"\x1b[?25l");
+        terminal.write(input);
         let geometry = conch_vt::MouseGeometry {
             width: 80,
             height: 48,
@@ -956,6 +958,71 @@ mod tests {
             .clone();
         assert_eq!(frame.rects, vec![rect(0.0, 0.0, 8.0, 16.0, WHITE)]);
         assert_eq!(frame.glyphs[0].color, BLACK);
+    }
+
+    /// The background rect colours and glyph colours of "ab" with "a" selected, `a` red on blue
+    /// (`inverse` swaps that), under `theme`.
+    fn selected_colours(inverse: bool, theme: ThemeOverrides) -> (Vec<[f32; 4]>, [f32; 4]) {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let input: &[u8] = if inverse {
+            b"\x1b[7;31;44ma\x1b[0mb"
+        } else {
+            b"\x1b[31;44ma\x1b[0mb"
+        };
+        let grid = selected_first_cell(input);
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_theme(theme);
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        (
+            frame.rects.iter().map(|r| r.color).collect(),
+            frame.glyphs[0].color,
+        )
+    }
+
+    #[test]
+    fn selection_and_inverse_together() {
+        // Selected without a theme: inverted, so the text takes the cell's blue background
+        // colour and the background takes its red text colour.
+        let (bgs, fg) = selected_colours(false, ThemeOverrides::default());
+        assert_eq!(bgs.len(), 1);
+        assert_ne!(bgs[0], fg);
+        // Selected and inverse without a theme: the two swaps cancel (as before themes).
+        let (inv_bgs, inv_fg) = selected_colours(true, ThemeOverrides::default());
+        assert_eq!((inv_bgs[0], inv_fg), (fg, bgs[0]));
+
+        // With selection colours, both kinds of cell look selected the same way.
+        let theme = ThemeOverrides {
+            selection_background: Some(Rgb { r: 0, g: 0, b: 255 }),
+            selection_foreground: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 0,
+            }),
+            cursor_text: None,
+        };
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let yellow = [1.0, 1.0, 0.0, 1.0];
+        assert_eq!(selected_colours(false, theme), (vec![blue], yellow));
+        assert_eq!(selected_colours(true, theme), (vec![blue], yellow));
+    }
+
+    #[test]
+    fn a_selection_background_alone_keeps_the_text_colour_readable() {
+        let theme = ThemeOverrides {
+            selection_background: Some(Rgb { r: 0, g: 0, b: 255 }),
+            ..ThemeOverrides::default()
+        };
+        // The text keeps its own (un-inverted) colour on the selection, for inverse cells too.
+        let (_, plain) = selected_colours(false, theme);
+        let (_, inverse) = selected_colours(true, theme);
+        assert_eq!(plain, inverse);
+        assert_ne!(
+            inverse,
+            [0.0, 0.0, 1.0, 1.0],
+            "not the selection colour itself"
+        );
     }
 
     #[test]

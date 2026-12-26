@@ -2212,4 +2212,39 @@ mod key_tests {
         let bar = session.scrollbar().expect("scrollbar");
         assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
     }
+
+    #[test]
+    fn theme_colours_reach_the_running_terminal() {
+        // Asks for the background colour (OSC 11) once told to, and prints the reply readably.
+        let session = Session::spawn(
+            sh(
+                "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null >/dev/null; \
+                printf '\\033]11;?\\033\\\\'; dd bs=1 count=25 2>/dev/null | tr '\\033' E; \
+                printf ' END'; sleep 5",
+            ),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        let colors = conch_vt::TerminalColors {
+            background: Some(conch_vt::Rgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            }),
+            ..conch_vt::TerminalColors::default()
+        };
+        session
+            .configure(TerminalSettings {
+                scrollback_lines: 1000,
+                cursor_style: conch_vt::CursorStyle::Block,
+                cursor_blink: false,
+                option_as_alt: conch_vt::OptionAsAlt::No,
+                colors,
+            })
+            .expect("configure");
+        session.write_input(b"x".to_vec()).expect("input");
+        let screen = wait_for_screen(&session, "END");
+        assert!(screen.contains("rgb:1212/3434/5656"), "{screen}");
+    }
 }

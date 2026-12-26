@@ -11,8 +11,9 @@ use conch_core::TerminalSettings;
 
 /// The config in effect; `None` until the first load (the defaults apply then).
 static CURRENT: Mutex<Option<Config>> = Mutex::new(None);
-/// Where user theme files are (`themes/` next to the config file), once a config was loaded.
-static THEMES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The theme's colours for each appearance, read when the config was last loaded or reloaded
+/// (theme files are read once per load, not per terminal).
+static THEMES: Mutex<Option<Themes>> = Mutex::new(None);
 /// Whether the system appearance is dark (picks the half of a `light:…,dark:…` theme pair).
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -66,8 +67,45 @@ pub fn current() -> Config {
         .unwrap_or_default()
 }
 
-fn store(config: Config) {
+fn store(config: Config, themes: Themes) {
     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(config);
+    *THEMES.lock().unwrap_or_else(PoisonError::into_inner) = Some(themes);
+}
+
+/// A config's theme colours, for the light and the dark appearance (the same for a single theme).
+#[derive(Debug, Clone, Default)]
+struct Themes {
+    light: ThemeColors,
+    dark: ThemeColors,
+}
+
+impl Themes {
+    /// Reads the theme(s) `config` names, from the `themes` folder next to `config_path` or the
+    /// bundled ones. A theme that can't be used gives the default colours and a warning.
+    fn resolve(config: &Config, config_path: &Path) -> (Self, Vec<String>) {
+        let dir = config_path.parent().map(|folder| folder.join("themes"));
+        let mut warnings = Vec::new();
+        let mut read = |name: &str| {
+            find_theme(name, dir.as_deref()).unwrap_or_else(|problem| {
+                warnings.push(format!("warning: {problem}; using the default colours"));
+                ThemeColors::default()
+            })
+        };
+        let themes = match &config.theme {
+            Theme::Single(name) => {
+                let colors = read(name);
+                Self {
+                    light: colors.clone(),
+                    dark: colors,
+                }
+            }
+            Theme::Pair { light, dark } => Self {
+                light: read(light),
+                dark: read(dark),
+            },
+        };
+        (themes, warnings)
+    }
 }
 
 /// Where the config file is for this process (`$XDG_CONFIG_HOME` or `~/.config`).
@@ -78,15 +116,15 @@ pub fn default_path() -> Option<PathBuf> {
 /// At launch: reads the file (writing the commented defaults if there's none) and applies it.
 /// Options with invalid values keep their defaults; the rest apply.
 pub fn load_at_launch_from(path: &Path) -> ConfigReport {
-    remember_themes_dir(path);
     match load_or_create(path) {
         Ok(loaded) => {
-            let report = report(path, &loaded, true);
-            store(loaded.config);
+            let (themes, warnings) = Themes::resolve(&loaded.config, path);
+            let report = report(path, &loaded, true, warnings);
+            store(loaded.config, themes);
             report
         }
         Err(err) => {
-            store(Config::default());
+            store(Config::default(), Themes::default());
             ConfigReport::problem(path, format!("error: {err}; using the defaults"), true)
         }
     }
@@ -95,7 +133,6 @@ pub fn load_at_launch_from(path: &Path) -> ConfigReport {
 /// After the file changed: applies it only if it has no errors (warnings are fine); otherwise,
 /// or if the file is missing or unreadable, the previous settings stay. Never creates the file.
 pub fn reload_from(path: &Path) -> ConfigReport {
-    remember_themes_dir(path);
     // Read once, so the emptiness check and the settings come from the same version of the file.
     let Ok(text) = std::fs::read_to_string(path) else {
         // `load` fails the same way and words the error (naming the file, broken links).
@@ -111,10 +148,12 @@ pub fn reload_from(path: &Path) -> ConfigReport {
     }
     let loaded = Config::parse(&text);
     let applied = !loaded.has_errors();
-    let report = report(path, &loaded, applied);
-    if applied {
-        store(loaded.config);
+    if !applied {
+        return report(path, &loaded, false, Vec::new());
     }
+    let (themes, warnings) = Themes::resolve(&loaded.config, path);
+    let report = report(path, &loaded, true, warnings);
+    store(loaded.config, themes);
     report
 }
 
@@ -138,15 +177,19 @@ pub fn create_if_missing(path: &Path) -> std::io::Result<()> {
     load_or_create(path).map(|_| ())
 }
 
-fn report(path: &Path, loaded: &Loaded, applied: bool) -> ConfigReport {
+/// `theme_warnings` are about the themes of a file that was applied.
+fn report(
+    path: &Path,
+    loaded: &Loaded,
+    applied: bool,
+    theme_warnings: Vec<String>,
+) -> ConfigReport {
     let mut messages: Vec<String> = loaded.diagnostics.iter().map(ToString::to_string).collect();
     // Only about a font that's now in use: a rejected file changes nothing.
     if applied && let Some(warning) = font_warning(&loaded.config.font_family) {
         messages.push(warning);
     }
-    if applied && let Err(problem) = theme_colors(&loaded.config) {
-        messages.push(format!("warning: {problem}; using the default colours"));
-    }
+    messages.extend(theme_warnings);
     ConfigReport {
         path: path.display().to_string(),
         messages: messages.join("\n"),
@@ -176,42 +219,22 @@ fn font_warning(family: &str) -> Option<String> {
         })
 }
 
-fn remember_themes_dir(path: &Path) {
-    let dir = path.parent().map(|folder| folder.join("themes"));
-    *THEMES_DIR.lock().unwrap_or_else(PoisonError::into_inner) = dir;
-}
-
 /// Tells which system appearance is in effect, for `light:…,dark:…` theme pairs.
 pub fn set_dark_appearance(dark: bool) {
     DARK.store(dark, Ordering::Relaxed);
 }
 
-/// The colours of `config`'s theme (the half for the current appearance, for a pair).
-///
-/// # Errors
-///
-/// If the theme can't be found or read (see `conch_config::theme::find_theme`).
-fn theme_colors(config: &Config) -> Result<ThemeColors, String> {
-    let name = match &config.theme {
-        Theme::Single(name) => name,
-        Theme::Pair { light, dark } => {
-            if DARK.load(Ordering::Relaxed) {
-                dark
-            } else {
-                light
-            }
-        }
-    };
-    let dir = THEMES_DIR
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    find_theme(name, dir.as_deref())
-}
-
-/// The current theme's colours, or none (the defaults) if it can't be used.
+/// The colours of the theme in effect, for the current appearance.
 fn current_theme() -> ThemeColors {
-    theme_colors(&current()).unwrap_or_default()
+    let themes = THEMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(themes) = themes.as_ref() else {
+        return ThemeColors::default();
+    };
+    if DARK.load(Ordering::Relaxed) {
+        themes.dark.clone()
+    } else {
+        themes.light.clone()
+    }
 }
 
 fn rgb(color: Color) -> conch_vt::Rgb {

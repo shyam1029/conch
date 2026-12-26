@@ -42,8 +42,9 @@ final class AppConfig {
     /// Once the app is running: starts watching the file, then shows any launch problems (after
     /// launch finishes, so they never hold it up).
     func start() {
-        // KVO calls back on the thread that changed the value: AppKit changes it on the main
-        // thread.
+        // KVO calls back on the thread that changed the value. AppKit changes the effective
+        // appearance on the main thread (observed, not documented), and nothing in Conch sets
+        // NSApp.appearance from another thread.
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) {
             app, _ in
             MainActor.assumeIsolated {
