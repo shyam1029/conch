@@ -28,7 +28,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(
             width: min(320, contentSize.width), height: min(160, contentSize.height))
         window.collectionBehavior.insert(.fullScreenPrimary)
-        // Windows are restored by Conch itself later (M2 T11), not by AppKit.
+        // Windows are restored by Conch itself (WindowRestore), not by AppKit.
         window.isRestorable = false
         // The controller owns the window; AppKit mustn't release it on close as well.
         window.isReleasedWhenClosed = false
@@ -52,6 +52,32 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let view = makeTerminal(profile: profile)
         container.setRoot(view)
         focus(view)
+    }
+
+    /// This tab as it's saved for the next launch: its layout, each pane's profile and folder.
+    func saved() -> SavedTab? {
+        guard let layout = container.terminalLayout else { return nil }
+        let panes = layout.mapLeaves { view in
+            // A pane that hasn't started (yet) keeps the folder it was given.
+            let live = view.workingDirectory()
+            return SavedTerminal(profile: view.profile, folder: live.isEmpty ? view.folder : live)
+        }
+        let focused = focusedTerminal.flatMap { terminals.firstIndex(of: $0) } ?? 0
+        return SavedTab(layout: panes, focused: focused)
+    }
+
+    /// Reopens a saved tab: its panes as they were, each with a new shell in its folder.
+    func restore(_ tab: SavedTab) {
+        let layout = tab.layout.mapLeaves { saved in
+            let view = makeTerminal(profile: saved.profile)
+            view.folder = saved.folder
+            return view
+        }
+        container.setLayout(layout)
+        let views = layout.leaves
+        if let view = views.indices.contains(tab.focused) ? views[tab.focused] : views.first {
+            focus(view)
+        }
     }
 
     /// A new terminal (it starts its shell once it's in the window), wired to this window.
@@ -298,6 +324,87 @@ final class TerminalWindows {
         }
         controllers.append(controller)
         return controller
+    }
+
+    /// The windows as they're saved for the next launch: front to back, each with its tabs in
+    /// order.
+    func savedState() -> SavedWindows {
+        let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? TerminalWindowController }
+        // Minimised windows aren't in `orderedWindows`: they go last.
+        let all = ordered + controllers.filter { controller in !ordered.contains { $0 === controller } }
+        var windows: [SavedWindow] = []
+        // Each tab group once, where its front tab is in the order.
+        for controller in all {
+            guard let front = controller.window,
+                (front.tabGroup?.selectedWindow ?? front) === front
+            else { continue }
+            let group = front.tabbedWindows ?? [front]
+            var tabs: [SavedTab] = []
+            var selected = 0
+            for tabWindow in group {
+                guard let tabController = tabWindow.windowController as? TerminalWindowController,
+                    let tab = tabController.saved()
+                else { continue }
+                if tabWindow === front {
+                    selected = tabs.count
+                }
+                tabs.append(tab)
+            }
+            if !tabs.isEmpty {
+                windows.append(SavedWindow(frame: front.frame, tabs: tabs, selected: selected))
+            }
+        }
+        return SavedWindows(windows: windows)
+    }
+
+    /// Reopens saved windows, back to front (so the front one ends up in front), each terminal
+    /// with a new shell in its folder. Returns whether any window opened.
+    @discardableResult
+    func restore(_ saved: SavedWindows) -> Bool {
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        var fronts: [(window: NSWindow, frame: CGRect)] = []
+        for savedWindow in saved.windows.reversed() {
+            let frame = SavedWindows.placed(savedWindow.frame, on: screens)
+            let content = NSWindow.contentRect(forFrameRect: frame, styleMask: styleMask).size
+            var first: NSWindow?
+            var previous: NSWindow?
+            var front: NSWindow?
+            for (index, tab) in savedWindow.tabs.enumerated() {
+                let controller = makeController(contentSize: content, styleMask: styleMask)
+                // Where it was, not offset from the other windows.
+                controller.shouldCascadeWindows = false
+                guard let window = controller.window else { continue }
+                window.setFrame(frame, display: false)
+                if let previous {
+                    // After the tab before it, keeping the saved order.
+                    previous.addTabbedWindow(window, ordered: .above)
+                } else {
+                    first = window
+                    // Its own window, even with "Prefer tabs: Always" (reset below).
+                    window.tabbingMode = .disallowed
+                    controller.showWindow(nil)
+                }
+                previous = window
+                controller.restore(tab)
+                if index == savedWindow.selected {
+                    front = window
+                }
+            }
+            first?.tabbingMode = .automatic
+            if let window = front ?? first {
+                window.tabGroup?.selectedWindow = window
+                fronts.append((window, frame))
+            }
+        }
+        // Stacked back to front once all exist (the order they were made in isn't kept), and put
+        // back where they were: showing a window can move it off another window's title bar.
+        for (window, frame) in fronts {
+            window.orderFront(nil)
+            window.setFrame(frame, display: true)
+        }
+        fronts.last?.window.makeKeyAndOrderFront(nil)
+        return !fronts.isEmpty
     }
 
     /// Picks up a reloaded config in every window.

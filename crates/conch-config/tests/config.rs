@@ -541,3 +541,11 @@ fn profile_names_and_folders_are_checked() {
         assert!(ok.diagnostics.is_empty(), "{good}: {:?}", ok.diagnostics);
     }
 }
+
+#[test]
+fn windows_are_restored_unless_turned_off() {
+    assert!(Config::default().restore_windows);
+    let loaded = parse("restore-windows = false\n");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert!(!loaded.config.restore_windows);
+}

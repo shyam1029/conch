@@ -197,7 +197,7 @@ fn a_profile_program_that_fails_to_start_falls_back_to_the_shell_with_a_notice()
         &dir,
         &format!("[profile.b]\ncommand = \"{}\"\n", script.display()),
     );
-    let surface = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "b");
+    let surface = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "b", "");
     assert_eq!(
         surface.start_error(),
         None,
@@ -208,6 +208,45 @@ fn a_profile_program_that_fails_to_start_falls_back_to_the_shell_with_a_notice()
         notice.contains("broken") && notice.contains("login shell"),
         "{notice}"
     );
-    let plain = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "");
+    let plain = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "", "");
     assert_eq!(plain.start_notice(), "");
+}
+
+#[test]
+fn a_terminal_can_start_in_a_given_folder_and_reports_where_it_is() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let start = dir.path().join("start");
+    std::fs::create_dir(&start).expect("folder");
+    let start = start.canonicalize().expect("canonical");
+    use_config(
+        &dir,
+        "[profile.s]\ncommand = [\"/bin/sh\", \"-c\", \"sleep 30\"]\n",
+    );
+    let folder = start.to_str().expect("utf-8");
+    let surface = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "s", folder);
+    assert_eq!(surface.start_error(), None);
+    assert!(
+        eventually(|| surface.working_directory() == folder),
+        "{}",
+        surface.working_directory()
+    );
+    // A folder that exists but can't be entered: the profile's own choice (here: home).
+    let locked =
+        TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "s", "/var/root");
+    assert_eq!(locked.start_error(), None, "started without it");
+    assert_eq!(locked.start_notice(), "");
+    // A folder that's gone: the profile's own choice (here: home).
+    let gone =
+        TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "s", "/nonexistent/xyz");
+    let home = std::env::var("HOME").expect("HOME");
+    let home = std::path::Path::new(&home).canonicalize().expect("home");
+    assert!(
+        eventually(|| gone.working_directory() == home.to_str().expect("utf-8")),
+        "{}",
+        gone.working_directory()
+    );
 }

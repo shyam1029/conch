@@ -233,6 +233,8 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
+    /// The working folder the shell last reported, kept current by the IO thread.
+    pwd: Arc<Mutex<Option<String>>>,
     /// The find bar's state, kept current by the IO thread.
     search: Arc<Mutex<SearchState>>,
     /// Tells which program is in the foreground, without the IO thread (dropped before the
@@ -290,6 +292,7 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
+        let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
         let foreground = Some(pty.foreground_probe()?);
 
@@ -305,6 +308,7 @@ impl Session {
             let shared = Shared {
                 selected: Arc::clone(&selected),
                 title: Arc::clone(&title),
+                pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
             };
             move || {
@@ -326,6 +330,7 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             title,
+            pwd,
             search,
             foreground,
         })
@@ -506,6 +511,23 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The folder the terminal is in: the foreground program's or the shell's, as the system
+    /// reports it. Only if that can't be read (the shell has exited) the folder the shell last
+    /// reported itself (OSC 7 and friends), if it's on this machine and exists: any program's
+    /// output can contain such a report, so it never overrides the real one.
+    pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        if let Some(folder) = self.foreground.as_ref().and_then(ForegroundProbe::folder) {
+            return Some(folder);
+        }
+        let report = self
+            .pwd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let host = conch_pty::host_name().unwrap_or_default();
+        crate::folder::folder_from_report(&report, &host).filter(|folder| folder.is_dir())
     }
 
     /// The program in the foreground if it isn't the shell (see [`ForegroundProbe::program`]):
@@ -1021,6 +1043,7 @@ fn apply_scroll(
 struct Shared {
     selected: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
+    pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
 }
 
@@ -1084,6 +1107,12 @@ fn io_loop(
             *shared_title = title;
         }
         drop(shared_title);
+        let pwd = terminal.pwd();
+        let mut shared_pwd = shared.pwd.lock().unwrap_or_else(PoisonError::into_inner);
+        if *shared_pwd != pwd {
+            *shared_pwd = pwd;
+        }
+        drop(shared_pwd);
         if let Some(finder) = finder.as_mut() {
             finder.work(&mut terminal);
             publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
@@ -2408,6 +2437,40 @@ mod key_tests {
         wait_for_screen(&session, "DONE");
         let bar = session.scrollbar().expect("scrollbar");
         assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
+    }
+
+    #[test]
+    fn the_working_folder_is_the_shells_even_if_a_program_reports_another() {
+        // A report can be stale or forged (any program's output can contain one): the shell's
+        // real folder wins.
+        let reported = Session::spawn(
+            sh("cd /usr/bin; printf '\\033]7;file://localhost/usr/lib\\007READY'; sleep 30"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&reported, "READY");
+        assert_eq!(reported.working_directory(), Some("/usr/bin".into()));
+        let unreported =
+            Session::spawn(sh("cd /usr/bin; printf READY; sleep 30"), SIZE).expect("spawn");
+        wait_for_screen(&unreported, "READY");
+        assert_eq!(unreported.working_directory(), Some("/usr/bin".into()));
+    }
+
+    #[test]
+    fn a_report_is_used_once_the_shell_has_gone() {
+        let session = Session::spawn(
+            sh("printf '\\033]7;file://localhost/usr/lib\\007'; exit 0"),
+            SIZE,
+        )
+        .expect("spawn");
+        // Once the shell has gone, the system can't say where it was.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut folder = session.working_directory();
+        while Instant::now() < deadline && folder.as_deref() != Some("/usr/lib".as_ref()) {
+            std::thread::sleep(Duration::from_millis(20));
+            folder = session.working_directory();
+        }
+        assert_eq!(folder, Some("/usr/lib".into()));
     }
 
     #[test]

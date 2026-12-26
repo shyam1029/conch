@@ -27,7 +27,8 @@ PID=""
 # Also stops the app (and its shell) if the script is interrupted.
 trap '[[ -n "${PID}" ]] && kill "${PID}" 2>/dev/null || true; rm -rf "${OUT}" "${CONFIG_HOME}"' EXIT
 
-XDG_CONFIG_HOME="${CONFIG_HOME}" "${BIN}" >"${OUT}" 2>&1 &
+# Its saved windows go there too ($XDG_STATE_HOME): the user's are never read or replaced.
+XDG_CONFIG_HOME="${CONFIG_HOME}" XDG_STATE_HOME="${CONFIG_HOME}" "${BIN}" >"${OUT}" 2>&1 &
 PID=$!
 
 # Wait up to 30 s for the first frame (the login shell and fonts start first).

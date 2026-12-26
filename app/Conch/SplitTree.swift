@@ -192,3 +192,24 @@ indirect enum SplitTree<ID: Hashable>: Equatable {
         }?.0
     }
 }
+
+extension SplitAxis: Codable {}
+
+extension SplitTree {
+    /// The same layout with each pane's identifier transformed (first to last).
+    func mapLeaves<T: Hashable>(_ transform: (ID) throws -> T) rethrows -> SplitTree<T> {
+        switch self {
+        case .leaf(let id):
+            .leaf(try transform(id))
+        case .split(let axis, let ratio, let first, let second):
+            .split(
+                axis: axis, ratio: ratio,
+                first: try first.mapLeaves(transform), second: try second.mapLeaves(transform))
+        }
+    }
+}
+
+/// A layout can be saved (for restoring windows) when its panes can.
+extension SplitTree: Codable where ID: Codable {}
+
+extension SplitTree: Sendable where ID: Sendable {}

@@ -165,6 +165,7 @@ impl TerminalSurface {
         height_px: u32,
         scale: f64,
         profile: &str,
+        folder: &str,
     ) -> Self {
         if layer_ptr == 0 {
             return Self::failed("no layer to draw into".to_owned());
@@ -179,7 +180,7 @@ impl TerminalSurface {
         // long as the surface needs it, whatever its owner does afterwards.
         let layer = unsafe { Retained::retain(std::ptr::with_exposed_provenance_mut(layer_ptr)) };
         match layer {
-            Some(layer) => Self::start_profile(layer, width_px, height_px, scale, profile),
+            Some(layer) => Self::start_profile(layer, width_px, height_px, scale, profile, folder),
             None => Self::failed("no layer to draw into".to_owned()),
         }
     }
@@ -228,7 +229,9 @@ impl TerminalSurface {
         self.running.as_ref().err().cloned()
     }
 
-    /// Starts what `profile` runs ("" for the top-level settings) drawing into `layer`. If the
+    /// Starts what `profile` runs ("" for the top-level settings) drawing into `layer`, in
+    /// `folder` if it's an existing folder (a restored terminal's; "" for the profile's, which
+    /// is also used if `folder` can't be entered). If the
     /// profile's own program can't start, the login shell starts instead (with the profile's
     /// other settings) and [`start_notice`](Self::start_notice) says why, so a broken profile
     /// never leaves a window without a terminal. Call on the main thread.
@@ -238,11 +241,23 @@ impl TerminalSurface {
         height_px: u32,
         scale: f64,
         profile: &str,
+        folder: &str,
     ) -> Self {
-        let command = crate::config::profile_command(profile);
+        let folder = std::path::Path::new(folder);
+        let usable = folder.is_absolute() && folder.is_dir();
+        let start = move |mut command: Command, in_folder: bool| {
+            if in_folder {
+                command.current_dir(folder);
+            }
+            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile)
+        };
         let program = crate::config::profile_program(profile);
-        let first =
-            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile);
+        let mut first = start(crate::config::profile_command(profile), usable);
+        if first.running.is_err() && usable {
+            // The folder couldn't be entered (no permission, or gone since): where the profile
+            // would start.
+            first = start(crate::config::profile_command(profile), false);
+        }
         let Err(problem) = &first.running else {
             return first;
         };
@@ -250,11 +265,23 @@ impl TerminalSurface {
             return first; // the login shell itself didn't start: nothing to fall back to
         }
         let notice = format!("{problem}; the login shell is used instead");
-        let shell = conch_core::login_shell();
-        let mut fallback =
-            Self::start_with_profile(layer, width_px, height_px, scale, shell, profile);
+        let mut fallback = start(conch_core::login_shell(), usable);
+        if fallback.running.is_err() && usable {
+            fallback = start(conch_core::login_shell(), false);
+        }
         fallback.notice = notice;
         fallback
+    }
+
+    /// The folder the terminal is in (see [`Session::working_directory`]), or "" if it isn't
+    /// known (the shell has exited, or the terminal didn't start).
+    pub fn working_directory(&self) -> String {
+        self.running
+            .as_ref()
+            .ok()
+            .and_then(|running| running.session.working_directory())
+            .and_then(|folder| folder.to_str().map(str::to_owned))
+            .unwrap_or_default()
     }
 
     /// Why the login shell runs instead of the profile's program (it couldn't start), or "".

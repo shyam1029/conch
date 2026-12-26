@@ -36,6 +36,27 @@ final class SplitContainerView: NSView {
         (tree?.leaves ?? []).compactMap { panes[$0]?.terminal }
     }
 
+    /// The terminals as laid out.
+    var terminalLayout: SplitTree<TerminalView>? {
+        guard let tree else { return nil }
+        return try? tree.mapLeaves { id in
+            guard let terminal = panes[id]?.terminal else { throw MissingPane() }
+            return terminal
+        }
+    }
+
+    private struct MissingPane: Error {}
+
+    /// Shows `layout`'s terminals laid out as there (a restored tab), replacing what was shown.
+    func setLayout(_ layout: SplitTree<TerminalView>) {
+        for terminal in layout.leaves {
+            add(terminal)
+        }
+        zoomed = nil
+        tree = layout.mapLeaves { ObjectIdentifier($0) }
+        update()
+    }
+
     /// Shows `terminal` as the only pane.
     func setRoot(_ terminal: TerminalView) {
         add(terminal)

@@ -61,6 +61,13 @@
 # Ask before pasting several lines into a program that would run each one as a command.
 # confirm-paste = true
 
+# --- Windows ---
+
+# Reopen the windows, tabs and splits that were open when Conch quit, each terminal in the
+# folder it was in (programs aren't restored: each gets a new shell). false also forgets them.
+# (This setting decides, not macOS's "Close windows when quitting an application".)
+# restore-windows = true
+
 # --- Profiles ---
 
 # The profile new terminals use (File > New Tab and New Window); "" for the settings above.

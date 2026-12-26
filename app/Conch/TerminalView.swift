@@ -17,6 +17,9 @@ final class TerminalView: NSView {
     var onFocus: (() -> Void)?
     /// The profile it starts with ("" for the top-level settings); set before it's in a window.
     var profile = ""
+    /// The folder it starts in (a restored terminal's), or "" for its profile's choice; set
+    /// before it's in a window.
+    var folder = ""
     /// Called when the terminal's title changes (see `title`).
     var onTitleChange: ((String) -> Void)?
     /// Called once the person has seen why the terminal couldn't start.
@@ -155,7 +158,7 @@ final class TerminalView: NSView {
         // The layer's address, for Rust to take its own reference to it (see
         // `TerminalSurface::from_layer_pointer`).
         let pointer = UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())
-        let surface = TerminalSurface(pointer, size.width, size.height, size.scale, profile)
+        let surface = TerminalSurface(pointer, size.width, size.height, size.scale, profile, folder)
         profileProgram = configProfileProgram(profile).toString()
         let notice = surface.startNotice().toString()
         if !notice.isEmpty {
@@ -187,7 +190,11 @@ final class TerminalView: NSView {
         // thread assumes visible; `poll()` and occlusion notifications keep it up to date.
         lastVisible = true
         observe(window)
-        window.makeFirstResponder(self)
+        // Unless another terminal has the focus already: a restored tab's focused pane is chosen
+        // before its panes start.
+        if !(window.firstResponder is TerminalView) {
+            window.makeFirstResponder(self)
+        }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
@@ -372,6 +379,12 @@ final class TerminalView: NSView {
 
     /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
     /// would interrupt it.
+    /// The folder the terminal is in (the one its shell reported, else the shell's own), or ""
+    /// if it isn't known.
+    func workingDirectory() -> String {
+        surface?.workingDirectory().toString() ?? ""
+    }
+
     func runningProgram() -> String? {
         guard let surface else { return nil }
         let program = surface.foregroundProgram().toString()

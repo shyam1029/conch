@@ -47,6 +47,9 @@ public func configProfileProgram<GenericToRustStr: ToRustStr>(_ profile: Generic
         RustString(ptr: __swift_bridge__$config_profile_program(profileAsRustStr))
     })
 }
+public func configRestoreWindows() -> Bool {
+    __swift_bridge__$config_restore_windows()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -236,8 +239,8 @@ public class TerminalSurface: TerminalSurfaceRefMut {
     }
 }
 extension TerminalSurface {
-    public convenience init<GenericIntoRustString: IntoRustString>(_ layer_ptr: UInt, _ width_px: UInt32, _ height_px: UInt32, _ scale: Double, _ profile: GenericIntoRustString) {
-        self.init(ptr: __swift_bridge__$TerminalSurface$new(layer_ptr, width_px, height_px, scale, { let rustString = profile.intoRustString(); rustString.isOwned = false; return rustString.ptr }()))
+    public convenience init<GenericIntoRustString: IntoRustString>(_ layer_ptr: UInt, _ width_px: UInt32, _ height_px: UInt32, _ scale: Double, _ profile: GenericIntoRustString, _ folder: GenericIntoRustString) {
+        self.init(ptr: __swift_bridge__$TerminalSurface$new(layer_ptr, width_px, height_px, scale, { let rustString = profile.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), { let rustString = folder.intoRustString(); rustString.isOwned = false; return rustString.ptr }()))
     }
 }
 public class TerminalSurfaceRefMut: TerminalSurfaceRef {
@@ -276,6 +279,10 @@ public class TerminalSurfaceRef {
 extension TerminalSurfaceRef {
     public func startNotice() -> RustString {
         RustString(ptr: __swift_bridge__$TerminalSurface$start_notice(ptr))
+    }
+
+    public func workingDirectory() -> RustString {
+        RustString(ptr: __swift_bridge__$TerminalSurface$working_directory(ptr))
     }
 
     public func startError() -> Optional<RustString> {
