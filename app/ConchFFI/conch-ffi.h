@@ -86,5 +86,6 @@ void __swift_bridge__$TerminalSurface$scroll_sideways(void* self, double delta_x
 void __swift_bridge__$TerminalSurface$select_all(void* self);
 void __swift_bridge__$TerminalSurface$autoscroll(void* self, double x_px, double y_px, uint64_t modifier_flags);
 bool __swift_bridge__$TerminalSurface$mouse_tracking(void* self);
+uint8_t __swift_bridge__$TerminalSurface$kitty_keyboard_flags(void* self);
 
 

@@ -15,6 +15,7 @@
 		C0C0A000000000000000001C /* Exceptions for "Conch" folder in "ConchTests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				KeyComposition.swift,
 				SavedWindows.swift,
 				SecureInput.swift,
 				SplitTree.swift,

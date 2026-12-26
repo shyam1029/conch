@@ -653,6 +653,14 @@ impl Terminal {
             .any(|mode| self.dec_mode(mode))
     }
 
+    /// The kitty keyboard protocol flags the program has set (0: it isn't using the protocol;
+    /// 8 is "report all keys", including lone modifier keys).
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        // SAFETY: KITTY_KEYBOARD_FLAGS' documented output type is `GhosttyKittyKeyFlags *`
+        // (`uint8_t *`), matching `u8`.
+        unsafe { self.get(sys::GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS) }
+    }
+
     /// Whether the alternate screen (full-screen programs: vim, less…) is showing.
     pub fn alternate_screen(&self) -> bool {
         // SAFETY: ACTIVE_SCREEN's documented output type is `GhosttyTerminalScreen *`.
