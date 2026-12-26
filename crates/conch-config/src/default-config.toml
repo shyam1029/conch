@@ -65,6 +65,7 @@
 
 # Reopen the windows, tabs and splits that were open when Conch quit, each terminal in the
 # folder it was in (programs aren't restored: each gets a new shell). false also forgets them.
+# (This setting decides, not macOS's "Close windows when quitting an application".)
 # restore-windows = true
 
 # --- Profiles ---

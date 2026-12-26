@@ -230,7 +230,8 @@ impl TerminalSurface {
     }
 
     /// Starts what `profile` runs ("" for the top-level settings) drawing into `layer`, in
-    /// `folder` if it's an existing folder (a restored terminal's; "" for the profile's). If the
+    /// `folder` if it's an existing folder (a restored terminal's; "" for the profile's, which
+    /// is also used if `folder` can't be entered). If the
     /// profile's own program can't start, the login shell starts instead (with the profile's
     /// other settings) and [`start_notice`](Self::start_notice) says why, so a broken profile
     /// never leaves a window without a terminal. Call on the main thread.
@@ -242,17 +243,21 @@ impl TerminalSurface {
         profile: &str,
         folder: &str,
     ) -> Self {
-        let start_in = |command: &mut Command| {
-            let folder = std::path::Path::new(folder);
-            if folder.is_absolute() && folder.is_dir() {
+        let folder = std::path::Path::new(folder);
+        let usable = folder.is_absolute() && folder.is_dir();
+        let start = move |mut command: Command, in_folder: bool| {
+            if in_folder {
                 command.current_dir(folder);
             }
+            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile)
         };
-        let mut command = crate::config::profile_command(profile);
-        start_in(&mut command);
         let program = crate::config::profile_program(profile);
-        let first =
-            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile);
+        let mut first = start(crate::config::profile_command(profile), usable);
+        if first.running.is_err() && usable {
+            // The folder couldn't be entered (no permission, or gone since): where the profile
+            // would start.
+            first = start(crate::config::profile_command(profile), false);
+        }
         let Err(problem) = &first.running else {
             return first;
         };
@@ -260,10 +265,10 @@ impl TerminalSurface {
             return first; // the login shell itself didn't start: nothing to fall back to
         }
         let notice = format!("{problem}; the login shell is used instead");
-        let mut shell = conch_core::login_shell();
-        start_in(&mut shell);
-        let mut fallback =
-            Self::start_with_profile(layer, width_px, height_px, scale, shell, profile);
+        let mut fallback = start(conch_core::login_shell(), usable);
+        if fallback.running.is_err() && usable {
+            fallback = start(conch_core::login_shell(), false);
+        }
         fallback.notice = notice;
         fallback
     }

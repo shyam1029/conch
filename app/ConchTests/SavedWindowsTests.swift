@@ -40,11 +40,12 @@ struct SavedWindowsTests {
     }
 
     @Test func oversizedLayoutsAreLimited() {
-        let many = SavedWindows(
-            windows: Array(repeating: window(tabs: SavedWindows.maxTabs + 5), count: SavedWindows.maxWindows + 5)
+        let manyWindows = SavedWindows(
+            windows: Array(repeating: window(), count: SavedWindows.maxWindows + 5)
         ).checked()
-        #expect(many.windows.count == SavedWindows.maxWindows)
-        #expect(many.windows[0].tabs.count == SavedWindows.maxTabs)
+        #expect(manyWindows.windows.count == SavedWindows.maxWindows)
+        let manyTabs = SavedWindows(windows: [window(tabs: SavedWindows.maxTabs + 5)]).checked()
+        #expect(manyTabs.windows[0].tabs.count == SavedWindows.maxTabs)
         var deep: SplitTree<SavedTerminal> = .leaf(terminal)
         for _ in 0..<(SavedWindows.maxPanes + 1) {
             deep = .split(axis: .vertical, ratio: 0.5, first: .leaf(terminal), second: deep)
@@ -70,5 +71,32 @@ struct SavedWindowsTests {
         // Bigger than the screen: shrunk to fit.
         let big = SavedWindows.placed(CGRect(x: 0, y: 0, width: 3000, height: 2000), on: screens)
         #expect(screens[0].contains(big))
+    }
+
+    @Test func implausibleFramesAreDropped() {
+        for frame in [
+            CGRect(x: 0, y: 0, width: 1e300, height: 600),
+            CGRect(x: 0, y: 0, width: -800, height: 600),
+            CGRect(x: 1e12, y: 0, width: 800, height: 600),
+        ] {
+            var bad = window()
+            bad.frame = frame
+            #expect(SavedWindows(windows: [bad]).checked().windows.isEmpty, "\(frame)")
+        }
+    }
+
+    @Test func thePanesAllTogetherAreLimited() {
+        var four: SplitTree<SavedTerminal> = .leaf(terminal)
+        for _ in 0..<3 {
+            four = .split(axis: .vertical, ratio: 0.5, first: .leaf(terminal), second: four)
+        }
+        let tab = SavedTab(layout: four, focused: 0)
+        let wide = SavedWindow(
+            frame: CGRect(x: 0, y: 0, width: 800, height: 600),
+            tabs: Array(repeating: tab, count: SavedWindows.maxTabs), selected: 0)
+        let checked = SavedWindows(windows: Array(repeating: wide, count: SavedWindows.maxWindows)).checked()
+        let panes = checked.windows.flatMap(\.tabs).map { $0.layout.leaves.count }.reduce(0, +)
+        #expect(panes <= SavedWindows.maxTotalPanes)
+        #expect(panes > SavedWindows.maxTotalPanes - 4, "fills up to the limit")
     }
 }

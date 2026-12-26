@@ -269,9 +269,28 @@ pub struct ForegroundProbe {
 }
 
 impl ForegroundProbe {
+    /// The folder the terminal is in: the foreground program's (a nested shell's, say) if it
+    /// can be read, else the shell's. `None` once the shell has exited.
+    pub fn folder(&self) -> Option<std::path::PathBuf> {
+        let group = rustix::termios::tcgetpgrp(&self.master)
+            .ok()
+            .map(|pid| pid.as_raw_nonzero().get());
+        // The group leader: its process ID can't be reused while its group exists.
+        group
+            .filter(|&group| group != self.shell)
+            .and_then(process_folder)
+            .or_else(|| self.shell_folder())
+    }
+
     /// The shell's current folder: where it was started or last changed to (`cd`). `None` once
     /// it has exited.
     pub fn shell_folder(&self) -> Option<std::path::PathBuf> {
+        // Still Conch's child: once the shell has exited and been reaped, its process ID can be
+        // reused by another process.
+        let parent = short_info(self.shell)?.ppid;
+        if parent != std::process::id() {
+            return None;
+        }
         process_folder(self.shell)
     }
 
@@ -346,17 +365,20 @@ struct ProcBsdShortInfo {
 /// `PROC_PIDT_SHORTBSDINFO` (`sys/proc_info.h`).
 const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
 
-/// A process's short name (as `ps -c` shows it, at most 16 bytes), if it exists.
-fn short_name(pid: i32) -> Option<String> {
+/// A process's short BSD information (name, parent, group), if it exists.
+fn short_info(pid: i32) -> Option<ProcBsdShortInfo> {
     let mut info = ProcBsdShortInfo::default();
     let size = libc::c_int::try_from(std::mem::size_of::<ProcBsdShortInfo>()).ok()?;
     // SAFETY: `info` is a writable `proc_bsdshortinfo` of `size` bytes (the layout of
     // `sys/proc_info.h`: 64 bytes); proc_pidinfo writes at most that and returns the bytes written.
     let written =
         unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if written != size {
-        return None;
-    }
+    (written == size).then_some(info)
+}
+
+/// A process's short name (as `ps -c` shows it, at most 16 bytes), if it exists.
+fn short_name(pid: i32) -> Option<String> {
+    let info = short_info(pid)?;
     let end = info
         .comm
         .iter()
@@ -578,6 +600,29 @@ mod tests {
         assert_eq!(
             probe.shell_folder(),
             Some(std::path::PathBuf::from("/usr/bin"))
+        );
+    }
+
+    #[test]
+    fn the_foreground_programs_folder_comes_first() {
+        // With job control on, the subshell is the foreground job, in its own folder.
+        let pty =
+            Pty::spawn(sh("set -m; printf READY; (cd /usr/lib && sleep 30)"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        let probe = pty.foreground_probe().expect("probe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut folder = probe.folder();
+        while std::time::Instant::now() < deadline && folder.as_deref() != Some("/usr/lib".as_ref())
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            folder = probe.folder();
+        }
+        assert_eq!(folder, Some(std::path::PathBuf::from("/usr/lib")));
+        assert_ne!(
+            probe.shell_folder(),
+            folder,
+            "the shell stayed where it was"
         );
     }
 

@@ -29,10 +29,12 @@ pub(crate) fn folder_from_report(report: &str, host: &str) -> Option<PathBuf> {
 
 fn same_host(reported: &str, ours: &str) -> bool {
     let short = |name: &str| name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    // `Mac` and `Mac.local` are this Mac; `Mac.example.com` may be another one.
+    let local = |name: &str| !name.contains('.') || name.to_ascii_lowercase().ends_with(".local");
     reported.is_empty()
         || reported.eq_ignore_ascii_case("localhost")
         || reported.eq_ignore_ascii_case(ours)
-        || (!ours.is_empty() && short(reported) == short(ours))
+        || (!ours.is_empty() && local(reported) && local(ours) && short(reported) == short(ours))
 }
 
 /// `%XX` escapes decoded; `None` if one is malformed.
@@ -43,6 +45,9 @@ fn percent_decode(text: &str) -> Option<Vec<u8>> {
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = text.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             decoded.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -96,5 +101,11 @@ mod tests {
         assert_eq!(folder("file://Mac/a%00b"), None, "a NUL");
         assert_eq!(folder("file://Mac/a%zz"), None, "bad escape");
         assert_eq!(folder("https://Mac/tmp"), None);
+        assert_eq!(folder("file://Mac/a%+fb"), None, "not two hex digits");
+        assert_eq!(
+            folder("file://Mac.corp.example/tmp"),
+            None,
+            "another domain's Mac"
+        );
     }
 }

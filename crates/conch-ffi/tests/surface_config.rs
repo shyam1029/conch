@@ -234,6 +234,11 @@ fn a_terminal_can_start_in_a_given_folder_and_reports_where_it_is() {
         "{}",
         surface.working_directory()
     );
+    // A folder that exists but can't be entered: the profile's own choice (here: home).
+    let locked =
+        TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "s", "/var/root");
+    assert_eq!(locked.start_error(), None, "started without it");
+    assert_eq!(locked.start_notice(), "");
     // A folder that's gone: the profile's own choice (here: home).
     let gone =
         TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "s", "/nonexistent/xyz");

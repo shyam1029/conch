@@ -93,7 +93,6 @@ struct SplitTreeTests {
         let mapped = tree.mapLeaves { "pane \($0)" }
         #expect(mapped == SplitTree.split(
             axis: .horizontal, ratio: 0.3, first: .leaf("pane 1"), second: .leaf("pane 2")))
-        #expect(tree.depth == 1 && SplitTree.leaf(1).depth == 0)
     }
 
     @Test func aLayoutSurvivesBeingSavedAndRead() throws {

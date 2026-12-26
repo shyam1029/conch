@@ -513,24 +513,21 @@ impl Session {
             .clone()
     }
 
-    /// The folder the terminal is in: the one its shell last reported (OSC 7 and friends) if
-    /// it's on this machine and exists, else the shell's own current folder. `None` once the
-    /// shell has exited (and it reported none).
+    /// The folder the terminal is in: the foreground program's or the shell's, as the system
+    /// reports it. Only if that can't be read (the shell has exited) the folder the shell last
+    /// reported itself (OSC 7 and friends), if it's on this machine and exists: any program's
+    /// output can contain such a report, so it never overrides the real one.
     pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        if let Some(folder) = self.foreground.as_ref().and_then(ForegroundProbe::folder) {
+            return Some(folder);
+        }
         let report = self
             .pwd
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .clone()?;
         let host = conch_pty::host_name().unwrap_or_default();
-        report
-            .and_then(|report| crate::folder::folder_from_report(&report, &host))
-            .filter(|folder| folder.is_dir())
-            .or_else(|| {
-                self.foreground
-                    .as_ref()
-                    .and_then(ForegroundProbe::shell_folder)
-            })
+        crate::folder::folder_from_report(&report, &host).filter(|folder| folder.is_dir())
     }
 
     /// The program in the foreground if it isn't the shell (see [`ForegroundProbe::program`]):
@@ -2443,37 +2440,37 @@ mod key_tests {
     }
 
     #[test]
-    fn the_working_folder_is_the_reported_one_else_the_shells() {
+    fn the_working_folder_is_the_shells_even_if_a_program_reports_another() {
+        // A report can be stale or forged (any program's output can contain one): the shell's
+        // real folder wins.
         let reported = Session::spawn(
             sh("cd /usr/bin; printf '\\033]7;file://localhost/usr/lib\\007READY'; sleep 30"),
             SIZE,
         )
         .expect("spawn");
         wait_for_screen(&reported, "READY");
-        assert_eq!(
-            reported.working_directory(),
-            Some("/usr/lib".into()),
-            "OSC 7 first"
-        );
-        let missing = Session::spawn(
-            sh("cd /usr/bin; printf '\\033]7;file://localhost/nonexistent/xyz\\007READY'; sleep 30"),
-            SIZE,
-        )
-        .expect("spawn");
-        wait_for_screen(&missing, "READY");
-        assert_eq!(
-            missing.working_directory(),
-            Some("/usr/bin".into()),
-            "not a folder"
-        );
+        assert_eq!(reported.working_directory(), Some("/usr/bin".into()));
         let unreported =
             Session::spawn(sh("cd /usr/bin; printf READY; sleep 30"), SIZE).expect("spawn");
         wait_for_screen(&unreported, "READY");
-        assert_eq!(
-            unreported.working_directory(),
-            Some("/usr/bin".into()),
-            "the shell's"
-        );
+        assert_eq!(unreported.working_directory(), Some("/usr/bin".into()));
+    }
+
+    #[test]
+    fn a_report_is_used_once_the_shell_has_gone() {
+        let session = Session::spawn(
+            sh("printf '\\033]7;file://localhost/usr/lib\\007'; exit 0"),
+            SIZE,
+        )
+        .expect("spawn");
+        // Once the shell has gone, the system can't say where it was.
+        let deadline = Instant::now() + TIMEOUT;
+        let mut folder = session.working_directory();
+        while Instant::now() < deadline && folder.as_deref() != Some("/usr/lib".as_ref()) {
+            std::thread::sleep(Duration::from_millis(20));
+            folder = session.working_directory();
+        }
+        assert_eq!(folder, Some("/usr/lib".into()));
     }
 
     #[test]

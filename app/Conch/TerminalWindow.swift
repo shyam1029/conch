@@ -28,7 +28,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window.contentMinSize = NSSize(
             width: min(320, contentSize.width), height: min(160, contentSize.height))
         window.collectionBehavior.insert(.fullScreenPrimary)
-        // Windows are restored by Conch itself later (M2 T11), not by AppKit.
+        // Windows are restored by Conch itself (WindowRestore), not by AppKit.
         window.isRestorable = false
         // The controller owns the window; AppKit mustn't release it on close as well.
         window.isReleasedWhenClosed = false
@@ -57,8 +57,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// This tab as it's saved for the next launch: its layout, each pane's profile and folder.
     func saved() -> SavedTab? {
         guard let layout = container.terminalLayout else { return nil }
-        let panes = layout.mapLeaves {
-            SavedTerminal(profile: $0.profile, folder: $0.workingDirectory())
+        let panes = layout.mapLeaves { view in
+            // A pane that hasn't started (yet) keeps the folder it was given.
+            let live = view.workingDirectory()
+            return SavedTerminal(profile: view.profile, folder: live.isEmpty ? view.folder : live)
         }
         let focused = focusedTerminal.flatMap { terminals.firstIndex(of: $0) } ?? 0
         return SavedTab(layout: panes, focused: focused)
@@ -330,15 +332,13 @@ final class TerminalWindows {
         let ordered = NSApp.orderedWindows.compactMap { $0.windowController as? TerminalWindowController }
         // Minimised windows aren't in `orderedWindows`: they go last.
         let all = ordered + controllers.filter { controller in !ordered.contains { $0 === controller } }
-        var seen = Set<ObjectIdentifier>()
         var windows: [SavedWindow] = []
+        // Each tab group once, where its front tab is in the order.
         for controller in all {
-            guard let window = controller.window, !seen.contains(ObjectIdentifier(window)) else {
-                continue
-            }
-            let group = window.tabbedWindows ?? [window]
-            group.forEach { seen.insert(ObjectIdentifier($0)) }
-            let front = window.tabGroup?.selectedWindow ?? window
+            guard let front = controller.window,
+                (front.tabGroup?.selectedWindow ?? front) === front
+            else { continue }
+            let group = front.tabbedWindows ?? [front]
             var tabs: [SavedTab] = []
             var selected = 0
             for tabWindow in group {
@@ -368,6 +368,7 @@ final class TerminalWindows {
             let frame = SavedWindows.placed(savedWindow.frame, on: screens)
             let content = NSWindow.contentRect(forFrameRect: frame, styleMask: styleMask).size
             var first: NSWindow?
+            var previous: NSWindow?
             var front: NSWindow?
             for (index, tab) in savedWindow.tabs.enumerated() {
                 let controller = makeController(contentSize: content, styleMask: styleMask)
@@ -375,17 +376,22 @@ final class TerminalWindows {
                 controller.shouldCascadeWindows = false
                 guard let window = controller.window else { continue }
                 window.setFrame(frame, display: false)
-                if let first {
-                    first.addTabbedWindow(window, ordered: .above)
+                if let previous {
+                    // After the tab before it, keeping the saved order.
+                    previous.addTabbedWindow(window, ordered: .above)
                 } else {
                     first = window
+                    // Its own window, even with "Prefer tabs: Always" (reset below).
+                    window.tabbingMode = .disallowed
                     controller.showWindow(nil)
                 }
+                previous = window
                 controller.restore(tab)
                 if index == savedWindow.selected {
                     front = window
                 }
             }
+            first?.tabbingMode = .automatic
             if let window = front ?? first {
                 window.tabGroup?.selectedWindow = window
                 fronts.append((window, frame))

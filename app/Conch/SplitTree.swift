@@ -207,14 +207,6 @@ extension SplitTree {
                 first: try first.mapLeaves(transform), second: try second.mapLeaves(transform))
         }
     }
-
-    /// How many splits deep the deepest pane is (0 for a single pane).
-    var depth: Int {
-        switch self {
-        case .leaf: 0
-        case .split(_, _, let first, let second): 1 + max(first.depth, second.depth)
-        }
-    }
 }
 
 /// A layout can be saved (for restoring windows) when its panes can.

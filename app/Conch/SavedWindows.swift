@@ -34,6 +34,11 @@ struct SavedWindows: Codable, Equatable, Sendable {
     static let maxWindows = 50
     static let maxTabs = 50
     static let maxPanes = 32
+    /// Panes in all windows together (each is a shell).
+    static let maxTotalPanes = 200
+    /// The largest plausible window, and how far from the origin one can be (points).
+    static let maxSide: CGFloat = 20_000
+    static let maxOffset: CGFloat = 100_000
 
     var version = Self.currentVersion
     var windows: [SavedWindow]
@@ -51,25 +56,33 @@ struct SavedWindows: Codable, Equatable, Sendable {
         return saved.checked()
     }
 
-    /// Within the limits, with choices that point nowhere fixed: tabs with too many panes and
-    /// windows without tabs (or without a usable frame) are dropped.
+    /// Within the limits, with choices that point nowhere fixed: tabs with too many panes (or
+    /// past the total), and windows without tabs or a plausible frame, are dropped.
     func checked() -> SavedWindows {
         var result = self
+        var totalPanes = 0
         result.windows = windows.prefix(Self.maxWindows).compactMap { window in
             var window = window
+            let frame = window.frame
+            // `size`, not `width`/`height`: those are never negative.
+            let sides = [frame.size.width, frame.size.height]
+            let corner = [frame.origin.x, frame.origin.y]
+            guard sides.allSatisfy({ $0.isFinite && $0 >= 1 && $0 <= Self.maxSide }),
+                corner.allSatisfy({ $0.isFinite && abs($0) <= Self.maxOffset })
+            else { return nil }
             window.tabs = window.tabs.prefix(Self.maxTabs).compactMap { tab in
                 let panes = tab.layout.leaves.count
-                guard panes <= Self.maxPanes else { return nil }
+                guard panes <= Self.maxPanes, totalPanes + panes <= Self.maxTotalPanes else {
+                    return nil
+                }
+                totalPanes += panes
                 var tab = tab
                 if !(0..<panes).contains(tab.focused) {
                     tab.focused = 0
                 }
                 return tab
             }
-            let frame = window.frame
-            let usable = [frame.minX, frame.minY, frame.width, frame.height].allSatisfy(\.isFinite)
-                && frame.width >= 1 && frame.height >= 1
-            guard usable, !window.tabs.isEmpty else { return nil }
+            guard !window.tabs.isEmpty else { return nil }
             if !window.tabs.indices.contains(window.selected) {
                 window.selected = 0
             }

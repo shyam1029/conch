@@ -26,15 +26,27 @@ final class WindowRestore {
             .appendingPathComponent("windows.json")
     }
 
-    /// The windows saved last time, if restoring is on and the file can be used.
+    /// The windows saved last time, if restoring is on and the file can be used. With restoring
+    /// off, forgets them. A file that can't be used (from a newer Conch, or damaged) is kept
+    /// beside it as `windows.json.bak` rather than replaced.
     func load() -> SavedWindows? {
-        guard configRestoreWindows(), let url = fileURL else { return nil }
+        guard let url = fileURL else { return nil }
+        guard configRestoreWindows() else {
+            forget(url)
+            return nil
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        guard size > 0, size <= SavedWindows.maxBytes, let data = try? Data(contentsOf: url) else {
+        let data = size <= SavedWindows.maxBytes ? try? Data(contentsOf: url) : nil
+        guard let data, let saved = SavedWindows.decode(data) else {
+            let backup = url.appendingPathExtension("bak")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.moveItem(at: url, to: backup)
+            log("Conch: the saved windows couldn't be read; kept as \(backup.lastPathComponent)")
             return nil
         }
         lastSaved = data
-        return SavedWindows.decode(data)
+        return saved
     }
 
     /// Starts saving every 30 seconds, so a crash loses little.
@@ -49,8 +61,7 @@ final class WindowRestore {
     func save() {
         guard let url = fileURL else { return }
         guard configRestoreWindows() else {
-            try? FileManager.default.removeItem(at: url)
-            lastSaved = nil
+            forget(url)
             return
         }
         guard let data = TerminalWindows.shared.savedState().encoded(), data != lastSaved else {
@@ -65,8 +76,18 @@ final class WindowRestore {
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
             lastSaved = data
         } catch {
-            FileHandle.standardOutput.write(
-                Data("Conch: couldn't save the windows: \(error.localizedDescription)\n".utf8))
+            log("Conch: couldn't save the windows: \(error.localizedDescription)")
         }
+    }
+
+    /// Deletes the saved windows, and any copy of an unreadable file: they list folders.
+    private func forget(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        try? FileManager.default.removeItem(at: url.appendingPathExtension("bak"))
+        lastSaved = nil
+    }
+
+    private func log(_ line: String) {
+        FileHandle.standardOutput.write(Data((line + "\n").utf8))
     }
 }
