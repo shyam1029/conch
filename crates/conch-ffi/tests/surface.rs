@@ -397,3 +397,23 @@ fn the_text_size_changes_per_terminal_and_resets() {
         "back to the config's size"
     );
 }
+
+#[test]
+fn a_surface_reports_its_title_and_foreground_program() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf '\\033]2;my title\\007'; set -m; sleep 5"),
+    );
+    assert!(
+        eventually(|| surface.title() == "my title"),
+        "{:?}",
+        surface.title()
+    );
+    assert!(eventually(|| surface.foreground_program() == "sleep"));
+}

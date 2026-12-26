@@ -550,6 +550,25 @@ impl TerminalSurface {
         self.stats.rows.load(Ordering::Relaxed)
     }
 
+    /// The title a program set (OSC 0 or 2), or empty if none (or the terminal didn't start).
+    pub fn title(&self) -> String {
+        self.running
+            .as_ref()
+            .ok()
+            .and_then(|running| running.session.title())
+            .unwrap_or_default()
+    }
+
+    /// The name of the program in the foreground if it isn't the shell (such as `vim`), or
+    /// empty: whether closing this terminal would interrupt something.
+    pub fn foreground_program(&self) -> String {
+        self.running
+            .as_ref()
+            .ok()
+            .and_then(|running| running.session.foreground_program().ok().flatten())
+            .unwrap_or_default()
+    }
+
     /// Whether the render thread is running (`false` after a bug stopped it, or if starting
     /// failed).
     pub fn is_rendering(&self) -> bool {

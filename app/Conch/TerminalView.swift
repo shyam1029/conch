@@ -15,6 +15,21 @@ final class TerminalView: NSView {
     var onExit: ((Int32) -> Void)?
     /// Called when this terminal gets keyboard focus (its window tracks the focused terminal).
     var onFocus: (() -> Void)?
+    /// Called when the terminal's title changes (see `title`).
+    var onTitleChange: ((String) -> Void)?
+    /// What the terminal is called: the title its program set (OSC 0/2), otherwise the program in
+    /// the foreground, otherwise the shell's name.
+    private(set) var title = TerminalView.shellName
+    /// Polls since the foreground program was last asked for (it's asked about once a second).
+    private var pollsSinceProgramCheck = 0
+    private var foregroundProgram = ""
+
+    /// The login shell's name (`zsh` for /bin/zsh), the title until there's a better one.
+    private static let shellName: String = {
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? ""
+        let name = (shell as NSString).lastPathComponent
+        return name.isEmpty ? "Conch" : name
+    }()
 
     private var surface: TerminalSurface?
 
@@ -251,10 +266,34 @@ final class TerminalView: NSView {
         }
         // No local reference to the surface is kept past this point, so `stop()` really
         // releases it (stopping the render thread) before the window closes.
+        updateTitle()
         if let code = surface?.pollExitCode() {
             end()
             onExit?(code)
         }
+    }
+
+    private func updateTitle() {
+        guard let surface else { return }
+        pollsSinceProgramCheck += 1
+        if pollsSinceProgramCheck >= 10 {
+            pollsSinceProgramCheck = 0
+            foregroundProgram = surface.foregroundProgram().toString()
+        }
+        let set = surface.title().toString()
+        let title =
+            !set.isEmpty ? set : !foregroundProgram.isEmpty ? foregroundProgram : Self.shellName
+        if title != self.title {
+            self.title = title
+            onTitleChange?(title)
+        }
+    }
+
+    /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
+    /// would interrupt it.
+    func runningProgram() -> String? {
+        let program = surface?.foregroundProgram().toString() ?? ""
+        return program.isEmpty ? nil : program
     }
 
     private func log(_ line: String) {
@@ -322,6 +361,17 @@ extension TerminalView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.control) && !flags.contains(.command) {
             keyDown(with: event)
+            return true
+        }
+        // ⌘1 to ⌘8 select that tab, ⌘9 the last one (as in Terminal.app and browsers).
+        if flags.intersection([.command, .shift, .option, .control]) == .command,
+            let digit = event.charactersIgnoringModifiers.flatMap(Int.init), (1...9).contains(digit),
+            let window, let tabs = window.tabbedWindows, tabs.count > 1
+        {
+            let index = digit == 9 ? tabs.count - 1 : digit - 1
+            if index < tabs.count {
+                tabs[index].makeKeyAndOrderFront(nil)
+            }
             return true
         }
         // ⌘= (⌘+ without Shift on many layouts) makes text bigger too; the menu item is ⌘+.

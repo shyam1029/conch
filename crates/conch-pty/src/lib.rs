@@ -169,6 +169,19 @@ impl Pty {
         self.child.id()
     }
 
+    /// The name of the program in the foreground when it isn't the shell itself, such as `vim`
+    /// or `ssh` (from the terminal's foreground process group; shells with job control give each
+    /// command its own group). `None` while the shell is waiting for input, or if it can't be told.
+    pub fn foreground_program(&self) -> Option<String> {
+        let group = rustix::termios::tcgetpgrp(&self.master).ok()?;
+        let shell = i32::try_from(self.child.id()).ok()?;
+        let group = group.as_raw_nonzero().get();
+        if group == shell {
+            return None;
+        }
+        process_name(group)
+    }
+
     /// The program's exit status if it has exited, without waiting.
     ///
     /// # Errors
@@ -245,6 +258,21 @@ fn open_pair(size: WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
 
     rustix::termios::tcsetwinsize(&master, size.to_winsize())?;
     Ok((master, slave))
+}
+
+/// A process's short name (as `ps -c` shows it), if it exists.
+fn process_name(pid: i32) -> Option<String> {
+    // PROC_PIDPATHINFO_MAXSIZE: room for any name proc_name returns.
+    let mut buffer = [0_u8; 4 * 1024];
+    let size = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: `buffer` is writable for `size` bytes; proc_name writes at most that many and
+    // returns how many it wrote (0 or less on failure).
+    let written = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), size) };
+    let written = usize::try_from(written)
+        .ok()
+        .filter(|&n| n > 0 && n <= buffer.len())?;
+    let name = String::from_utf8_lossy(&buffer[..written]).into_owned();
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
@@ -377,5 +405,31 @@ mod tests {
         drop(pty);
         // Killed *and* reaped: the process ID no longer exists at all (not even as a zombie).
         assert_eq!(rustix::process::test_kill_process(pid), Err(Errno::SRCH));
+    }
+
+    #[test]
+    fn the_foreground_program_is_reported_by_name() {
+        // With job control on (`set -m`), the shell runs `sleep` as the foreground job.
+        let pty = Pty::spawn(sh("printf READY; set -m; sleep 3"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut program = None;
+        while std::time::Instant::now() < deadline {
+            program = pty.foreground_program();
+            if program.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(program.as_deref(), Some("sleep"));
+    }
+
+    #[test]
+    fn a_shell_waiting_for_input_has_no_foreground_program() {
+        let pty = Pty::spawn(sh("printf READY; read x"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        assert_eq!(pty.foreground_program(), None);
     }
 }

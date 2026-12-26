@@ -271,6 +271,14 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
     }
 
+    public func title() -> RustString {
+        RustString(ptr: __swift_bridge__$TerminalSurface$title(ptr))
+    }
+
+    public func foregroundProgram() -> RustString {
+        RustString(ptr: __swift_bridge__$TerminalSurface$foreground_program(ptr))
+    }
+
     public func selectionText() -> Optional<RustString> {
         { let val = __swift_bridge__$TerminalSurface$selection_text(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
     }

@@ -94,6 +94,9 @@ mod ffi {
         fn poll_exit_code(&mut self) -> Option<i32>;
         #[swift_bridge(swift_name = "applyConfig")]
         fn apply_config(&mut self);
+        fn title(&self) -> String;
+        #[swift_bridge(swift_name = "foregroundProgram")]
+        fn foreground_program(&self) -> String;
         #[swift_bridge(swift_name = "adjustFontSize")]
         fn adjust_font_size(&mut self, steps: i32);
         #[swift_bridge(swift_name = "resetFontSize")]

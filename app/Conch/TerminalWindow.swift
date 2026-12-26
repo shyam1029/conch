@@ -12,6 +12,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private(set) weak var focusedTerminal: TerminalView?
     /// Called once the window has closed (to forget it).
     var onClose: ((TerminalWindowController) -> Void)?
+    /// The person confirmed closing although programs are running: close without asking again.
+    private var closeConfirmed = false
 
     init(contentSize: NSSize, styleMask: NSWindow.StyleMask) {
         let window = NSWindow(
@@ -49,12 +51,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             self.remove(view)
         }
         view.onFocus = { [weak self, weak view] in
-            self?.focusedTerminal = view
+            guard let self, let view else { return }
+            self.focusedTerminal = view
+            self.window?.title = view.title
+        }
+        view.onTitleChange = { [weak self, weak view] title in
+            guard let self, let view, self.focusedTerminal === view else { return }
+            self.window?.title = title
         }
         terminals.append(view)
         TerminalViews.shared.add(view)
         content.addSubview(view)
         focusedTerminal = view
+        window?.title = view.title
         window?.makeFirstResponder(view)
     }
 
@@ -74,6 +83,45 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if terminals.isEmpty {
             window?.close()
         }
+    }
+
+    /// The programs running in this window's terminals (other than their shells).
+    var runningPrograms: [String] {
+        terminals.compactMap { $0.runningProgram() }
+    }
+
+    /// Asks before closing a window (or tab) whose terminals are running programs: closing ends
+    /// them.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let programs = runningPrograms
+        if closeConfirmed || programs.isEmpty {
+            return true
+        }
+        let alert = NSAlert()
+        let isTab = (sender.tabbedWindows?.count ?? 1) > 1
+        alert.messageText = isTab ? "Close this tab?" : "Close this window?"
+        alert.informativeText = Self.describe(programs) + " will be ended."
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
+            guard response == .alertFirstButtonReturn, let self, let sender else { return }
+            self.closeConfirmed = true
+            sender.close()
+        }
+        return false
+    }
+
+    /// "vim is still running" / "2 programs (vim, ssh) are still running".
+    static func describe(_ programs: [String]) -> String {
+        if programs.count == 1 {
+            return "\u{201C}\(programs[0])\u{201D} is still running and"
+        }
+        return "\(programs.count) programs (\(programs.joined(separator: ", "))) are still running and"
+    }
+
+    /// The tab bar's + button.
+    @objc override func newWindowForTab(_ sender: Any?) {
+        TerminalWindows.shared.newTab()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -105,6 +153,31 @@ final class TerminalWindows {
     /// paste confirmation is key), if it's a terminal window.
     private var frontWindow: NSWindow? {
         controllers.first { $0.window?.isMainWindow == true }?.window
+    }
+
+    /// Every program running in any terminal (other than the shells), for confirming Quit.
+    var runningPrograms: [String] {
+        controllers.flatMap(\.runningPrograms)
+    }
+
+    /// Opens a new tab next to the window in front, with one terminal (a new window if there's
+    /// no terminal window in front).
+    @discardableResult
+    func newTab() -> TerminalWindowController {
+        guard let front = frontWindow else { return newWindow() }
+        let styleMask = front.styleMask.intersection([.titled, .closable, .miniaturizable, .resizable])
+        let content = front.contentRect(forFrameRect: front.frame).size
+        let controller = TerminalWindowController(contentSize: content, styleMask: styleMask)
+        controller.onClose = { [weak self] closed in
+            self?.controllers.removeAll { $0 === closed }
+        }
+        controllers.append(controller)
+        if let window = controller.window {
+            front.addTabbedWindow(window, ordered: .above)
+            window.makeKeyAndOrderFront(nil)
+        }
+        controller.addTerminal()
+        return controller
     }
 
     /// Opens a window with one terminal, sized to the config's `window-columns` and
