@@ -166,7 +166,10 @@ fn help_and_version() {
     let version = headless(&["--version"]);
     assert_eq!(
         stdout(&version),
-        "conch-headless 0.1.0 (libghostty-vt 1.1.0)\n"
+        format!(
+            "conch-headless {} (libghostty-vt 1.1.0)\n",
+            env!("CARGO_PKG_VERSION")
+        )
     );
 }
 

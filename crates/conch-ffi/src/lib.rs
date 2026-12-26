@@ -314,7 +314,7 @@ fn config_confirm_paste() -> bool {
     config::confirm_paste()
 }
 
-/// The Conch core version, for example `"0.1.0"`. Swift: `conchVersion()`.
+/// The Conch core version, for example `"0.2.0"`. Swift: `conchVersion()`.
 fn conch_version() -> String {
     conch_core::VERSION.to_owned()
 }

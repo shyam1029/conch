@@ -11,3 +11,5 @@ build/
 /vendor/
 # Images written when a GPU reference comparison fails
 *.actual.png
+# Release builds (scripts/release.sh)
+/dist/

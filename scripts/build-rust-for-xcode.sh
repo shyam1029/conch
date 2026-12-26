@@ -9,11 +9,13 @@ cd "$(dirname "$0")/.."
 
 scripts/fetch-libghostty.sh
 
-# Licence notices for third-party content compiled into the app (the bundled themes) travel with
-# it, in Contents/Resources.
+# Conch's licence and the notices for third-party code and content built into the app
+# (libghostty-vt, Rust crates, the bundled themes) travel with it, in Contents/Resources.
 if [ -n "${TARGET_BUILD_DIR:-}" ] && [ -n "${UNLOCALIZED_RESOURCES_FOLDER_PATH:-}" ]; then
     resources="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
     mkdir -p "${resources}"
+    cp LICENSE "${resources}/LICENSE.txt"
+    cp THIRD_PARTY_NOTICES.md "${resources}/ThirdPartyNotices.md"
     cp crates/conch-config/themes/THIRD_PARTY.md "${resources}/ThirdPartyThemes.md"
 fi
 
