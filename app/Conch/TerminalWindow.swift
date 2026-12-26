@@ -35,6 +35,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window.tabbingIdentifier = "conch-terminal"
         container = SplitContainerView(frame: NSRect(origin: .zero, size: contentSize))
         container.unfocusedOpacity = configUnfocusedSplitOpacity()
+        container.dimColor = Self.themeBackground()
         window.contentView = container
         super.init(window: window)
         window.delegate = self
@@ -68,6 +69,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             guard let self, let view, self.focusedTerminal === view else { return }
             self.window?.title = title
         }
+        view.onStartFailed = { [weak self, weak view] in
+            guard let self, let view else { return }
+            self.remove(view)
+        }
         TerminalViews.shared.add(view)
         return view
     }
@@ -84,9 +89,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         view.onExit = nil
         view.onFocus = nil
         view.onTitleChange = nil
+        view.onStartFailed = nil
         let next =
             [SplitDirection.left, .up, .right, .down].lazy
-            .compactMap { self.container.neighbor(of: view, toward: $0) }.first
+            .compactMap { self.container.adjacent(to: view, toward: $0) }.first
         view.end()
         guard container.remove(view) else {
             window?.close()
@@ -109,7 +115,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func splitDown(_ sender: Any?) { split(.vertical) }
 
     private func split(_ axis: SplitAxis) {
-        guard let current = focusedTerminal ?? terminals.last else { return }
+        // Not behind a sheet (a close confirmation, a paste confirmation).
+        guard window?.attachedSheet == nil, let current = focusedTerminal ?? terminals.last
+        else { return }
         let view = makeTerminal()
         container.split(current, axis: axis, adding: view)
         focus(view)
@@ -134,9 +142,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window?.makeFirstResponder(current)
     }
 
+    /// File > Close (⌘W): the focused pane in a split tab, otherwise the tab (or window).
+    @objc func closePaneOrTab(_ sender: Any?) {
+        if terminals.count > 1 {
+            closePane(sender)
+        } else {
+            window?.performClose(sender)
+        }
+    }
+
     /// Closes the focused pane, asking first if a program is running in it.
     @objc func closePane(_ sender: Any?) {
-        guard let view = focusedTerminal, let window else { return }
+        guard let view = focusedTerminal, let window, window.attachedSheet == nil else { return }
         guard let program = view.runningProgram() else {
             remove(view)
             return
@@ -152,9 +169,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Picks up a reloaded config's pane dimming.
+    /// Picks up a reloaded config's pane dimming (and the theme's background to dim toward).
     func applyConfig() {
         container.unfocusedOpacity = configUnfocusedSplitOpacity()
+        container.dimColor = Self.themeBackground()
+    }
+
+    /// The theme's background colour.
+    private static func themeBackground() -> NSColor {
+        let rgb = configBackgroundRgb()
+        return NSColor(
+            srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+            blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 
     /// The programs running in this window's terminals (other than their shells).
@@ -165,11 +191,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Asks before closing a window (or tab) whose terminals are running programs: closing ends
     /// them.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // ⌘W in a split tab closes the focused pane; the close button closes the tab.
-        if terminals.count > 1, let event = NSApp.currentEvent, event.type == .keyDown {
-            closePane(nil)
-            return false
-        }
         let programs = runningPrograms
         if programs.isEmpty {
             return true

@@ -31,6 +31,9 @@ public func configWindowSize(_ scale: Double) -> WindowSize {
 public func configUnfocusedSplitOpacity() -> Double {
     __swift_bridge__$config_unfocused_split_opacity()
 }
+public func configBackgroundRgb() -> UInt32 {
+    __swift_bridge__$config_background_rgb()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double

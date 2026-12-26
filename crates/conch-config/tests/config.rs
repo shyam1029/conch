@@ -362,7 +362,15 @@ fn a_broken_link_as_the_folder_gives_the_defaults_with_a_warning() {
 #[test]
 fn the_unfocused_split_opacity_is_between_0_and_1() {
     assert!((Config::default().unfocused_split_opacity - 0.85).abs() < f64::EPSILON);
-    for bad in ["1.5", "-0.1", "\"dim\""] {
+    for good in ["0", "1", "0.0", "1.0"] {
+        let loaded = parse(&format!("unfocused-split-opacity = {good}\n"));
+        assert!(
+            loaded.diagnostics.is_empty(),
+            "{good}: {:?}",
+            loaded.diagnostics
+        );
+    }
+    for bad in ["1.5", "-0.1", "\"dim\"", "nan", "inf"] {
         let loaded = parse(&format!("unfocused-split-opacity = {bad}\n"));
         assert!(loaded.has_errors(), "{bad}");
         assert!((loaded.config.unfocused_split_opacity - 0.85).abs() < f64::EPSILON);

@@ -22,6 +22,14 @@ final class SplitContainerView: NSView {
     var unfocusedOpacity: Double = 0.85 {
         didSet { updateDimming() }
     }
+    /// What panes without focus fade toward: the theme's background.
+    var dimColor: NSColor = .black {
+        didSet {
+            for pane in panes.values {
+                pane.dimColor = dimColor
+            }
+        }
+    }
 
     /// The terminals, first to last (left to right, top to bottom).
     var terminals: [TerminalView] {
@@ -55,7 +63,16 @@ final class SplitContainerView: NSView {
         return tree != nil
     }
 
-    /// The terminal next to `terminal` in `direction`, if any.
+    /// The terminal next to `terminal` in `direction` as the panes are laid out (even while one
+    /// is zoomed), if any.
+    func adjacent(to terminal: TerminalView, toward direction: SplitDirection) -> TerminalView? {
+        guard let id = tree?.neighbor(of: ObjectIdentifier(terminal), toward: direction, in: bounds)
+        else { return nil }
+        return panes[id]?.terminal
+    }
+
+    /// The terminal next to `terminal` in `direction`, if any (none while a pane is zoomed: only
+    /// it is visible).
     func neighbor(of terminal: TerminalView, toward direction: SplitDirection) -> TerminalView? {
         guard zoomed == nil,
             let id = tree?.neighbor(of: ObjectIdentifier(terminal), toward: direction, in: bounds)
@@ -77,6 +94,7 @@ final class SplitContainerView: NSView {
 
     private func add(_ terminal: TerminalView) {
         let pane = PaneView(terminal: terminal)
+        pane.dimColor = dimColor
         panes[ObjectIdentifier(terminal)] = pane
         addSubview(pane, positioned: .below, relativeTo: dividerViews.first)
     }
@@ -140,11 +158,16 @@ private final class PaneView: NSView {
     let terminal: TerminalView
     private let overlay = DimOverlay()
 
+    /// The colour it fades toward.
+    var dimColor: NSColor = .black {
+        didSet { overlay.layer?.backgroundColor = dimColor.cgColor }
+    }
+
     /// How much the pane is dimmed: 0 (not at all) to 1 (hidden).
     var dimming: Double = 0 {
         didSet {
             overlay.isHidden = dimming <= 0
-            overlay.layer?.opacity = Float(dimming)
+            overlay.alphaValue = CGFloat(dimming)
         }
     }
 

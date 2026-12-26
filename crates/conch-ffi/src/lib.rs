@@ -77,6 +77,8 @@ mod ffi {
         fn config_window_size(scale: f64) -> WindowSize;
         #[swift_bridge(swift_name = "configUnfocusedSplitOpacity")]
         fn config_unfocused_split_opacity() -> f64;
+        #[swift_bridge(swift_name = "configBackgroundRgb")]
+        fn config_background_rgb() -> u32;
     }
 
     extern "Rust" {
@@ -215,6 +217,11 @@ fn config_window_size(scale: f64) -> WindowSize {
 /// Swift: `configUnfocusedSplitOpacity()`.
 fn config_unfocused_split_opacity() -> f64 {
     config::unfocused_split_opacity()
+}
+
+/// Swift: `configBackgroundRgb()`: the theme's background as `0xRRGGBB`.
+fn config_background_rgb() -> u32 {
+    config::background_rgb()
 }
 
 /// Swift: `configConfirmPaste()`.

@@ -17,6 +17,8 @@ final class TerminalView: NSView {
     var onFocus: (() -> Void)?
     /// Called when the terminal's title changes (see `title`).
     var onTitleChange: ((String) -> Void)?
+    /// Called once the person has seen why the terminal couldn't start.
+    var onStartFailed: (() -> Void)?
     /// What the terminal is called: the title its program set (OSC 0/2), otherwise the program in
     /// the foreground, otherwise the shell's name.
     private(set) var title = TerminalView.shellName
@@ -154,7 +156,9 @@ final class TerminalView: NSView {
         lastSize = size
         reportedFirstFrame = false
         reportedRendererStopped = false
-        surface.setFocused(window.isKeyWindow)
+        // Focused only as the window's first responder (it becomes that just below, or the
+        // window's controller makes it so); a split window has one focused pane.
+        surface.setFocused(window.isKeyWindow && window.firstResponder === self)
         // Visibility isn't sent now: a window that's still being shown reports itself occluded,
         // and the notification that it became visible may already have been posted. The render
         // thread assumes visible; `poll()` and occlusion notifications keep it up to date.
@@ -205,8 +209,9 @@ final class TerminalView: NSView {
         alert.alertStyle = .critical
         alert.messageText = "The terminal couldn't start"
         alert.informativeText = message
-        alert.beginSheetModal(for: window) { [weak window] _ in
-            window?.close()
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            // Its window controller takes the pane away (closing the window if it was the last).
+            self?.onStartFailed?()
         }
     }
 
@@ -224,7 +229,9 @@ final class TerminalView: NSView {
         // A closed window isn't always taken out of the view hierarchy right away: stop the shell
         // when it closes (its window controller ends it too).
         watch(NSWindow.willCloseNotification) { $0.end() }
-        watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
+        watch(NSWindow.didBecomeKeyNotification) { view in
+            view.surface?.setFocused(view.window?.firstResponder === view)
+        }
         watch(NSWindow.didResignKeyNotification) { view in
             view.cancelComposition()
             view.keysDown = []
@@ -412,6 +419,7 @@ extension TerminalView {
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted {
+            surface?.setFocused(window?.isKeyWindow == true)
             onFocus?()
         }
         return accepted
@@ -421,7 +429,11 @@ extension TerminalView {
     override func resignFirstResponder() -> Bool {
         cancelComposition()
         keysDown = []
-        return super.resignFirstResponder()
+        let resigned = super.resignFirstResponder()
+        if resigned {
+            surface?.setFocused(false)
+        }
+        return resigned
     }
 
     private func send(_ event: NSEvent, action: UInt8, text: String) {

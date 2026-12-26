@@ -39,14 +39,27 @@ struct ConchApp: App {
                 Button("New Tab") { TerminalWindows.shared.newTab() }
                     .keyboardShortcut("t", modifiers: .command)
             }
+            CommandGroup(replacing: .saveItem) {
+                // Conch's own Close: the focused pane in a split tab, otherwise the tab. (It
+                // replaces AppKit's, whose ⌥ alternate is Close All.)
+                Button("Close") {
+                    // By key window, not the responder chain: with a panel such as About in
+                    // front, the chain would reach the terminal window behind it.
+                    guard let key = NSApp.keyWindow else { return }
+                    if let terminal = key.windowController as? TerminalWindowController {
+                        terminal.closePaneOrTab(nil)
+                    } else {
+                        key.performClose(nil)
+                    }
+                }
+                .keyboardShortcut("w", modifiers: .command)
+            }
             CommandMenu("Shell") {
                 // Sent to the key window's controller (its window's next responder).
                 Button("Split Right") { send(#selector(TerminalWindowController.splitRight(_:))) }
                     .keyboardShortcut("d", modifiers: .command)
                 Button("Split Down") { send(#selector(TerminalWindowController.splitDown(_:))) }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                Button("Close Pane") { send(#selector(TerminalWindowController.closePane(_:))) }
-                    .keyboardShortcut("w", modifiers: [.command, .option])
                 Divider()
                 Button("Select Pane on the Left") {
                     send(#selector(TerminalWindowController.selectPaneLeft(_:)))
