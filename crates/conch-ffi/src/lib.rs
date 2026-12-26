@@ -99,6 +99,19 @@ mod ffi {
         #[swift_bridge(swift_name = "applyConfig")]
         fn apply_config(&mut self);
         fn title(&self) -> String;
+        fn find(&self, text: String);
+        #[swift_bridge(swift_name = "findNext")]
+        fn find_next(&self);
+        #[swift_bridge(swift_name = "findPrevious")]
+        fn find_previous(&self);
+        #[swift_bridge(swift_name = "endFind")]
+        fn end_find(&self);
+        #[swift_bridge(swift_name = "searchTotal")]
+        fn search_total(&self) -> u64;
+        #[swift_bridge(swift_name = "searchSelected")]
+        fn search_selected(&self) -> i64;
+        #[swift_bridge(swift_name = "isSearching")]
+        fn is_searching(&self) -> bool;
         #[swift_bridge(swift_name = "foregroundProgram")]
         fn foreground_program(&self) -> String;
         #[swift_bridge(swift_name = "adjustFontSize")]

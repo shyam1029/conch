@@ -532,8 +532,8 @@ impl Session {
     /// # Errors
     ///
     /// [`SessionError::Closed`] if the session has stopped.
-    pub fn find(&self, text: &str) -> Result<(), SessionError> {
-        self.send(Message::Find(text.to_owned()))
+    pub fn find(&self, text: impl Into<String>) -> Result<(), SessionError> {
+        self.send(Message::Find(text.into()))
     }
 
     /// Selects the next match, toward older output (wrapping), and scrolls to it.

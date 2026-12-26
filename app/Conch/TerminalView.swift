@@ -311,6 +311,39 @@ final class TerminalView: NSView {
         }
     }
 
+    // MARK: - Find (the find bar drives these)
+
+    /// Finds `text` on screen and in the scrollback, highlighting the matches.
+    func find(_ text: String) {
+        surface?.find(text)
+    }
+
+    /// Selects the next (older) match and scrolls to it.
+    func findNext() {
+        surface?.findNext()
+    }
+
+    /// Selects the previous (newer) match and scrolls to it.
+    func findPrevious() {
+        surface?.findPrevious()
+    }
+
+    /// Closes the search: no more highlights.
+    func endFind() {
+        surface?.endFind()
+    }
+
+    /// The search's progress for the find bar: matches found, the selected one's place (newest
+    /// first, or nil), and whether it's still looking through the scrollback.
+    func searchStatus() -> (total: Int, selected: Int?, searching: Bool) {
+        guard let surface else { return (0, nil, false) }
+        let selected = surface.searchSelected()
+        return (
+            Int(clamping: surface.searchTotal()), selected < 0 ? nil : Int(clamping: selected),
+            surface.isSearching()
+        )
+    }
+
     /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
     /// would interrupt it.
     func runningProgram() -> String? {

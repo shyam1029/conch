@@ -550,6 +550,63 @@ impl TerminalSurface {
         self.stats.rows.load(Ordering::Relaxed)
     }
 
+    /// Finds `text` on screen and in the scrollback (opening the search); empty finds nothing.
+    pub fn find(&self, text: String) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.find(text);
+        }
+    }
+
+    /// Selects the next (older) match and scrolls to it.
+    pub fn find_next(&self) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.find_next();
+        }
+    }
+
+    /// Selects the previous (newer) match and scrolls to it.
+    pub fn find_previous(&self) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.find_previous();
+        }
+    }
+
+    /// Closes the search (no more highlights).
+    pub fn end_find(&self) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.end_find();
+        }
+    }
+
+    fn search_state(&self) -> conch_core::SearchState {
+        self.running.as_ref().map_or_else(
+            |_| conch_core::SearchState::default(),
+            |running| running.session.search_state(),
+        )
+    }
+
+    /// How many matches the search has found so far (0 without a search).
+    pub fn search_total(&self) -> u64 {
+        u64::try_from(self.search_state().total).unwrap_or(u64::MAX)
+    }
+
+    /// The selected match's place, newest first (0 is the newest), or -1 if none is selected.
+    pub fn search_selected(&self) -> i64 {
+        self.search_state()
+            .selected
+            .and_then(|index| i64::try_from(index).ok())
+            .unwrap_or(-1)
+    }
+
+    /// Whether the search is still looking through the scrollback.
+    pub fn is_searching(&self) -> bool {
+        self.search_state().searching
+    }
+
     /// The title a program set (OSC 0 or 2), or empty if none (or the terminal didn't start).
     pub fn title(&self) -> String {
         self.running
@@ -623,6 +680,8 @@ fn start(
     // The config's terminal settings (scrollback, default cursor, Option-as-Alt) from the start.
     // Fails only if the session has already stopped.
     let _ = session.configure(crate::config::terminal_settings());
+    // Search matches are drawn by the render thread. Fails only if the session has stopped.
+    let _ = session.set_highlight_sink(Box::new(sender.highlight_sink()));
     stats.scale.store(scale.to_bits(), Ordering::Relaxed);
     let resizer = session.resizer();
     let grid_stats = Arc::clone(stats);

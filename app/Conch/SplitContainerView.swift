@@ -80,6 +80,16 @@ final class SplitContainerView: NSView {
         return panes[id]?.terminal
     }
 
+    /// Shows (or focuses) the find bar on `terminal`'s pane.
+    func showFindBar(for terminal: TerminalView) {
+        panes[ObjectIdentifier(terminal)]?.showFindBar()
+    }
+
+    /// Whether `terminal`'s pane shows the find bar.
+    func hasFindBar(_ terminal: TerminalView) -> Bool {
+        panes[ObjectIdentifier(terminal)]?.findBar != nil
+    }
+
     /// Zooms `terminal`'s pane to fill the tab, or back if it's zoomed. A single pane doesn't
     /// zoom.
     func toggleZoom(_ terminal: TerminalView) {
@@ -157,6 +167,30 @@ final class SplitContainerView: NSView {
 private final class PaneView: NSView {
     let terminal: TerminalView
     private let overlay = DimOverlay()
+    /// The find bar, while it's open.
+    private(set) var findBar: FindBar?
+
+    /// Opens the find bar at the top right (or focuses it if it's open).
+    func showFindBar() {
+        if findBar == nil {
+            let bar = FindBar(terminal: terminal)
+            let margin: CGFloat = 10
+            let width = min(bar.frame.width, max(bounds.width - 2 * margin, 200))
+            bar.frame = NSRect(
+                x: bounds.maxX - width - margin, y: bounds.maxY - bar.frame.height - margin,
+                width: width, height: bar.frame.height)
+            bar.autoresizingMask = [.minXMargin, .minYMargin]
+            bar.onClose = { [weak self] in
+                guard let self else { return }
+                self.findBar?.removeFromSuperview()
+                self.findBar = nil
+                self.window?.makeFirstResponder(self.terminal)
+            }
+            addSubview(bar)
+            findBar = bar
+        }
+        findBar?.focus()
+    }
 
     /// The colour it fades toward.
     var dimColor: NSColor = .black {
