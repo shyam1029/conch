@@ -2,13 +2,15 @@
 # Builds a Conch release from a fresh clone of its tag and, with --publish, publishes it.
 #
 #   scripts/release.sh 0.2.0             check, tag (locally), build, test, package into dist/
-#   scripts/release.sh 0.2.0 --publish   the same, then push the tag and create the GitHub
-#                                        release (a pre-release for 0.x), after you confirm
+#   scripts/release.sh 0.2.0 --publish   the same (a fresh build: the zip isn't byte-identical to
+#                                        an earlier run's), then push the tag and create the
+#                                        GitHub release (a pre-release for 0.x), after you confirm
 #
 # It refuses unless this is a clean `main` equal to `origin/main`, and Cargo.toml, the Xcode
 # project and CHANGELOG.md all name the version, and THIRD_PARTY_NOTICES.md is up to date. The
-# app is built from a fresh clone of the tag (nothing uncommitted can slip in), after the full
-# checks, and signed ad hoc: 0.x builds aren't signed with an Apple Developer ID (see README.md).
+# app is built from a fresh clone of the tag (nothing uncommitted can slip in) with libghostty-vt
+# downloaded and verified afresh, after the full checks, and signed ad hoc: 0.x builds aren't
+# signed with an Apple Developer ID (see README.md). A failed run removes the tag it created.
 # Needs: Xcode, the Rust toolchain, cargo-nextest, cargo-deny, minisign, and gh for --publish.
 set -euo pipefail
 
@@ -35,7 +37,28 @@ fail() {
 }
 step() { printf '\n==> %s\n' "$*"; }
 
+# The tag this run created (removed again if the run fails) and the temporary clone.
+CREATED_TAG=""
+WORK=""
+cleanup() {
+    local status=$?
+    [[ -n "${WORK}" ]] && rm -rf "${WORK}"
+    if [[ ${status} -ne 0 && -n "${CREATED_TAG}" ]]; then
+        git -C "${ROOT}" tag -d "${CREATED_TAG}" >/dev/null && echo "removed tag ${CREATED_TAG} (this run failed)" >&2
+    fi
+}
+trap cleanup EXIT
+
 cd "${ROOT}"
+
+step "Checking the tools"
+for tool in git cargo cargo-nextest cargo-deny xcodebuild minisign python3 ditto codesign lipo; do
+    command -v "${tool}" >/dev/null || fail "${tool} isn't installed"
+done
+if [[ -n "${PUBLISH}" ]]; then
+    command -v gh >/dev/null || fail "gh isn't installed (needed to publish)"
+    gh auth status >/dev/null 2>&1 || fail "gh isn't logged in (gh auth login)"
+fi
 
 step "Checking the repository"
 [[ "$(git branch --show-current)" == "main" ]] || fail "not on main"
@@ -62,10 +85,11 @@ step "Tagging ${TAG}"
 HEAD_COMMIT="$(git rev-parse HEAD)"
 if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
     [[ "$(git rev-parse "${TAG}^{commit}")" == "${HEAD_COMMIT}" ]] ||
-        fail "tag ${TAG} already exists on another commit"
+        fail "tag ${TAG} already exists on another commit (if it was never pushed: git tag -d ${TAG})"
     echo "tag ${TAG} is already on this commit"
 else
     git tag -a "${TAG}" -m "Conch ${VERSION}"
+    CREATED_TAG="${TAG}"
     echo "tagged ${TAG} (not pushed)"
 fi
 # The commit origin's tag points to, if origin has one (peeled for an annotated tag).
@@ -77,13 +101,10 @@ fi
 
 step "Cloning ${TAG}"
 WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
 git clone --quiet --no-local --branch "${TAG}" "${ROOT}" "${WORK}/conch"
-# The libghostty-vt already downloaded here saves fetching it again; the build verifies it.
-if [[ -d vendor ]]; then
-    cp -R vendor "${WORK}/conch/vendor"
-fi
 cd "${WORK}/conch"
+# Downloaded and its signature checked again: never the (untracked) copy in this checkout.
+scripts/fetch-libghostty.sh
 
 step "Running the checks"
 cargo fmt --all --check
@@ -93,7 +114,7 @@ cargo test --locked -p conch-ffi --test config --test surface --test surface_con
 cargo test --workspace --doc --exclude conch-vt-sys --locked
 cargo deny check
 scripts/gen-swift-bindings.sh >/dev/null
-git diff --quiet -- app/Conch/Generated app/ConchFFI ||
+[[ -z "$(git status --porcelain -- app/Conch/Generated app/ConchFFI)" ]] ||
     fail "the generated Swift bindings in the tag are out of date"
 xcodebuild test -quiet -project app/Conch.xcodeproj -scheme Conch -destination 'platform=macOS' \
     -derivedDataPath app/build/DerivedData
@@ -126,10 +147,14 @@ ditto -c -k --sequesterRsrc --keepParent "${APP}" "${DIST}/${ZIP}"
 ### Installing
 
 Requires macOS 14 or later on Apple Silicon. Download \`${ZIP}\`, unzip it and move Conch.app to
-Applications. This build isn't signed with an Apple Developer ID, so the first time: open it
-once, then **System Settings > Privacy & Security > Open Anyway** (macOS 15 or later), or
-Control-click > Open (macOS 14). Check the download with
-\`shasum -a 256 -c ${ZIP}.sha256\`.
+Applications. This build isn't signed with an Apple Developer ID, so the first time:
+
+- **macOS 15 or later:** open it once and click **Done** in the dialog, then **System Settings >
+  Privacy & Security > Open Anyway**, and confirm with your password.
+- **macOS 14:** Control-click Conch.app, choose **Open**, then **Open** again.
+- Or: \`xattr -dr com.apple.quarantine /Applications/Conch.app\`
+
+Check the download with \`shasum -a 256 -c ${ZIP}.sha256\`.
 EOF
 } >"${NOTES}"
 cd "${ROOT}"
@@ -148,9 +173,11 @@ step "Publishing"
 prerelease=()
 [[ "${VERSION}" == 0.* ]] && prerelease=(--prerelease)
 echo "This pushes tag ${TAG} to origin and creates a public GitHub release with ${ZIP}."
-read -r -p "Type ${VERSION} to publish: " answer
+read -r -p "Type ${VERSION} to publish: " answer || fail "not published"
 [[ "${answer}" == "${VERSION}" ]] || fail "not published"
 git push origin "refs/tags/${TAG}"
+# Pushed: the tag stays even if creating the release fails (run again to retry).
+CREATED_TAG=""
 gh release create "${TAG}" "${DIST}/${ZIP}" "${DIST}/${ZIP}.sha256" --verify-tag \
     --title "Conch ${VERSION}" --notes-file "${NOTES}" ${prerelease[@]+"${prerelease[@]}"}
 echo "published: $(gh release view "${TAG}" --json url --jq .url)"

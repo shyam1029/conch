@@ -36,11 +36,11 @@ Requirements: **macOS 14 (Sonoma) or later on Apple Silicon.**
 3. Unzip it and move **Conch.app** to Applications.
 4. **The first time you open it**, macOS says it can't check Conch for malicious software,
    because 0.x builds aren't signed with an Apple Developer ID. To open it anyway:
-   - **macOS 15 or later:** open Conch once (it's blocked), then go to **System Settings >
-     Privacy & Security**, scroll down to the message about Conch and click **Open Anyway**,
-     then confirm.
+   - **macOS 15 or later:** open Conch once; in the dialog that says it was blocked, click
+     **Done** (not Move to Trash). Then go to **System Settings > Privacy & Security**, scroll
+     down to the message about Conch, click **Open Anyway** and confirm with your password.
    - **macOS 14:** Control-click Conch.app in Finder, choose **Open**, then **Open** again.
-   - Or, in Terminal: `xattr -d com.apple.quarantine /Applications/Conch.app`
+   - Or, in Terminal: `xattr -dr com.apple.quarantine /Applications/Conch.app`
 
    You only do this once. Signed and notarized builds are planned for 1.0.
 
@@ -85,7 +85,7 @@ Custom keybindings are planned.
 
 ## Building from source
 
-You need Xcode (with its command-line tools), [rustup](https://rustup.rs) (the pinned toolchain
+You need Xcode 26 or later (with its command-line tools), [rustup](https://rustup.rs) (the pinned toolchain
 installs itself from `rust-toolchain.toml`) and `minisign` (`brew install minisign`, to verify the
 libghostty-vt download).
 

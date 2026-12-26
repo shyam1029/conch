@@ -1,7 +1,9 @@
 """Writes THIRD_PARTY_NOTICES.md: the licences of everything built into Conch.app.
 
-The Rust crates the app library (conch-ffi) depends on at run time, with each crate's own licence
-files, and libghostty-vt (licenses/libghostty-vt-LICENSE). Run by scripts/gen-notices.sh.
+libghostty-vt and the projects built into it, the Rust standard library, and the Rust crates the
+app library (conch-ffi) depends on at run time, with each crate's own licence files (or, for
+crates published without them, licenses/<project>; see licenses/README.md). Run by
+scripts/gen-notices.sh; fails if a crate's licence text can't be found.
 """
 
 import json
@@ -20,6 +22,35 @@ def licence_dir(root: str, name: str, directory: str) -> str:
     if name.startswith("swift-bridge"):
         return os.path.join(root, "licenses", "swift-bridge")
     return directory
+
+
+# Built into libghostty-vt's static library, linked into the app: (title, what, licenses/ folder).
+LIBGHOSTTY_PARTS = [
+    ("simdutf 9.0.0", "Fast Unicode validation and conversion.", "simdutf"),
+    ("Highway 1.2.0", "Portable SIMD.", "highway"),
+    ("Wuffs 0.4.0-alpha.10", "Wrangling Untrusted File Formats Safely.", "wuffs"),
+    ("uucode", "Unicode data and algorithms.", "uucode"),
+    ("Zig 0.17.0 compiler-rt", "The Zig compiler's runtime library.", "zig"),
+]
+
+
+def licence_files(directory: str) -> list:
+    return sorted(
+        f for f in os.listdir(directory)
+        if f.lower().startswith(LICENSE_PREFIXES) and os.path.isfile(os.path.join(directory, f))
+    )
+
+
+def quoted(directory: str, files: list) -> list:
+    """The files' texts, each in a code block fenced longer than any backtick run inside it."""
+    lines = []
+    for name in files:
+        text = open(os.path.join(directory, name), encoding="utf-8", errors="replace").read()
+        fence = "```"
+        while fence in text:
+            fence += "`"
+        lines += [f"`{name}`:", "", f"{fence}text", text.rstrip(), fence, ""]
+    return lines
 
 
 def main() -> None:
@@ -57,13 +88,24 @@ def main() -> None:
         "",
         "Terminal emulation (parsing and screen state), from Ghostty: https://ghostty.org",
         "",
-        "```text",
-        open(os.path.join(root, "licenses", "libghostty-vt-LICENSE"), encoding="utf-8").read().rstrip(),
-        "```",
+    ]
+    licenses = os.path.join(root, "licenses")
+    lines += quoted(os.path.join(licenses, "libghostty-vt"), ["LICENSE"])
+    lines += ["### Built into libghostty-vt", ""]
+    for title, what, folder in LIBGHOSTTY_PARTS:
+        directory = os.path.join(licenses, folder)
+        files = licence_files(directory)
+        if not files:
+            sys.exit(f"error: no licence files in licenses/{folder}")
+        lines += [f"#### {title}", "", what, ""] + quoted(directory, files)
+    lines += [
+        "## The Rust standard library",
         "",
-        "## Rust crates",
+        "Compiled into the app (Rust 1.100.0).",
         "",
     ]
+    lines += quoted(os.path.join(licenses, "rust"), ["COPYRIGHT", "LICENSE-APACHE", "LICENSE-MIT"])
+    lines += ["## Rust crates", ""]
     for crate in crates:
         directory = os.path.dirname(crate["manifest_path"])
         own = [f for f in os.listdir(directory) if f.lower().startswith(LICENSE_PREFIXES)]
@@ -79,10 +121,11 @@ def main() -> None:
             lines.append(f"Source: {crate['repository']}")
         lines.append("")
         if not files:
-            lines += ["(The crate doesn't include a licence file; its licence is named above.)", ""]
-        for name in files:
-            text = open(os.path.join(directory, name), encoding="utf-8", errors="replace").read()
-            lines += [f"`{name}`:", "", "```text", text.rstrip(), "```", ""]
+            sys.exit(
+                f"error: {crate['name']} {crate['version']} ships no licence file: copy its "
+                "licence texts into licenses/ and map it in licence_dir() (see licenses/README.md)"
+            )
+        lines += quoted(directory, files)
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(lines).rstrip() + "\n")
     print(f"{len(crates)} crates and libghostty-vt written to {os.path.relpath(out, root)}")
