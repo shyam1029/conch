@@ -13,7 +13,7 @@ use conch_core::TerminalSettings;
 static CURRENT: Mutex<Option<Config>> = Mutex::new(None);
 /// The theme's colours for each appearance, read when the config was last loaded or reloaded
 /// (theme files are read once per load, not per terminal).
-static THEMES: Mutex<Option<Themes>> = Mutex::new(None);
+static THEMES: Mutex<Option<AllThemes>> = Mutex::new(None);
 /// Whether the system appearance is dark (picks the half of a `light:…,dark:…` theme pair).
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -67,7 +67,7 @@ pub fn current() -> Config {
         .unwrap_or_default()
 }
 
-fn store(config: Config, themes: Themes) {
+fn store(config: Config, themes: AllThemes) {
     *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(config);
     *THEMES.lock().unwrap_or_else(PoisonError::into_inner) = Some(themes);
 }
@@ -79,32 +79,54 @@ struct Themes {
     dark: ThemeColors,
 }
 
-impl Themes {
-    /// Reads the theme(s) `config` names, from the `themes` folder next to `config_path` or the
-    /// bundled ones. A theme that can't be used gives the default colours and a warning.
+/// The top level's themes and those of profiles that set a theme.
+#[derive(Debug, Clone, Default)]
+struct AllThemes {
+    top: Themes,
+    profiles: std::collections::HashMap<String, Themes>,
+}
+
+impl AllThemes {
+    /// Reads the themes `config` names (the top level's and each profile's), from the `themes`
+    /// folder next to `config_path` or the bundled ones. A theme that can't be used gives the
+    /// default colours and a warning.
     fn resolve(config: &Config, config_path: &Path) -> (Self, Vec<String>) {
         let dir = config_path.parent().map(|folder| folder.join("themes"));
         let mut warnings = Vec::new();
-        let mut read = |name: &str| {
-            find_theme(name, dir.as_deref()).unwrap_or_else(|problem| {
-                warnings.push(format!("warning: {problem}; using the default colours"));
-                ThemeColors::default()
-            })
-        };
-        let themes = match &config.theme {
-            Theme::Single(name) => {
-                let colors = read(name);
-                Self {
-                    light: colors.clone(),
-                    dark: colors,
+        let mut read = |theme: &Theme, whose: &str| {
+            let mut one = |name: &str| {
+                find_theme(name, dir.as_deref()).unwrap_or_else(|problem| {
+                    warnings.push(format!(
+                        "warning: {whose}{problem}; using the default colours"
+                    ));
+                    ThemeColors::default()
+                })
+            };
+            match theme {
+                Theme::Single(name) => {
+                    let colors = one(name);
+                    Themes {
+                        light: colors.clone(),
+                        dark: colors,
+                    }
                 }
+                Theme::Pair { light, dark } => Themes {
+                    light: one(light),
+                    dark: one(dark),
+                },
             }
-            Theme::Pair { light, dark } => Self {
-                light: read(light),
-                dark: read(dark),
-            },
         };
-        (themes, warnings)
+        let top = read(&config.theme, "");
+        let profiles = config
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let theme = profile.theme.as_ref()?;
+                let whose = format!("[profile.{}] ", profile.name.escape_debug());
+                Some((profile.name.clone(), read(theme, &whose)))
+            })
+            .collect();
+        (Self { top, profiles }, warnings)
     }
 }
 
@@ -118,13 +140,13 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn load_at_launch_from(path: &Path) -> ConfigReport {
     match load_or_create(path) {
         Ok(loaded) => {
-            let (themes, warnings) = Themes::resolve(&loaded.config, path);
+            let (themes, warnings) = AllThemes::resolve(&loaded.config, path);
             let report = report(path, &loaded, true, warnings);
             store(loaded.config, themes);
             report
         }
         Err(err) => {
-            store(Config::default(), Themes::default());
+            store(Config::default(), AllThemes::default());
             ConfigReport::problem(path, format!("error: {err}; using the defaults"), true)
         }
     }
@@ -151,7 +173,7 @@ pub fn reload_from(path: &Path) -> ConfigReport {
     if !applied {
         return report(path, &loaded, false, Vec::new());
     }
-    let (themes, warnings) = Themes::resolve(&loaded.config, path);
+    let (themes, warnings) = AllThemes::resolve(&loaded.config, path);
     let report = report(path, &loaded, true, warnings);
     store(loaded.config, themes);
     report
@@ -190,6 +212,9 @@ fn report(
         messages.push(warning);
     }
     messages.extend(theme_warnings);
+    if applied {
+        messages.extend(profile_warnings(&loaded.config));
+    }
     ConfigReport {
         path: path.display().to_string(),
         messages: messages.join("\n"),
@@ -224,12 +249,14 @@ pub fn set_dark_appearance(dark: bool) {
     DARK.store(dark, Ordering::Relaxed);
 }
 
-/// The colours of the theme in effect, for the current appearance.
-fn current_theme() -> ThemeColors {
+/// The colours of `profile`'s theme (the top level's if it sets none, or for ""), for the
+/// current appearance.
+fn current_theme(profile: &str) -> ThemeColors {
     let themes = THEMES.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(themes) = themes.as_ref() else {
         return ThemeColors::default();
     };
+    let themes = themes.profiles.get(profile).unwrap_or(&themes.top);
     if DARK.load(Ordering::Relaxed) {
         themes.dark.clone()
     } else {
@@ -246,8 +273,8 @@ fn rgb(color: Color) -> conch_vt::Rgb {
 }
 
 /// The theme's colours the renderer applies (selection, text under the cursor).
-pub fn theme_overrides() -> conch_render::ThemeOverrides {
-    let theme = current_theme();
+pub fn theme_overrides(profile: &str) -> conch_render::ThemeOverrides {
+    let theme = current_theme(profile);
     conch_render::ThemeOverrides {
         selection_background: theme.selection_background.map(rgb),
         selection_foreground: theme.selection_foreground.map(rgb),
@@ -257,12 +284,14 @@ pub fn theme_overrides() -> conch_render::ThemeOverrides {
 
 /// The content size, in points, of a new window showing the config's `window-columns` by
 /// `window-rows` cells (with its font and padding) at `scale` pixels per point. Rounded up, so the
-/// view's pixel size fits exactly that many cells. (The app fits it to the screen.)
-pub fn window_content_size(scale: f64) -> crate::WindowSize {
+/// view's pixel size fits exactly that many cells, with `profile`'s font ("" for the
+/// top-level one). (The app fits it to the screen.)
+pub fn window_content_size(scale: f64, profile: &str) -> crate::WindowSize {
     let config = current();
     let scale = conch_render::sane_scale(scale);
-    let cell = conch_font::FontSet::new(&config.font_family, config.font_size * scale).metrics();
-    let padding = f64::from(conch_render::padding_px(config.window_padding, scale));
+    let (family, size, padding) = profile_font(profile);
+    let cell = conch_font::FontSet::new(&family, size * scale).metrics();
+    let padding = f64::from(conch_render::padding_px(padding, scale));
     let points = |cells: u16, cell_px: u32| {
         let px = f64::from(cells) * f64::from(cell_px) + 2.0 * padding;
         // A hair under, so floating-point noise doesn't add a point.
@@ -281,7 +310,7 @@ pub fn unfocused_split_opacity() -> f64 {
 
 /// The theme's background (for the current appearance) as `0xRRGGBB`, or the built-in black.
 pub fn background_rgb() -> u32 {
-    let color = current_theme()
+    let color = current_theme("")
         .background
         .map_or(conch_vt::DEFAULT_BACKGROUND, rgb);
     u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
@@ -290,6 +319,170 @@ pub fn background_rgb() -> u32 {
 /// `font-ligatures`.
 pub fn font_ligatures() -> bool {
     current().font_ligatures
+}
+
+/// The profiles' names, in the file's order.
+pub fn profile_names() -> Vec<String> {
+    current()
+        .profiles
+        .iter()
+        .map(|profile| profile.name.clone())
+        .collect()
+}
+
+/// The profile new terminals use unless one is chosen (`default-profile`), or "" for the
+/// top-level settings (also when it names no profile).
+pub fn default_profile() -> String {
+    let config = current();
+    config
+        .default_profile
+        .as_ref()
+        .filter(|name| config.profile(name).is_some())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The font family, size (points) and window padding (points) for terminals started with
+/// `profile` ("" or an unknown name: the top level's).
+pub fn profile_font(profile: &str) -> (String, f64, f64) {
+    let config = current();
+    let chosen = config.profile(profile);
+    let family = chosen
+        .and_then(|p| p.font_family.clone())
+        .unwrap_or_else(|| config.font_family.clone());
+    let size = chosen.and_then(|p| p.font_size).unwrap_or(config.font_size);
+    (family, size, config.window_padding)
+}
+
+/// Problems with the profiles' settings that only show when they're used: a font that can't be
+/// used, a program that can't be found, a folder that isn't there.
+fn profile_warnings(config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for profile in &config.profiles {
+        let whose = format!("[profile.{}]", profile.name.escape_debug());
+        if let Some(warning) = profile.font_family.as_deref().and_then(font_warning) {
+            warnings.push(warning.replacen("warning: ", &format!("warning: {whose} "), 1));
+        }
+        if let Some(program) = profile.command.as_ref().and_then(|words| words.first())
+            && resolve_program(program, profile_path(profile)).is_none()
+        {
+            warnings.push(format!(
+                "warning: {whose} `command`: can't find the program \"{}\" (use its full path, \
+                 such as /opt/homebrew/bin/fish); the login shell is used instead",
+                program.escape_debug()
+            ));
+        }
+        if let Some(folder) = profile.working_directory.as_deref()
+            && !expand_home(folder).is_some_and(|folder| folder.is_dir())
+        {
+            warnings.push(format!(
+                "warning: {whose} `working-directory`: there's no folder \"{}\"; the home \
+                 folder is used instead",
+                folder.escape_debug()
+            ));
+        }
+    }
+    warnings
+}
+
+/// The `PATH` a profile sets in its `env`, if it does.
+fn profile_path(profile: &conch_config::Profile) -> Option<&std::ffi::OsStr> {
+    profile
+        .env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| std::ffi::OsStr::new(value.as_str()))
+}
+
+/// Where `program` is: a path (`~` for home) if it's an executable file; a bare name looked up
+/// on `path` (else Conch's own `PATH`) and then in Homebrew's usual folders, since apps opened
+/// from the Finder get a minimal `PATH`.
+fn resolve_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if program.contains('/') {
+        // A full path or one from home; a relative one would depend on Conch's own folder.
+        if !(program.starts_with('/') || program.starts_with("~/")) {
+            return None;
+        }
+        return expand_home(program).filter(|candidate| is_executable(candidate));
+    }
+    let path = path
+        .map(std::ffi::OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(program))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The profile's program and its arguments, the program found (see [`resolve_program`]);
+/// `None` without a command or if it can't be found.
+fn profile_words(profile: &conch_config::Profile) -> Option<Vec<String>> {
+    let (program, args) = profile.command.as_ref()?.split_first()?;
+    let found = resolve_program(program, profile_path(profile))?;
+    let mut words = vec![found.to_string_lossy().into_owned()];
+    words.extend(args.iter().cloned());
+    Some(words)
+}
+
+/// The name of the program a profile runs instead of the login shell (`ssh` for
+/// `command = ["ssh", "host"]`), or "" if it runs the login shell (no command, or one that
+/// can't be found).
+pub fn profile_program(profile: &str) -> String {
+    let config = current();
+    config
+        .profile(profile)
+        .and_then(profile_words)
+        .and_then(|words| {
+            Path::new(&words[0])
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// What a terminal started with `profile` runs: the profile's `command` (else the login shell,
+/// also when its program can't be found), in its `working-directory` (`~` is the home folder;
+/// else the home folder), with its `env`.
+pub fn profile_command(profile: &str) -> std::process::Command {
+    let config = current();
+    let chosen = config.profile(profile);
+    let mut command = chosen
+        .and_then(profile_words)
+        .and_then(|words| conch_core::program_with(&words, std::env::vars_os()))
+        .unwrap_or_else(conch_core::login_shell);
+    if let Some(folder) = chosen
+        .and_then(|p| p.working_directory.as_deref())
+        .and_then(expand_home)
+        .filter(|folder| folder.is_dir())
+    {
+        command.current_dir(folder);
+    }
+    for (name, value) in chosen.map_or(&[][..], |p| p.env.as_slice()) {
+        command.env(name, value);
+    }
+    command
+}
+
+/// `folder` with a leading `~` (alone or followed by `/`) replaced by the home folder.
+fn expand_home(folder: &str) -> Option<PathBuf> {
+    // Only `~` and `~/…` (not `~user`) mean the home folder.
+    let Some(rest) = folder
+        .strip_prefix('~')
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+    else {
+        return Some(PathBuf::from(folder));
+    };
+    let rest = rest.trim_start_matches('/');
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join(rest))
 }
 
 /// `copy-on-select`.
@@ -303,9 +496,9 @@ pub fn confirm_paste() -> bool {
 }
 
 /// The settings a terminal applies itself (see `conch_core::Session::configure`).
-pub fn terminal_settings() -> TerminalSettings {
+pub fn terminal_settings(profile: &str) -> TerminalSettings {
     let config = current();
-    let theme = current_theme();
+    let theme = current_theme(profile);
     let mut palette = [None; 256];
     for (slot, color) in palette.iter_mut().zip(theme.palette) {
         *slot = color.map(rgb);

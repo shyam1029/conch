@@ -60,3 +60,19 @@
 
 # Ask before pasting several lines into a program that would run each one as a command.
 # confirm-paste = true
+
+# --- Profiles ---
+
+# The profile new terminals use (File > New Tab and New Window); "" for the settings above.
+# default-profile = ""
+
+# A profile overrides some settings for terminals started with it (File > New Tab with
+# Profile): font-family, font-size, theme, command, working-directory and env. For example:
+#
+#   [profile.work]
+#   theme = "TokyoNight"
+#   working-directory = "~/work"
+#   env = { AWS_PROFILE = "work" }
+#
+#   [profile.fish]
+#   command = ["/opt/homebrew/bin/fish", "-l"]

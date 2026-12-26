@@ -151,3 +151,63 @@ fn a_step_past_the_smallest_size_pins_nothing() {
         "the config's new size applies"
     );
 }
+
+#[test]
+fn a_profile_runs_its_command_in_its_folder_with_its_environment() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().canonicalize().expect("folder");
+    use_config(
+        &dir,
+        &format!(
+            "[profile.p]\ncommand = [\"/bin/sh\", \"-c\", \
+             \"printf '\\\\033]2;%s %s\\\\007' \\\"$CONCH_T\\\" \\\"$PWD\\\"; sleep 5\"]\n\
+             working-directory = \"{}\"\nenv = {{ CONCH_T = \"from-profile\" }}\n",
+            folder.display()
+        ),
+    );
+    let command = conch_ffi::config::profile_command("p");
+    let surface =
+        TerminalSurface::start_with_profile(CAMetalLayer::new(), 800, 480, 2.0, command, "p");
+    let expected = format!("from-profile {}", folder.display());
+    assert!(
+        eventually(|| surface.title() == expected),
+        "{:?}",
+        surface.title()
+    );
+}
+
+#[test]
+fn a_profile_program_that_fails_to_start_falls_back_to_the_shell_with_a_notice() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Executable, so it passes the check, but its interpreter doesn't exist.
+    let script = dir.path().join("broken");
+    std::fs::write(&script, "#!/nonexistent/interpreter\n").expect("script");
+    let mut permissions = std::fs::metadata(&script).expect("meta").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+    use_config(
+        &dir,
+        &format!("[profile.b]\ncommand = \"{}\"\n", script.display()),
+    );
+    let surface = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "b");
+    assert_eq!(
+        surface.start_error(),
+        None,
+        "the login shell started instead"
+    );
+    let notice = surface.start_notice();
+    assert!(
+        notice.contains("broken") && notice.contains("login shell"),
+        "{notice}"
+    );
+    let plain = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "");
+    assert_eq!(plain.start_notice(), "");
+}

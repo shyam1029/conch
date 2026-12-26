@@ -74,19 +74,33 @@ mod ffi {
         #[swift_bridge(swift_name = "configSetDarkAppearance")]
         fn config_set_dark_appearance(dark: bool);
         #[swift_bridge(swift_name = "configWindowSize")]
-        fn config_window_size(scale: f64) -> WindowSize;
+        fn config_window_size(scale: f64, profile: &str) -> WindowSize;
         #[swift_bridge(swift_name = "configUnfocusedSplitOpacity")]
         fn config_unfocused_split_opacity() -> f64;
         #[swift_bridge(swift_name = "configBackgroundRgb")]
         fn config_background_rgb() -> u32;
+        #[swift_bridge(swift_name = "configProfileNames")]
+        fn config_profile_names() -> String;
+        #[swift_bridge(swift_name = "configDefaultProfile")]
+        fn config_default_profile() -> String;
+        #[swift_bridge(swift_name = "configProfileProgram")]
+        fn config_profile_program(profile: &str) -> String;
     }
 
     extern "Rust" {
         type TerminalSurface;
 
         #[swift_bridge(init)]
-        fn new(layer_ptr: usize, width_px: u32, height_px: u32, scale: f64) -> TerminalSurface;
+        fn new(
+            layer_ptr: usize,
+            width_px: u32,
+            height_px: u32,
+            scale: f64,
+            profile: String,
+        ) -> TerminalSurface;
 
+        #[swift_bridge(swift_name = "startNotice")]
+        fn start_notice(&self) -> String;
         #[swift_bridge(swift_name = "startError")]
         fn start_error(&self) -> Option<String>;
         fn resize(&self, width_px: u32, height_px: u32, scale: f64);
@@ -168,13 +182,17 @@ pub use ffi::{CursorRect, WindowSize};
 pub use surface::TerminalSurface;
 
 impl TerminalSurface {
-    /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale)`. See
-    /// [`TerminalSurface::from_layer_pointer`].
-    fn new(layer_ptr: usize, width_px: u32, height_px: u32, scale: f64) -> Self {
+    /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale, profile)`
+    /// (`profile` "" for the top-level settings). See [`TerminalSurface::from_layer_pointer`].
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "swift-bridge passes strings from Swift by value"
+    )]
+    fn new(layer_ptr: usize, width_px: u32, height_px: u32, scale: f64, profile: String) -> Self {
         // SAFETY: only the generated Swift binding calls this, from `TerminalView` on the main
         // thread, with `UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())`: the
         // address of the view's own live `CAMetalLayer` (the contract of `from_layer_pointer`).
-        unsafe { Self::from_layer_pointer(layer_ptr, width_px, height_px, scale) }
+        unsafe { Self::from_layer_pointer(layer_ptr, width_px, height_px, scale, &profile) }
     }
 }
 
@@ -223,8 +241,8 @@ fn config_set_dark_appearance(dark: bool) {
 
 /// Swift: `configWindowSize(_:)`: a new window's content size in points (see
 /// [`config::window_content_size`]).
-fn config_window_size(scale: f64) -> WindowSize {
-    config::window_content_size(scale)
+fn config_window_size(scale: f64, profile: &str) -> WindowSize {
+    config::window_content_size(scale, profile)
 }
 
 /// Swift: `configUnfocusedSplitOpacity()`.
@@ -235,6 +253,22 @@ fn config_unfocused_split_opacity() -> f64 {
 /// Swift: `configBackgroundRgb()`: the theme's background as `0xRRGGBB`.
 fn config_background_rgb() -> u32 {
     config::background_rgb()
+}
+
+/// Swift: `configProfileNames()`: the profiles' names, one per line, in the file's order.
+fn config_profile_names() -> String {
+    config::profile_names().join("\n")
+}
+
+/// Swift: `configDefaultProfile()`: the profile new terminals use ("" for none).
+fn config_default_profile() -> String {
+    config::default_profile()
+}
+
+/// Swift: `configProfileProgram(_:)`: the program a profile runs instead of the login shell,
+/// or "".
+fn config_profile_program(profile: &str) -> String {
+    config::profile_program(profile)
 }
 
 /// Swift: `configConfirmPaste()`.

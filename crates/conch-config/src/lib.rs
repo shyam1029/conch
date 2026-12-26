@@ -62,6 +62,37 @@ pub struct Config {
     /// `font-ligatures`: draw the font's ligatures (such as `->` as an arrow) in coding fonts
     /// that have them.
     pub font_ligatures: bool,
+    /// `default-profile`: the profile new terminals use unless one is chosen.
+    pub default_profile: Option<String>,
+    /// `[profile.<name>]` sections, in the file's order.
+    pub profiles: Vec<Profile>,
+}
+
+/// A `[profile.<name>]` section: settings that new terminals started with it use instead of
+/// the top-level ones. Anything not set keeps the top-level value.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Profile {
+    /// The section's name (`work` for `[profile.work]`).
+    pub name: String,
+    /// `font-family`.
+    pub font_family: Option<String>,
+    /// `font-size`, in points.
+    pub font_size: Option<f64>,
+    /// `theme`.
+    pub theme: Option<Theme>,
+    /// `command`: the program and its arguments, instead of the login shell.
+    pub command: Option<Vec<String>>,
+    /// `working-directory`: where it starts (`~` is the home folder).
+    pub working_directory: Option<String>,
+    /// `env`: variables to set, in the file's order.
+    pub env: Vec<(String, String)>,
+}
+
+impl Config {
+    /// The profile called `name`, if there is one.
+    pub fn profile(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|profile| profile.name == name)
+    }
 }
 
 impl Default for Config {
@@ -81,6 +112,8 @@ impl Default for Config {
             confirm_paste: true,
             unfocused_split_opacity: 0.85,
             font_ligatures: true,
+            default_profile: None,
+            profiles: Vec::new(),
         }
     }
 }
@@ -179,7 +212,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 14] = [
+    pub const KEYS: [&str; 15] = [
         "font-family",
         "font-size",
         "theme",
@@ -194,6 +227,7 @@ impl Config {
         "confirm-paste",
         "unfocused-split-opacity",
         "font-ligatures",
+        "default-profile",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -226,6 +260,16 @@ impl Config {
                 .get_key_value(name)
                 .and_then(|(key, _)| key.span())
                 .map_or(0, |span| span.start);
+            if name == "profile" {
+                parse_profiles(
+                    text,
+                    item,
+                    key_start,
+                    &mut config.profiles,
+                    &mut diagnostics,
+                );
+                continue;
+            }
             let (severity, start, message) = match config.set(name, item) {
                 Ok(true) => continue,
                 Ok(false) if item.is_table() || item.is_table_like() => (
@@ -254,6 +298,25 @@ impl Config {
                 column,
                 severity,
                 message,
+            });
+        }
+        if let Some(name) = &config.default_profile
+            && config.profile(name).is_none()
+        {
+            let start = table
+                .get_key_value("default-profile")
+                .and_then(|(key, _)| key.span())
+                .map_or(0, |span| span.start);
+            let (line, column) = line_column(text, start);
+            diagnostics.push(Diagnostic {
+                line,
+                column,
+                severity: Severity::Warning,
+                message: format!(
+                    "`default-profile`: there's no [profile.{}] section; new terminals use the \
+                     top-level settings",
+                    name.escape_debug()
+                ),
             });
         }
         Loaded {
@@ -299,6 +362,12 @@ impl Config {
             "confirm-paste" => self.confirm_paste = boolean(item)?,
             "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
             "font-ligatures" => self.font_ligatures = boolean(item)?,
+            "default-profile" => {
+                self.default_profile = match item.as_str() {
+                    Some("") => None,
+                    _ => Some(text(item, "a profile name")?.to_owned()),
+                };
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -386,6 +455,159 @@ fn theme(value: &str) -> Result<Theme, String> {
 
 fn theme_pair_error() -> String {
     "expected a theme name, or \"light:<name>,dark:<name>\"".to_owned()
+}
+
+/// Reads the `[profile.<name>]` sections into `profiles`, reporting problems in `diagnostics`.
+/// A profile with problems keeps the settings that were fine.
+fn parse_profiles(
+    text: &str,
+    item: &Item,
+    key_start: usize,
+    profiles: &mut Vec<Profile>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut report = |start: usize, severity: Severity, message: String| {
+        let (line, column) = line_column(text, start);
+        diagnostics.push(Diagnostic {
+            line,
+            column,
+            severity,
+            message,
+        });
+    };
+    let Some(sections) = item.as_table_like() else {
+        report(
+            key_start,
+            Severity::Error,
+            "`profile` is for sections like [profile.work]".to_owned(),
+        );
+        return;
+    };
+    for (name, section) in sections.iter() {
+        let section_start = sections
+            .get_key_value(name)
+            .and_then(|(key, _)| key.span())
+            .map_or(key_start, |span| span.start);
+        let bad_name = name.is_empty() || name.chars().any(char::is_control) || name.trim() != name;
+        if bad_name {
+            report(
+                section_start,
+                Severity::Error,
+                format!(
+                    "profile name \"{}\" can't be used: names need some text, without control \
+                     characters or spaces at either end (ignored)",
+                    name.escape_debug()
+                ),
+            );
+            continue;
+        }
+        let Some(options) = section.as_table_like() else {
+            report(
+                section_start,
+                Severity::Error,
+                format!("`profile.{}` must be a section", name.escape_debug()),
+            );
+            continue;
+        };
+        let mut profile = Profile {
+            name: name.to_owned(),
+            ..Profile::default()
+        };
+        for (key, value) in options.iter() {
+            let start = options
+                .get_key_value(key)
+                .and_then(|(k, _)| k.span())
+                .map_or(section_start, |span| span.start);
+            match set_profile_option(&mut profile, key, value) {
+                Ok(true) => {}
+                Ok(false) => report(
+                    start,
+                    Severity::Warning,
+                    format!(
+                        "unknown profile option `{}` (ignored; profiles can set font-family, \
+                         font-size, theme, command, working-directory and env)",
+                        key.escape_debug()
+                    ),
+                ),
+                Err(problem) => report(
+                    value.span().map_or(start, |span| span.start),
+                    Severity::Error,
+                    format!("`{key}`: {problem}, found {}", describe(value)),
+                ),
+            }
+        }
+        profiles.push(profile);
+    }
+}
+
+/// Sets one profile option: `Ok(false)` if there's no such option, the reason if the value is
+/// invalid.
+fn set_profile_option(profile: &mut Profile, key: &str, item: &Item) -> Result<bool, String> {
+    match key {
+        "font-family" => profile.font_family = Some(text(item, "a font family name")?.to_owned()),
+        "font-size" => profile.font_size = Some(number(item, 4.0, 200.0)?),
+        "theme" => profile.theme = Some(theme(text(item, "a theme name")?)?),
+        "command" => profile.command = Some(command(item)?),
+        "working-directory" => {
+            let folder = text(item, "a folder")?;
+            let home_relative = folder == "~" || folder.starts_with("~/");
+            if !(folder.starts_with('/') || home_relative) {
+                return Err("expected a full path like \"/Users/me/src\" or \"~/src\"".to_owned());
+            }
+            profile.working_directory = Some(folder.to_owned());
+        }
+        "env" => profile.env = env(item)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// A program and its arguments: `"fish"` or `["fish", "-l"]`.
+fn command(item: &Item) -> Result<Vec<String>, String> {
+    let expected = || "expected a program in quotes, or a list like [\"fish\", \"-l\"]".to_owned();
+    if item.as_str().is_some() {
+        return text(item, "a program")
+            .map(|program| vec![program.to_owned()])
+            .map_err(|_| expected());
+    }
+    let list = item.as_array().ok_or_else(expected)?;
+    let words: Option<Vec<String>> = list
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|word| !word.chars().any(char::is_control))
+                .map(str::to_owned)
+        })
+        .collect();
+    match words {
+        Some(words)
+            if words
+                .first()
+                .is_some_and(|program| !program.trim().is_empty()) =>
+        {
+            Ok(words)
+        }
+        _ => Err(expected()),
+    }
+}
+
+/// Environment variables: `{ NAME = "value", ... }`.
+fn env(item: &Item) -> Result<Vec<(String, String)>, String> {
+    let expected = || "expected variables like { EDITOR = \"vim\" }".to_owned();
+    let table = item.as_table_like().ok_or_else(expected)?;
+    table
+        .iter()
+        .map(|(name, value)| {
+            let valid_name = !name.is_empty() && !name.contains(['=', '\0']);
+            match value.as_str() {
+                Some(value) if valid_name && !value.contains('\0') => {
+                    Ok((name.to_owned(), value.to_owned()))
+                }
+                _ => Err(expected()),
+            }
+        })
+        .collect()
 }
 
 /// What a value is, for messages.

@@ -36,14 +36,11 @@ const FONT_POINTS_RANGE: std::ops::RangeInclusive<f64> = 4.0..=200.0;
 /// Sizes closer than this (in points) count as the same.
 const SAME_SIZE: f64 = 1e-6;
 
-/// The font, size and padding from the config in effect.
-fn configured_font() -> (FontSpec, f64) {
-    let config = crate::config::current();
-    let font = FontSpec {
-        family: config.font_family,
-        points: config.font_size,
-    };
-    (font, config.window_padding)
+/// The font, size and padding from the config in effect, for a terminal started with
+/// `profile` ("" for the top-level settings).
+fn configured_font(profile: &str) -> (FontSpec, f64) {
+    let (family, points, padding) = crate::config::profile_font(profile);
+    (FontSpec { family, points }, padding)
 }
 
 /// Counters the render thread updates and the main thread reads.
@@ -131,12 +128,16 @@ struct Running {
     size_override: Option<f64>,
     /// The padding in effect, in points.
     padding_pt: f64,
+    /// The profile this terminal started with ("" for the top-level settings).
+    profile: String,
 }
 
 /// One terminal drawn into a view's `CAMetalLayer`.
 pub struct TerminalSurface {
     running: Result<Running, String>,
     stats: Arc<Stats>,
+    /// Why something other than what was asked for started (see [`start_notice`](Self::start_notice)).
+    notice: String,
 }
 
 impl std::fmt::Debug for TerminalSurface {
@@ -163,6 +164,7 @@ impl TerminalSurface {
         width_px: u32,
         height_px: u32,
         scale: f64,
+        profile: &str,
     ) -> Self {
         if layer_ptr == 0 {
             return Self::failed("no layer to draw into".to_owned());
@@ -177,14 +179,13 @@ impl TerminalSurface {
         // long as the surface needs it, whatever its owner does afterwards.
         let layer = unsafe { Retained::retain(std::ptr::with_exposed_provenance_mut(layer_ptr)) };
         match layer {
-            Some(layer) => {
-                Self::start_with(layer, width_px, height_px, scale, conch_core::login_shell())
-            }
+            Some(layer) => Self::start_profile(layer, width_px, height_px, scale, profile),
             None => Self::failed("no layer to draw into".to_owned()),
         }
     }
 
-    /// Starts `command` drawing into `layer`. Call on the main thread (it configures the layer).
+    /// Starts `command` drawing into `layer`, with the top-level settings. Call on the main
+    /// thread (it configures the layer).
     pub fn start_with(
         layer: Retained<CAMetalLayer>,
         width_px: u32,
@@ -192,21 +193,73 @@ impl TerminalSurface {
         scale: f64,
         command: Command,
     ) -> Self {
+        Self::start_with_profile(layer, width_px, height_px, scale, command, "")
+    }
+
+    /// Starts `command` drawing into `layer`, with `profile`'s settings (font, theme). Call on
+    /// the main thread (it configures the layer).
+    pub fn start_with_profile(
+        layer: Retained<CAMetalLayer>,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+        command: Command,
+        profile: &str,
+    ) -> Self {
         let stats = Arc::new(Stats::default());
-        let running = start(layer, width_px, height_px, scale, command, &stats);
-        Self { running, stats }
+        let running = start(layer, width_px, height_px, scale, command, profile, &stats);
+        Self {
+            running,
+            stats,
+            notice: String::new(),
+        }
     }
 
     fn failed(message: String) -> Self {
         Self {
             running: Err(message),
             stats: Arc::new(Stats::default()),
+            notice: String::new(),
         }
     }
 
     /// Why the terminal couldn't start, or `None` if it's running.
     pub fn start_error(&self) -> Option<String> {
         self.running.as_ref().err().cloned()
+    }
+
+    /// Starts what `profile` runs ("" for the top-level settings) drawing into `layer`. If the
+    /// profile's own program can't start, the login shell starts instead (with the profile's
+    /// other settings) and [`start_notice`](Self::start_notice) says why, so a broken profile
+    /// never leaves a window without a terminal. Call on the main thread.
+    pub fn start_profile(
+        layer: Retained<CAMetalLayer>,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+        profile: &str,
+    ) -> Self {
+        let command = crate::config::profile_command(profile);
+        let program = crate::config::profile_program(profile);
+        let first =
+            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile);
+        let Err(problem) = &first.running else {
+            return first;
+        };
+        if program.is_empty() {
+            return first; // the login shell itself didn't start: nothing to fall back to
+        }
+        let notice = format!("{problem}; the login shell is used instead");
+        let shell = conch_core::login_shell();
+        let mut fallback =
+            Self::start_with_profile(layer, width_px, height_px, scale, shell, profile);
+        fallback.notice = notice;
+        fallback
+    }
+
+    /// Why the login shell runs instead of the profile's program (it couldn't start), or "".
+    pub fn start_notice(&self) -> String {
+        self.notice.clone()
     }
 
     /// The view's new size in pixels and backing scale factor.
@@ -445,14 +498,16 @@ impl TerminalSurface {
         // Fails only if the session has already stopped.
         let _ = running
             .session
-            .configure(crate::config::terminal_settings());
+            .configure(crate::config::terminal_settings(&running.profile));
         running
             .sender
-            .send(RenderMsg::Theme(crate::config::theme_overrides()));
+            .send(RenderMsg::Theme(crate::config::theme_overrides(
+                &running.profile,
+            )));
         running
             .sender
             .send(RenderMsg::Ligatures(crate::config::font_ligatures()));
-        let (mut font, padding_pt) = configured_font();
+        let (mut font, padding_pt) = configured_font(&running.profile);
         if let Some(points) = running.size_override {
             font.points = points;
         }
@@ -477,7 +532,7 @@ impl TerminalSurface {
         if (points - font.points).abs() < SAME_SIZE {
             return;
         }
-        let configured = configured_font().0.points;
+        let configured = configured_font(&running.profile).0.points;
         running.size_override = ((points - configured).abs() >= SAME_SIZE).then_some(points);
         font.points = points;
         let padding_pt = running.padding_pt;
@@ -490,7 +545,7 @@ impl TerminalSurface {
             return;
         };
         running.size_override = None;
-        let (font, padding_pt) = configured_font();
+        let (font, padding_pt) = configured_font(&running.profile);
         Self::set_font(running, &self.stats, font, padding_pt);
     }
 
@@ -657,6 +712,7 @@ fn start(
     height_px: u32,
     scale: f64,
     command: Command,
+    profile: &str,
     stats: &Arc<Stats>,
 ) -> Result<Running, String> {
     let gpu = GpuContext::new().map_err(|err| format!("can't draw: {err}"))?;
@@ -667,7 +723,7 @@ fn start(
 
     // The session starts at the grid the render thread will report (same rules: `grid_for`), so
     // its first report doesn't change the shell's size.
-    let (font, padding_pt) = configured_font();
+    let (font, padding_pt) = configured_font(profile);
     let cell = FontSet::new(&font.family, font.points * sane_scale(scale)).metrics();
     let grid = grid_for(width_px, height_px, scale, padding_pt, &cell);
     stats
@@ -677,12 +733,14 @@ fn start(
     let factory_font = Arc::clone(&shared_font);
 
     let (sender, receiver) = render_channel();
+    // Named in the error if it can't start (a profile's program, or the shell).
+    let program = command.get_program().to_string_lossy().into_owned();
     let (session, give_back) =
         Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
-            .map_err(|err| format!("can't start the shell: {err}"))?;
+            .map_err(|err| format!("can't start {program}: {err}"))?;
     // The config's terminal settings (scrollback, default cursor, Option-as-Alt) from the start.
     // Fails only if the session has already stopped.
-    let _ = session.configure(crate::config::terminal_settings());
+    let _ = session.configure(crate::config::terminal_settings(profile));
     // Search matches are drawn by the render thread. Fails only if the session has stopped.
     let _ = session.set_highlight_sink(Box::new(sender.highlight_sink()));
     stats.scale.store(scale.to_bits(), Ordering::Relaxed);
@@ -714,7 +772,7 @@ fn start(
         },
     )
     .map_err(|err| format!("can't start drawing: {err}"))?;
-    sender.send(RenderMsg::Theme(crate::config::theme_overrides()));
+    sender.send(RenderMsg::Theme(crate::config::theme_overrides(profile)));
     sender.send(RenderMsg::Ligatures(crate::config::font_ligatures()));
     sender.send(RenderMsg::Resize {
         width: width_px,
@@ -730,6 +788,7 @@ fn start(
         font: shared_font,
         size_override: None,
         padding_pt,
+        profile: profile.to_owned(),
     })
 }
 

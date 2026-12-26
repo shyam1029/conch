@@ -378,3 +378,166 @@ fn the_unfocused_split_opacity_is_between_0_and_1() {
         assert!((loaded.config.unfocused_split_opacity - 0.85).abs() < f64::EPSILON);
     }
 }
+
+#[test]
+fn profiles_override_settings_for_new_terminals() {
+    let loaded = parse(
+        r#"
+font-size = 13
+default-profile = "work"
+
+[profile.work]
+font-family = "Iosevka"
+font-size = 15
+theme = "Rose Pine"
+command = ["/bin/zsh", "-l"]
+working-directory = "~/src"
+env = { EDITOR = "vim", LANG = "en_GB.UTF-8" }
+
+[profile.plain]
+command = "/bin/bash"
+"#,
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    let config = loaded.config;
+    assert!(
+        (config.font_size - 13.0).abs() < f64::EPSILON,
+        "the top level is unchanged"
+    );
+    assert_eq!(config.default_profile.as_deref(), Some("work"));
+    let names: Vec<&str> = config.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["work", "plain"], "in the file's order");
+    let work = config.profile("work").expect("work");
+    assert_eq!(work.font_family.as_deref(), Some("Iosevka"));
+    assert_eq!(work.font_size, Some(15.0));
+    assert_eq!(work.theme, Some(Theme::Single("Rose Pine".to_owned())));
+    assert_eq!(
+        work.command,
+        Some(vec!["/bin/zsh".to_owned(), "-l".to_owned()])
+    );
+    assert_eq!(work.working_directory.as_deref(), Some("~/src"));
+    assert_eq!(
+        work.env,
+        vec![
+            ("EDITOR".to_owned(), "vim".to_owned()),
+            ("LANG".to_owned(), "en_GB.UTF-8".to_owned())
+        ]
+    );
+    let plain = config.profile("plain").expect("plain");
+    assert_eq!(plain.command, Some(vec!["/bin/bash".to_owned()]));
+    assert_eq!(
+        (plain.font_family.as_deref(), plain.theme.as_ref()),
+        (None, None)
+    );
+    assert!(config.profile("nope").is_none());
+}
+
+#[test]
+fn profile_problems_are_reported_where_they_are() {
+    let loaded = parse(
+        r#"default-profile = "missing"
+[profile.a]
+font-size = "big"
+colour = "red"
+command = []
+env = { X = 1 }
+[profile.b]
+working-directory = 5
+"#,
+    );
+    let at = |line: usize| {
+        loaded
+            .diagnostics
+            .iter()
+            .filter(|d| d.line == line)
+            .map(|d| (d.severity, d.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        at(1)
+            .iter()
+            .any(|(s, m)| *s == Severity::Warning && m.contains("missing")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(
+        at(3)
+            .iter()
+            .any(|(s, m)| *s == Severity::Error && m.contains("font-size")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(
+        at(4)
+            .iter()
+            .any(|(s, m)| *s == Severity::Warning && m.contains("colour")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(
+        at(5)
+            .iter()
+            .any(|(s, m)| *s == Severity::Error && m.contains("command")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(
+        at(6)
+            .iter()
+            .any(|(s, m)| *s == Severity::Error && m.contains("env")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    assert!(
+        at(8)
+            .iter()
+            .any(|(s, m)| *s == Severity::Error && m.contains("working-directory")),
+        "{:?}",
+        loaded.diagnostics
+    );
+    // The good parts of a profile with problems still apply.
+    assert_eq!(loaded.config.profiles.len(), 2);
+    let not_a_table = parse("profile = 3\n");
+    assert!(not_a_table.has_errors(), "{:?}", not_a_table.diagnostics);
+}
+
+#[test]
+fn profile_names_and_folders_are_checked() {
+    let loaded = parse(
+        "[profile.\"\"]\nfont-size = 20\n[profile.\"a\\nb\"]\nfont-size = 20\n[profile.\" pad \"]\n\
+         font-size = 20\n[profile.ok]\nworking-directory = \"src\"\n",
+    );
+    let names: Vec<&str> = loaded
+        .config
+        .profiles
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["ok"],
+        "bad names are skipped: {:?}",
+        loaded.diagnostics
+    );
+    let errors = loaded
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    assert_eq!(
+        errors, 4,
+        "three names and a relative folder: {:?}",
+        loaded.diagnostics
+    );
+    assert_eq!(
+        loaded
+            .config
+            .profile("ok")
+            .and_then(|p| p.working_directory.as_deref()),
+        None
+    );
+    for good in ["~", "~/src", "/tmp"] {
+        let ok = parse(&format!("[profile.p]\nworking-directory = \"{good}\"\n"));
+        assert!(ok.diagnostics.is_empty(), "{good}: {:?}", ok.diagnostics);
+    }
+}

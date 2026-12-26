@@ -25,14 +25,27 @@ public func configCreateIfMissing() -> Bool {
 public func configSetDarkAppearance(_ dark: Bool) {
     __swift_bridge__$config_set_dark_appearance(dark)
 }
-public func configWindowSize(_ scale: Double) -> WindowSize {
-    __swift_bridge__$config_window_size(scale).intoSwiftRepr()
+public func configWindowSize<GenericToRustStr: ToRustStr>(_ scale: Double, _ profile: GenericToRustStr) -> WindowSize {
+    return profile.toRustStr({ profileAsRustStr in
+        __swift_bridge__$config_window_size(scale, profileAsRustStr).intoSwiftRepr()
+    })
 }
 public func configUnfocusedSplitOpacity() -> Double {
     __swift_bridge__$config_unfocused_split_opacity()
 }
 public func configBackgroundRgb() -> UInt32 {
     __swift_bridge__$config_background_rgb()
+}
+public func configProfileNames() -> RustString {
+    RustString(ptr: __swift_bridge__$config_profile_names())
+}
+public func configDefaultProfile() -> RustString {
+    RustString(ptr: __swift_bridge__$config_default_profile())
+}
+public func configProfileProgram<GenericToRustStr: ToRustStr>(_ profile: GenericToRustStr) -> RustString {
+    return profile.toRustStr({ profileAsRustStr in
+        RustString(ptr: __swift_bridge__$config_profile_program(profileAsRustStr))
+    })
 }
 public struct CursorRect {
     public var x: Double
@@ -223,8 +236,8 @@ public class TerminalSurface: TerminalSurfaceRefMut {
     }
 }
 extension TerminalSurface {
-    public convenience init(_ layer_ptr: UInt, _ width_px: UInt32, _ height_px: UInt32, _ scale: Double) {
-        self.init(ptr: __swift_bridge__$TerminalSurface$new(layer_ptr, width_px, height_px, scale))
+    public convenience init<GenericIntoRustString: IntoRustString>(_ layer_ptr: UInt, _ width_px: UInt32, _ height_px: UInt32, _ scale: Double, _ profile: GenericIntoRustString) {
+        self.init(ptr: __swift_bridge__$TerminalSurface$new(layer_ptr, width_px, height_px, scale, { let rustString = profile.intoRustString(); rustString.isOwned = false; return rustString.ptr }()))
     }
 }
 public class TerminalSurfaceRefMut: TerminalSurfaceRef {
@@ -261,6 +274,10 @@ public class TerminalSurfaceRef {
     }
 }
 extension TerminalSurfaceRef {
+    public func startNotice() -> RustString {
+        RustString(ptr: __swift_bridge__$TerminalSurface$start_notice(ptr))
+    }
+
     public func startError() -> Optional<RustString> {
         { let val = __swift_bridge__$TerminalSurface$start_error(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
     }

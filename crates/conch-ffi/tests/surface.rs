@@ -74,7 +74,7 @@ fn a_surface_runs_a_program_presents_frames_and_reports_its_exit() {
 #[test]
 fn a_missing_layer_is_reported_not_dereferenced() {
     // SAFETY: 0 is explicitly allowed (no pointer is dereferenced).
-    let surface = unsafe { TerminalSurface::from_layer_pointer(0, 800, 480, 2.0) };
+    let surface = unsafe { TerminalSurface::from_layer_pointer(0, 800, 480, 2.0, "") };
     let error = surface.start_error().expect("an error");
     assert!(error.contains("layer"), "{error}");
     assert_eq!(surface.frames_presented(), 0);
@@ -94,13 +94,16 @@ fn a_program_that_cannot_start_is_reported() {
         Command::new("/nonexistent/conch-test-shell"),
     );
     let error = surface.start_error().expect("an error");
-    assert!(error.starts_with("can't start the shell"), "{error}");
+    assert!(
+        error.starts_with("can't start /nonexistent/conch-test-shell"),
+        "the program is named: {error}"
+    );
 }
 
 #[test]
 fn a_failed_surface_ignores_calls() {
     // SAFETY: 0 is explicitly allowed (no pointer is dereferenced).
-    let mut surface = unsafe { TerminalSurface::from_layer_pointer(0, 800, 480, 2.0) };
+    let mut surface = unsafe { TerminalSurface::from_layer_pointer(0, 800, 480, 2.0, "") };
     surface.resize(0, 0, f64::NAN);
     surface.set_visible(false);
     surface.set_focused(true);

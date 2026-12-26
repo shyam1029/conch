@@ -46,16 +46,18 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         fatalError("terminal windows are made in code")
     }
 
-    /// Adds a terminal running the login shell, filling the window, and focuses it.
-    func addTerminal() {
-        let view = makeTerminal()
+    /// Adds a terminal with `profile` ("" for the top-level settings), filling the window, and
+    /// focuses it.
+    func addTerminal(profile: String) {
+        let view = makeTerminal(profile: profile)
         container.setRoot(view)
         focus(view)
     }
 
     /// A new terminal (it starts its shell once it's in the window), wired to this window.
-    private func makeTerminal() -> TerminalView {
+    private func makeTerminal(profile: String) -> TerminalView {
         let view = TerminalView(frame: container.bounds)
+        view.profile = profile
         view.onExit = { [weak self, weak view] _ in
             guard let self, let view else { return }
             self.remove(view)
@@ -118,7 +120,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // Not behind a sheet (a close confirmation, a paste confirmation).
         guard window?.attachedSheet == nil, let current = focusedTerminal ?? terminals.last
         else { return }
-        let view = makeTerminal()
+        // A new pane starts with the same profile as the one it splits.
+        let view = makeTerminal(profile: current.profile)
         container.split(current, axis: axis, adding: view)
         focus(view)
     }
@@ -312,8 +315,9 @@ final class TerminalWindows {
     /// Opens a new tab next to the window in front, with one terminal (a new window if there's
     /// no terminal window in front).
     @discardableResult
-    func newTab() -> TerminalWindowController {
-        guard let front = frontWindow else { return newWindow() }
+    func newTab(profile: String? = nil) -> TerminalWindowController {
+        let profile = profile ?? configDefaultProfile().toString()
+        guard let front = frontWindow else { return newWindow(profile: profile) }
         let styleMask = front.styleMask.intersection([.titled, .closable, .miniaturizable, .resizable])
         let content = front.contentRect(forFrameRect: front.frame).size
         let controller = makeController(contentSize: content, styleMask: styleMask)
@@ -321,7 +325,7 @@ final class TerminalWindows {
             front.addTabbedWindow(window, ordered: .above)
             window.makeKeyAndOrderFront(nil)
         }
-        controller.addTerminal()
+        controller.addTerminal(profile: profile)
         return controller
     }
 
@@ -329,12 +333,13 @@ final class TerminalWindows {
     /// `window-rows` (at most the screen's visible area), cascaded from the window in front or
     /// centred on the screen.
     @discardableResult
-    func newWindow() -> TerminalWindowController {
+    func newWindow(profile: String? = nil) -> TerminalWindowController {
+        let profile = profile ?? configDefaultProfile().toString()
         let previous = frontWindow
         // One screen for both the size (cells depend on its scale) and the position.
         let screen = previous?.screen ?? NSScreen.main
         let scale = Double(screen?.backingScaleFactor ?? 2)
-        let requested = configWindowSize(scale)
+        let requested = configWindowSize(scale, profile)
         var size = NSSize(width: requested.width, height: requested.height)
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         if let visible = screen?.visibleFrame {
@@ -357,7 +362,7 @@ final class TerminalWindows {
             }
         }
         controller.showWindow(nil)
-        controller.addTerminal()
+        controller.addTerminal(profile: profile)
         return controller
     }
 }
