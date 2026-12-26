@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 /// A view showing one terminal running the user's login shell, and taking its keyboard and
 /// input-method input.
@@ -14,6 +13,8 @@ import SwiftUI
 final class TerminalView: NSView {
     /// Called when the shell exits, with its exit code.
     var onExit: ((Int32) -> Void)?
+    /// Called when this terminal gets keyboard focus (its window tracks the focused terminal).
+    var onFocus: (() -> Void)?
 
     private var surface: TerminalSurface?
 
@@ -43,8 +44,8 @@ final class TerminalView: NSView {
     private var reportedRendererStopped = false
     /// Starting failed once; don't try again on every resize.
     private var startFailed = false
-    /// This view's terminal is finished (its shell exited, its window closed, or SwiftUI removed
-    /// the view): never start another one, even if a late resize arrives.
+    /// This view's terminal is finished (its shell exited, or its window closed or let it go):
+    /// never start another one, even if a late resize arrives.
     private var ended = false
     /// The visibility last sent (the render thread starts out assuming visible).
     private var lastVisible = true
@@ -190,8 +191,8 @@ final class TerminalView: NSView {
             }
             observers.append(observer)
         }
-        // A window closed with its close button isn't always removed from the view hierarchy
-        // right away (SwiftUI may keep it): stop the shell when it closes.
+        // A closed window isn't always taken out of the view hierarchy right away: stop the shell
+        // when it closes (its window controller ends it too).
         watch(NSWindow.willCloseNotification) { $0.end() }
         watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
         watch(NSWindow.didResignKeyNotification) { view in
@@ -340,6 +341,14 @@ extension TerminalView {
         if selector == #selector(cancelOperation(_:)) && hasMarkedText() {
             cancelComposition()
         }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocus?()
+        }
+        return accepted
     }
 
     /// Losing keyboard focus ends any composition (cancelled, as Terminal.app does).
@@ -614,25 +623,6 @@ extension TerminalView: @preconcurrency NSTextInputClient {
 
     private static func plainText(_ string: Any) -> String {
         (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-    }
-}
-
-/// `TerminalView` in SwiftUI. Closes its window when the shell exits.
-struct TerminalViewRepresentable: NSViewRepresentable {
-    func makeNSView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
-        view.onExit = { [weak view] _ in
-            view?.window?.close()
-        }
-        TerminalViews.shared.add(view)
-        return view
-    }
-
-    func updateNSView(_ nsView: TerminalView, context: Context) {}
-
-    static func dismantleNSView(_ nsView: TerminalView, coordinator: ()) {
-        nsView.onExit = nil
-        nsView.end()
     }
 }
 

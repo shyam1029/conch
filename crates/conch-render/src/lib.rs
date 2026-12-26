@@ -30,6 +30,7 @@ mod thread;
 pub use blink::BlinkTimer;
 pub use frame::{
     Frame, FrameBuilder, FrameOptions, GlyphInstance, MAX_PREEDIT_CHARS, RectInstance,
+    ThemeOverrides,
 };
 pub use gpu::{GpuContext, GpuError, MAX_IMAGE_SIDE};
 pub use grid::{CellGrid, GridCell};

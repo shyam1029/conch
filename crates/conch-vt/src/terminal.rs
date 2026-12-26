@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
-use crate::{CursorStyle, Error};
+use crate::{CursorStyle, Error, Rgb};
 
 /// A terminal size in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,42 @@ pub enum ScrollTo {
     Bottom,
     /// By this many rows: negative up (older), positive down.
     Delta(isize),
+}
+
+/// The foreground a new terminal uses (white).
+pub const DEFAULT_FOREGROUND: Rgb = Rgb {
+    r: 255,
+    g: 255,
+    b: 255,
+};
+/// The background a new terminal uses (black).
+pub const DEFAULT_BACKGROUND: Rgb = Rgb { r: 0, g: 0, b: 0 };
+
+/// A theme's colours for the terminal. `None` keeps the built-in colour (white text on black for
+/// the foreground and background, libghostty-vt's palette). Programs can still change colours
+/// (OSC 4/10/11/12, which outlive a theme change); these are the defaults they reset to (OSC
+/// 104/110/111/112) and what colour queries report when a program hasn't changed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalColors {
+    /// The default foreground.
+    pub foreground: Option<Rgb>,
+    /// The default background.
+    pub background: Option<Rgb>,
+    /// The cursor.
+    pub cursor: Option<Rgb>,
+    /// The 256-colour palette; `None` entries keep the built-in palette's colour.
+    pub palette: [Option<Rgb>; 256],
+}
+
+impl Default for TerminalColors {
+    fn default() -> Self {
+        Self {
+            foreground: None,
+            background: None,
+            cursor: None,
+            palette: [None; 256],
+        }
+    }
 }
 
 /// The most memory one terminal's scrollback may use (256 MiB), however many lines are asked for.
@@ -346,6 +382,75 @@ impl Terminal {
                 "scrollback line limit rejected"
             );
         }
+    }
+
+    /// Sets the default colours (a theme's); see [`TerminalColors`].
+    pub fn set_colors(&mut self, colors: &TerminalColors) {
+        let rgb = |c: Rgb| sys::GhosttyColorRgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        };
+        // Clearing the foreground or background (NULL) leaves the render state reporting the last
+        // colour, so "no theme colour" sets the built-in white and black explicitly. (Unlike a
+        // terminal never given colours, OSC 10/11 queries are then answered.)
+        let single = [
+            (
+                sys::GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                Some(colors.foreground.unwrap_or(DEFAULT_FOREGROUND)),
+            ),
+            (
+                sys::GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                Some(colors.background.unwrap_or(DEFAULT_BACKGROUND)),
+            ),
+            (sys::GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, colors.cursor),
+        ];
+        for (option, color) in single {
+            let value = color.map(rgb);
+            let pointer = value
+                .as_ref()
+                .map_or(std::ptr::null(), |value| std::ptr::from_ref(value).cast());
+            // SAFETY: these options take a `GhosttyColorRgb *`, or NULL to go back to the
+            // built-in colour (terminal.h). `value` lives for the call; libghostty-vt 1.1.0 keeps
+            // the colour by value (the header doesn't say so: the render-state tests read the
+            // colours back after `value` is gone, and are rerun on every library update).
+            // `&mut self` makes this the only call on the live handle.
+            let code = unsafe { sys::ghostty_terminal_set(self.raw.as_ptr(), option, pointer) };
+            debug_assert!(
+                Error::check(code).is_ok(),
+                "colour option {option} rejected"
+            );
+        }
+        let code = if colors.palette.iter().all(Option::is_none) {
+            // SAFETY: NULL resets the palette to the built-in one (terminal.h). As above.
+            unsafe {
+                sys::ghostty_terminal_set(
+                    self.raw.as_ptr(),
+                    sys::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                    std::ptr::null(),
+                )
+            }
+        } else {
+            let mut palette = [sys::GhosttyColorRgb { r: 0, g: 0, b: 0 }; 256];
+            // SAFETY: `palette` has room for the 256 colours the function writes (color.h).
+            unsafe { sys::ghostty_color_palette_default(palette.as_mut_ptr()) };
+            for (slot, color) in palette.iter_mut().zip(colors.palette) {
+                if let Some(color) = color {
+                    *slot = rgb(color);
+                }
+            }
+            // SAFETY: PALETTE takes a pointer to exactly 256 `GhosttyColorRgb` (terminal.h);
+            // `palette` is that array, alive for the call and kept by value, as above. `&mut self`
+            // makes this the only call on the live handle.
+            unsafe {
+                sys::ghostty_terminal_set(
+                    self.raw.as_ptr(),
+                    sys::GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                    palette.as_ptr().cast(),
+                )
+            }
+        };
+        debug_assert!(Error::check(code).is_ok(), "palette rejected");
     }
 
     /// The cursor shown until a program picks one (and after it resets its choice with

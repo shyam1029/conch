@@ -470,3 +470,38 @@ fn flush_reports_the_updates_handled() {
     let _state = h.send_frame(&mut terminal, state);
     assert_eq!(h.thread.flush(), Some(1));
 }
+
+#[test]
+fn theme_colours_apply_before_and_after_the_first_resize() {
+    let h = harness(SLOW_BLINK);
+    let green = conch_vt::Rgb { r: 0, g: 255, b: 0 };
+    // Sent before there's anything to draw: kept for the frame builder made at the first resize.
+    h.sender
+        .send(RenderMsg::Theme(conch_render::ThemeOverrides {
+            cursor_text: Some(green),
+            ..conch_render::ThemeOverrides::default()
+        }));
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"a\r");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(
+        h.last_frame().glyphs[0].color,
+        [0.0, 1.0, 0.0, 1.0],
+        "text under the cursor"
+    );
+    // A new theme redraws without a new frame from the terminal.
+    h.sender
+        .send(RenderMsg::Theme(conch_render::ThemeOverrides {
+            cursor_text: Some(conch_vt::Rgb { r: 255, g: 0, b: 0 }),
+            ..conch_render::ThemeOverrides::default()
+        }));
+    h.thread.flush();
+    assert_eq!(h.last_frame().glyphs[0].color, [1.0, 0.0, 0.0, 1.0]);
+}

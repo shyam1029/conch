@@ -15,9 +15,24 @@ final class AppConfig {
     private var lastShown = ""
     /// The config alert on screen, if any (only one at a time).
     private var alert: NSAlert?
+    /// Watches the system's light/dark appearance, for `light:…,dark:…` themes.
+    private var appearanceObservation: NSKeyValueObservation?
+    private var dark = false
+
+    /// The system switched between light and dark: terminals with a theme pair switch too.
+    private func appearanceChanged(dark: Bool) {
+        guard dark != self.dark else { return }
+        self.dark = dark
+        configSetDarkAppearance(dark)
+        TerminalViews.shared.applyConfig()
+        log("appearance \(dark ? "dark" : "light")")
+    }
 
     /// Before any terminal starts: terminals read the config when they start.
     func loadAtLaunch() {
+        // NSApp may not exist yet: read the system setting directly.
+        dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
+        configSetDarkAppearance(dark)
         let report = configLoadAtLaunch()
         if !report.messages().toString().isEmpty {
             launchReport = report
@@ -27,6 +42,17 @@ final class AppConfig {
     /// Once the app is running: starts watching the file, then shows any launch problems (after
     /// launch finishes, so they never hold it up).
     func start() {
+        // KVO calls back on the thread that changed the value. AppKit changes the effective
+        // appearance on the main thread (observed, not documented), and nothing in Conch sets
+        // NSApp.appearance from another thread.
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) {
+            app, _ in
+            MainActor.assumeIsolated {
+                let dark =
+                    app.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+                AppConfig.shared.appearanceChanged(dark: dark)
+            }
+        }
         let path = configPath().toString()
         if !path.isEmpty {
             watcher = ConfigWatcher(path: path) { [weak self] in
