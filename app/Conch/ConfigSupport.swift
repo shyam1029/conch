@@ -25,6 +25,7 @@ final class AppConfig {
         self.dark = dark
         configSetDarkAppearance(dark)
         TerminalViews.shared.applyConfig()
+        TerminalWindows.shared.applyConfig()
         log("appearance \(dark ? "dark" : "light")")
     }
 
@@ -74,6 +75,7 @@ final class AppConfig {
         let report = configReload()
         if report.applied() {
             TerminalViews.shared.applyConfig()
+            TerminalWindows.shared.applyConfig()
         }
         log("config reloaded (\(report.applied() ? "applied" : "kept previous"))")
         if report.messages().toString().isEmpty {

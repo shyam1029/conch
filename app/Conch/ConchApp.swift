@@ -39,6 +39,48 @@ struct ConchApp: App {
                 Button("New Tab") { TerminalWindows.shared.newTab() }
                     .keyboardShortcut("t", modifiers: .command)
             }
+            CommandGroup(replacing: .saveItem) {
+                // Conch's own Close: the focused pane in a split tab, otherwise the tab. (It
+                // replaces AppKit's, whose ⌥ alternate is Close All.)
+                Button("Close") {
+                    // By key window, not the responder chain: with a panel such as About in
+                    // front, the chain would reach the terminal window behind it.
+                    guard let key = NSApp.keyWindow else { return }
+                    if let terminal = key.windowController as? TerminalWindowController {
+                        terminal.closePaneOrTab(nil)
+                    } else {
+                        key.performClose(nil)
+                    }
+                }
+                .keyboardShortcut("w", modifiers: .command)
+            }
+            CommandMenu("Shell") {
+                // Sent to the key window's controller (its window's next responder).
+                Button("Split Right") { send(#selector(TerminalWindowController.splitRight(_:))) }
+                    .keyboardShortcut("d", modifiers: .command)
+                Button("Split Down") { send(#selector(TerminalWindowController.splitDown(_:))) }
+                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                Divider()
+                Button("Select Pane on the Left") {
+                    send(#selector(TerminalWindowController.selectPaneLeft(_:)))
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                Button("Select Pane on the Right") {
+                    send(#selector(TerminalWindowController.selectPaneRight(_:)))
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("Select Pane Above") {
+                    send(#selector(TerminalWindowController.selectPaneAbove(_:)))
+                }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                Button("Select Pane Below") {
+                    send(#selector(TerminalWindowController.selectPaneBelow(_:)))
+                }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                Divider()
+                Button("Zoom Pane") { send(#selector(TerminalWindowController.toggleZoomPane(_:))) }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+            }
             CommandGroup(before: .windowList) {
                 // Also ⌃⇥ / ⌃⇧⇥ (AppKit's own items), and ⌘1 to ⌘9 (TerminalView).
                 Button("Show Previous Tab") {
@@ -80,6 +122,13 @@ struct ConchApp: App {
             }
         }
     }
+}
+
+/// Sends a menu action along the responder chain (to the focused terminal, then its window and
+/// window controller).
+@MainActor
+private func send(_ action: Selector) {
+    NSApp.sendAction(action, to: nil, from: nil)
 }
 
 /// Opens the first window at launch; quits when the last window closes (a window closes when

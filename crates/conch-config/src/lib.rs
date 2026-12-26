@@ -52,6 +52,9 @@ pub struct Config {
     pub option_as_alt: OptionAsAlt,
     /// `confirm-paste`: ask before a multi-line paste that would run as commands.
     pub confirm_paste: bool,
+    /// `unfocused-split-opacity`: how visible the panes without focus are, when a tab is split
+    /// (1 = not dimmed).
+    pub unfocused_split_opacity: f64,
 }
 
 impl Default for Config {
@@ -69,6 +72,7 @@ impl Default for Config {
             copy_on_select: true,
             option_as_alt: OptionAsAlt::No,
             confirm_paste: true,
+            unfocused_split_opacity: 0.85,
         }
     }
 }
@@ -167,7 +171,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 12] = [
+    pub const KEYS: [&str; 13] = [
         "font-family",
         "font-size",
         "theme",
@@ -180,6 +184,7 @@ impl Config {
         "copy-on-select",
         "option-as-alt",
         "confirm-paste",
+        "unfocused-split-opacity",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -283,6 +288,7 @@ impl Config {
                 )?;
             }
             "confirm-paste" => self.confirm_paste = boolean(item)?,
+            "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
             _ => return Ok(false),
         }
         Ok(true)

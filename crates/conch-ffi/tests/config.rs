@@ -430,3 +430,26 @@ fn a_new_window_fits_the_configured_columns_and_rows() {
         }
     }
 }
+
+#[test]
+fn the_unfocused_split_opacity_reaches_the_app() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "unfocused-split-opacity = 0.5\n");
+    config::load_at_launch_from(&path);
+    assert!((config::unfocused_split_opacity() - 0.5).abs() < f64::EPSILON);
+}
+
+#[test]
+fn the_themes_background_reaches_the_app() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"default\"\n");
+    config::load_at_launch_from(&path);
+    assert_eq!(config::background_rgb(), 0x00_0000);
+    write(&path, "theme = \"Rose Pine\"\n");
+    config::reload_from(&path);
+    assert_eq!(config::background_rgb(), 0x19_1724);
+}

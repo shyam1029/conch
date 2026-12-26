@@ -32,6 +32,10 @@
 # Space around the text, in points (0 to 100).
 # window-padding = 4
 
+# How visible the panes without focus are when a tab is split, from 0 (hidden) to 1 (not
+# dimmed); they fade toward the theme's background.
+# unfocused-split-opacity = 0.85
+
 # --- Window ---
 
 # The size of a new window, in columns and rows of text.

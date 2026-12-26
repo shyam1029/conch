@@ -1,15 +1,19 @@
 import AppKit
 
-/// A terminal window: an AppKit window whose content holds the window's terminal views (one for
-/// now; splits come later), tracking which one has focus. Terminal windows are AppKit rather than
+/// A terminal window (or tab): an AppKit window whose content is its terminals, split into panes
+/// (`SplitContainerView`), tracking which one has focus. Terminal windows are AppKit rather than
 /// SwiftUI scenes so tabs, splits and restoring windows can be controlled directly; the SwiftUI
 /// `App` keeps the menus.
 @MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate {
-    /// The window's terminals, in the order they were added.
-    private(set) var terminals: [TerminalView] = []
+    /// The panes.
+    private let container: SplitContainerView
+    /// The window's terminals, first to last (left to right, top to bottom).
+    var terminals: [TerminalView] { container.terminals }
     /// The terminal that last had keyboard focus in this window.
-    private(set) weak var focusedTerminal: TerminalView?
+    private(set) weak var focusedTerminal: TerminalView? {
+        didSet { container.focused = focusedTerminal }
+    }
     /// Called once the window has closed (to forget it).
     var onClose: ((TerminalWindowController) -> Void)?
 
@@ -29,7 +33,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // The controller owns the window; AppKit mustn't release it on close as well.
         window.isReleasedWhenClosed = false
         window.tabbingIdentifier = "conch-terminal"
-        window.contentView = NSView(frame: NSRect(origin: .zero, size: contentSize))
+        container = SplitContainerView(frame: NSRect(origin: .zero, size: contentSize))
+        container.unfocusedOpacity = configUnfocusedSplitOpacity()
+        container.dimColor = Self.themeBackground()
+        window.contentView = container
         super.init(window: window)
         window.delegate = self
     }
@@ -41,9 +48,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     /// Adds a terminal running the login shell, filling the window, and focuses it.
     func addTerminal() {
-        guard let content = window?.contentView else { return }
-        let view = TerminalView(frame: content.bounds)
-        view.autoresizingMask = [.width, .height]
+        let view = makeTerminal()
+        container.setRoot(view)
+        focus(view)
+    }
+
+    /// A new terminal (it starts its shell once it's in the window), wired to this window.
+    private func makeTerminal() -> TerminalView {
+        let view = TerminalView(frame: container.bounds)
         view.onExit = { [weak self, weak view] _ in
             guard let self, let view else { return }
             self.remove(view)
@@ -57,30 +69,118 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             guard let self, let view, self.focusedTerminal === view else { return }
             self.window?.title = title
         }
-        terminals.append(view)
+        view.onStartFailed = { [weak self, weak view] in
+            guard let self, let view else { return }
+            self.remove(view)
+        }
         TerminalViews.shared.add(view)
-        content.addSubview(view)
+        return view
+    }
+
+    private func focus(_ view: TerminalView) {
         focusedTerminal = view
         window?.title = view.title
         window?.makeFirstResponder(view)
     }
 
-    /// A terminal's program ended: it goes, and the window closes with its last terminal.
+    /// A terminal goes (its program ended, or its pane was closed): its neighbour gets the space
+    /// and the focus, and the window closes with its last terminal.
     private func remove(_ view: TerminalView) {
         view.onExit = nil
         view.onFocus = nil
+        view.onTitleChange = nil
+        view.onStartFailed = nil
+        let next =
+            [SplitDirection.left, .up, .right, .down].lazy
+            .compactMap { self.container.adjacent(to: view, toward: $0) }.first
         view.end()
-        view.removeFromSuperview()
-        terminals.removeAll { $0 === view }
-        if focusedTerminal === view {
-            focusedTerminal = terminals.last
-        }
-        if let next = focusedTerminal {
-            window?.makeFirstResponder(next)
-        }
-        if terminals.isEmpty {
+        guard container.remove(view) else {
             window?.close()
+            return
         }
+        if focusedTerminal === view || focusedTerminal == nil {
+            focusedTerminal = nil
+            if let next = next ?? terminals.last {
+                focus(next)
+            }
+        }
+    }
+
+    // MARK: - Panes (menu actions, sent to the key window's controller)
+
+    /// Shell > Split Right (⌘D).
+    @objc func splitRight(_ sender: Any?) { split(.horizontal) }
+
+    /// Shell > Split Down (⌘⇧D).
+    @objc func splitDown(_ sender: Any?) { split(.vertical) }
+
+    private func split(_ axis: SplitAxis) {
+        // Not behind a sheet (a close confirmation, a paste confirmation).
+        guard window?.attachedSheet == nil, let current = focusedTerminal ?? terminals.last
+        else { return }
+        let view = makeTerminal()
+        container.split(current, axis: axis, adding: view)
+        focus(view)
+    }
+
+    @objc func selectPaneLeft(_ sender: Any?) { moveFocus(.left) }
+    @objc func selectPaneRight(_ sender: Any?) { moveFocus(.right) }
+    @objc func selectPaneAbove(_ sender: Any?) { moveFocus(.up) }
+    @objc func selectPaneBelow(_ sender: Any?) { moveFocus(.down) }
+
+    private func moveFocus(_ direction: SplitDirection) {
+        guard let current = focusedTerminal,
+            let next = container.neighbor(of: current, toward: direction)
+        else { return }
+        focus(next)
+    }
+
+    /// Shell > Zoom Pane (⌘⇧↵): the focused pane fills the tab, or goes back.
+    @objc func toggleZoomPane(_ sender: Any?) {
+        guard let current = focusedTerminal else { return }
+        container.toggleZoom(current)
+        window?.makeFirstResponder(current)
+    }
+
+    /// File > Close (⌘W): the focused pane in a split tab, otherwise the tab (or window).
+    @objc func closePaneOrTab(_ sender: Any?) {
+        if terminals.count > 1 {
+            closePane(sender)
+        } else {
+            window?.performClose(sender)
+        }
+    }
+
+    /// Closes the focused pane, asking first if a program is running in it.
+    @objc func closePane(_ sender: Any?) {
+        guard let view = focusedTerminal, let window, window.attachedSheet == nil else { return }
+        guard let program = view.runningProgram() else {
+            remove(view)
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Close this pane?"
+        alert.informativeText = Self.describe([program], endedBy: "Closing")
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self, weak view] response in
+            guard response == .alertFirstButtonReturn, let self, let view else { return }
+            self.remove(view)
+        }
+    }
+
+    /// Picks up a reloaded config's pane dimming (and the theme's background to dim toward).
+    func applyConfig() {
+        container.unfocusedOpacity = configUnfocusedSplitOpacity()
+        container.dimColor = Self.themeBackground()
+    }
+
+    /// The theme's background colour.
+    private static func themeBackground() -> NSColor {
+        let rgb = configBackgroundRgb()
+        return NSColor(
+            srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+            blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
     }
 
     /// The programs running in this window's terminals (other than their shells).
@@ -131,9 +231,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         for view in terminals {
             view.onExit = nil
             view.onFocus = nil
+            view.onTitleChange = nil
             view.end()
+            container.remove(view)
         }
-        terminals.removeAll()
         // Forgotten after AppKit has finished closing the window (the registry holds the last
         // reference to this controller and its window).
         Task { @MainActor [self] in
@@ -167,6 +268,13 @@ final class TerminalWindows {
         }
         controllers.append(controller)
         return controller
+    }
+
+    /// Picks up a reloaded config in every window.
+    func applyConfig() {
+        for controller in controllers {
+            controller.applyConfig()
+        }
     }
 
     /// Every program running in any terminal (other than the shells), for confirming Quit.

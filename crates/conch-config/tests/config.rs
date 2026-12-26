@@ -51,6 +51,7 @@ window-rows = 40
 copy-on-select = false
 option-as-alt = "left"
 confirm-paste = false
+unfocused-split-opacity = 0.6
 "#,
     );
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
@@ -72,6 +73,7 @@ confirm-paste = false
         "integers are fine for sizes"
     );
     assert_eq!((config.window_columns, config.window_rows), (120, 40));
+    assert!((config.unfocused_split_opacity - 0.6).abs() < f64::EPSILON);
     assert!(!config.copy_on_select);
     assert_eq!(config.option_as_alt, OptionAsAlt::Left);
     assert!(!config.confirm_paste);
@@ -355,4 +357,22 @@ fn a_broken_link_as_the_folder_gives_the_defaults_with_a_warning() {
     assert_eq!(loaded.config, Config::default());
     assert_eq!(loaded.diagnostics.len(), 1, "say why the file isn't there");
     assert_eq!(loaded.diagnostics[0].severity, Severity::Warning);
+}
+
+#[test]
+fn the_unfocused_split_opacity_is_between_0_and_1() {
+    assert!((Config::default().unfocused_split_opacity - 0.85).abs() < f64::EPSILON);
+    for good in ["0", "1", "0.0", "1.0"] {
+        let loaded = parse(&format!("unfocused-split-opacity = {good}\n"));
+        assert!(
+            loaded.diagnostics.is_empty(),
+            "{good}: {:?}",
+            loaded.diagnostics
+        );
+    }
+    for bad in ["1.5", "-0.1", "\"dim\"", "nan", "inf"] {
+        let loaded = parse(&format!("unfocused-split-opacity = {bad}\n"));
+        assert!(loaded.has_errors(), "{bad}");
+        assert!((loaded.config.unfocused_split_opacity - 0.85).abs() < f64::EPSILON);
+    }
 }

@@ -274,6 +274,19 @@ pub fn window_content_size(scale: f64) -> crate::WindowSize {
     }
 }
 
+/// `unfocused-split-opacity`.
+pub fn unfocused_split_opacity() -> f64 {
+    current().unfocused_split_opacity
+}
+
+/// The theme's background (for the current appearance) as `0xRRGGBB`, or the built-in black.
+pub fn background_rgb() -> u32 {
+    let color = current_theme()
+        .background
+        .map_or(conch_vt::DEFAULT_BACKGROUND, rgb);
+    u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
+}
+
 /// `copy-on-select`.
 pub fn copy_on_select() -> bool {
     current().copy_on_select
