@@ -132,6 +132,9 @@ pub const SEARCH_TEXT: Rgb = Rgb {
 type SearchRows = Vec<Vec<(u16, u16, bool)>>;
 
 fn search_rows(matches: &[conch_vt::SearchMatch], cols: u16, rows: u16) -> SearchRows {
+    if matches.is_empty() {
+        return Vec::new();
+    }
     let mut by_row: SearchRows = vec![Vec::new(); usize::from(rows)];
     let last_col = cols.saturating_sub(1);
     for m in matches {

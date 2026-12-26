@@ -174,12 +174,7 @@ private final class PaneView: NSView {
     func showFindBar() {
         if findBar == nil {
             let bar = FindBar(terminal: terminal)
-            let margin: CGFloat = 10
-            let width = min(bar.frame.width, max(bounds.width - 2 * margin, 200))
-            bar.frame = NSRect(
-                x: bounds.maxX - width - margin, y: bounds.maxY - bar.frame.height - margin,
-                width: width, height: bar.frame.height)
-            bar.autoresizingMask = [.minXMargin, .minYMargin]
+            bar.translatesAutoresizingMaskIntoConstraints = false
             bar.onClose = { [weak self] in
                 guard let self else { return }
                 self.findBar?.removeFromSuperview()
@@ -187,6 +182,16 @@ private final class PaneView: NSView {
                 self.window?.makeFirstResponder(self.terminal)
             }
             addSubview(bar)
+            // Top right, 360 pt wide when there's room, never past the pane's left edge.
+            let margin: CGFloat = 10
+            let width = bar.widthAnchor.constraint(equalToConstant: 360)
+            width.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                bar.topAnchor.constraint(equalTo: topAnchor, constant: margin),
+                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -margin),
+                bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: margin),
+                width,
+            ])
             findBar = bar
         }
         findBar?.focus()

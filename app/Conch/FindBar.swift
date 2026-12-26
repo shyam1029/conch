@@ -6,7 +6,7 @@ import AppKit
 @MainActor
 final class FindBar: NSView, NSSearchFieldDelegate {
     private weak var terminal: TerminalView?
-    private let field = NSSearchField()
+    private let field = FindField()
     private let status = NSTextField(labelWithString: "")
     private var pollTimer: Timer?
     /// Called when the bar closes (Esc, Done).
@@ -17,18 +17,19 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 34))
         wantsLayer = true
         layer?.cornerRadius = 8
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
         layer?.borderWidth = 1
 
         field.placeholderString = "Find"
+        field.setAccessibilityLabel("Find")
         field.delegate = self
         field.sendsSearchStringImmediately = true
-        field.target = self
-        field.action = #selector(fieldAction(_:))
+        // Clicking into the field makes its pane the focused one.
+        field.onFocus = { [weak self] in self?.terminal?.onFocus?() }
+        field.stringValue = terminal.lastFindText
         status.textColor = .secondaryLabelColor
         status.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        status.setContentCompressionResistancePriority(.required, for: .horizontal)
+        // In a narrow pane the status gives way before the field does.
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let previous = Self.button(symbol: "chevron.up", label: "Previous Match", action: #selector(previousMatch(_:)), target: self)
         let next = Self.button(symbol: "chevron.down", label: "Next Match", action: #selector(nextMatch(_:)), target: self)
@@ -39,6 +40,9 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         let stack = NSStackView(views: [field, status, previous, next, done])
         stack.orientation = .horizontal
         stack.spacing = 6
+        // In a narrow pane the status goes first, then the field shrinks.
+        stack.setClippingResistancePriority(.defaultLow, for: .horizontal)
+        stack.setVisibilityPriority(.detachOnlyIfNecessary, for: status)
         stack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -47,7 +51,11 @@ final class FindBar: NSView, NSSearchFieldDelegate {
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             stack.topAnchor.constraint(equalTo: topAnchor),
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
+            {
+                let minimum = field.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+                minimum.priority = .defaultHigh
+                return minimum
+            }(),
         ])
     }
 
@@ -67,10 +75,22 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         return button
     }
 
-    /// Puts the cursor in the field (selecting its text) and starts showing the progress.
+    override var wantsUpdateLayer: Bool { true }
+
+    /// The background and border follow the appearance (light / dark).
+    override func updateLayer() {
+        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        layer?.borderColor = NSColor.separatorColor.cgColor
+    }
+
+    /// Puts the cursor in the field (selecting its text) and starts showing the progress. Text
+    /// left from the last search is searched again.
     func focus() {
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
+        if !field.stringValue.isEmpty {
+            terminal?.find(field.stringValue)
+        }
         startPolling()
         updateStatus()
     }
@@ -88,6 +108,7 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStatus() }
         }
+        timer.tolerance = 0.05
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
@@ -109,18 +130,9 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     // MARK: - Actions
 
     func controlTextDidChange(_ notification: Notification) {
+        terminal?.lastFindText = field.stringValue
+        // The status follows on the next poll, once the search has caught up.
         terminal?.find(field.stringValue)
-        updateStatus()
-    }
-
-    /// Enter in the field: the next match (⇧Enter: the previous one).
-    @objc private func fieldAction(_ sender: Any?) {
-        guard NSApp.currentEvent?.type == .keyDown else { return }
-        if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
-            previousMatch(sender)
-        } else {
-            nextMatch(sender)
-        }
     }
 
     @objc func nextMatch(_ sender: Any?) {
@@ -140,14 +152,37 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         onClose?()
     }
 
-    /// Esc in the field closes the bar.
+    /// Return in the field: the next match (⇧Return: the previous one); Esc closes the bar.
+    /// (Handled here, not as the field's action, which fires on every change.)
     func control(
         _ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector
     ) -> Bool {
-        if commandSelector == #selector(cancelOperation(_:)) {
+        switch commandSelector {
+        case #selector(insertNewline(_:)):
+            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true {
+                previousMatch(nil)
+            } else {
+                nextMatch(nil)
+            }
+        case #selector(cancelOperation(_:)):
             close(nil)
-            return true
+        default:
+            return false
         }
-        return false
+        return true
+    }
+}
+
+/// The find bar's search field: says when it gets keyboard focus.
+@MainActor
+private final class FindField: NSSearchField {
+    var onFocus: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocus?()
+        }
+        return accepted
     }
 }

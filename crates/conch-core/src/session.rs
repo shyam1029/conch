@@ -1027,11 +1027,11 @@ struct Shared {
 /// Publishes a search's state and highlights if they changed.
 fn publish_search(
     finder: &mut Finder,
-    terminal: &Terminal,
+    terminal: &mut Terminal,
     shared: &Shared,
     sink: Option<&mut HighlightSink>,
 ) {
-    if let Some(state) = finder.changed_state() {
+    if let Some(state) = finder.changed_state(terminal) {
         *shared.search.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
     if let Some(sink) = sink
@@ -1086,13 +1086,15 @@ fn io_loop(
         drop(shared_title);
         if let Some(finder) = finder.as_mut() {
             finder.work(&mut terminal);
-            publish_search(finder, &terminal, shared, highlight_sink.as_mut());
+            publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
         }
         // Normally wait for the next message; while a frame waits only for time (a render hold to
         // time out, a retry) or a search has work left, wake up then.
         let deadline = [
             renderer.as_ref().and_then(Renderer::deadline),
-            finder.as_ref().and_then(Finder::deadline),
+            finder
+                .as_ref()
+                .and_then(|finder| finder.deadline(&mut terminal)),
         ]
         .into_iter()
         .flatten()
@@ -1284,12 +1286,14 @@ fn io_loop(
                     } else {
                         finder.previous(&mut terminal);
                     }
-                    // It may have scrolled to the match.
+                    // It may have scrolled to the match: the highlights go before that frame.
+                    publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
                     changed(&mut renderer, &mut terminal, events);
                 }
             }
             Message::EndFind => {
                 finder = None;
+                terminal.end_search();
                 *shared.search.lock().unwrap_or_else(PoisonError::into_inner) =
                     SearchState::default();
                 if let Some(sink) = highlight_sink.as_mut() {

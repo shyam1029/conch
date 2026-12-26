@@ -155,13 +155,17 @@ pub struct Terminal {
     /// The mouse selection gesture, created on first use and freed with the terminal (it
     /// holds tracked references into the terminal's pages).
     pub(crate) selector: Option<crate::selection::Selector>,
+    /// The search (find bar), while one is open; freed with the terminal, before it.
+    pub(crate) search: Option<crate::search::SearchHandle>,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
 // no threads, keeps no thread-local state, and runs callbacks on the calling thread. So a handle
 // may move between threads as long as only one thread uses it at a time. `Terminal` is not `Sync`
 // and mutates only through `&mut self`, which guarantees exactly that. The callback state is plain
-// data (`Vec<u8>`, `bool`, both `Send`), written only during those same exclusive calls.
+// data (`Vec<u8>`, `bool`, both `Send`), written only during those same exclusive calls. The
+// selection gesture and search handles it owns move with it and are used only through it, under
+// the same exclusive access.
 unsafe impl Send for Terminal {}
 
 /// What libghostty-vt's callbacks record while a [`Terminal`] call runs.
@@ -205,6 +209,7 @@ impl Terminal {
             grapheme_clustering: false,
             after_esc: false,
             selector: None,
+            search: None,
         };
         terminal.install_callbacks()?;
         Ok(terminal)
@@ -420,6 +425,34 @@ impl Terminal {
         }
         title.truncate(end);
         Some(title)
+    }
+
+    /// Opens a search of this terminal (see [`crate::SearchMut`]); nothing if one is open.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfMemory`] if it can't be allocated.
+    pub fn start_search(&mut self) -> Result<(), Error> {
+        if self.search.is_none() {
+            self.search = Some(crate::search::SearchHandle::new(self.raw())?);
+        }
+        Ok(())
+    }
+
+    /// The open search, borrowed with this terminal; `None` if there's none.
+    pub fn search(&mut self) -> Option<crate::SearchMut<'_>> {
+        if self.search.is_some() {
+            Some(crate::SearchMut { terminal: self })
+        } else {
+            None
+        }
+    }
+
+    /// Closes the search (its results and highlights go).
+    pub fn end_search(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.free();
+        }
     }
 
     /// Sets the default colours (a theme's); see [`TerminalColors`].
@@ -692,9 +725,13 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        // The selection gesture first, while the terminal it tracks is still alive.
+        // The selection gesture and the search first, while the terminal they track is still
+        // alive.
         if let Some(selector) = self.selector.take() {
             selector.free(self.raw.as_ptr());
+        }
+        if let Some(search) = self.search.take() {
+            search.free();
         }
         // SAFETY: `self.raw` came from a successful `ghostty_terminal_new` and has not been freed:
         // this is the only place that frees it, `drop` runs at most once, and the handle is never

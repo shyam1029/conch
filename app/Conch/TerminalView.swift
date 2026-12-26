@@ -313,6 +313,9 @@ final class TerminalView: NSView {
 
     // MARK: - Find (the find bar drives these)
 
+    /// The find bar's last text, so reopening it (or Find Next) searches for it again.
+    var lastFindText = ""
+
     /// Finds `text` on screen and in the scrollback, highlighting the matches.
     func find(_ text: String) {
         surface?.find(text)

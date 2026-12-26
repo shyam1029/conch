@@ -431,7 +431,6 @@ fn a_surface_finds_text() {
         sh("printf 'abc\\nxyz abc\\nREADY'; sleep 5"),
     );
     assert!(eventually(|| surface.columns() > 0), "started");
-    std::thread::sleep(Duration::from_millis(200));
     surface.find("abc".to_owned());
     assert!(
         eventually(|| surface.search_total() == 2),

@@ -146,13 +146,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Edit > Find Next (⌘G): the next (older) match; opens the find bar if it's closed.
     @objc func findNext(_ sender: Any?) {
         guard let current = focusedTerminal else { return }
-        if container.hasFindBar(current) { current.findNext() } else { showFind(sender) }
+        if !container.hasFindBar(current) {
+            // Reopens it with the last text (searched again), then moves to the first match.
+            showFind(sender)
+        }
+        current.findNext()
     }
 
     /// Edit > Find Previous (⌘⇧G): the previous (newer) match.
     @objc func findPrevious(_ sender: Any?) {
         guard let current = focusedTerminal else { return }
-        if container.hasFindBar(current) { current.findPrevious() } else { showFind(sender) }
+        if !container.hasFindBar(current) {
+            showFind(sender)
+        }
+        current.findPrevious()
     }
 
     /// Shell > Zoom Pane (⌘⇧↵): the focused pane fills the tab, or goes back.
