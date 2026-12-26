@@ -176,6 +176,13 @@ enum Message {
     OptionAsAlt(OptionAsAlt),
     /// A mouse event to encode.
     Mouse(MouseEvent, MouseGeometry),
+    /// Select everything (Edit > Select All).
+    SelectAll,
+    /// The pointer is held past the top or bottom while selecting: scroll by this many rows
+    /// and extend the selection to the (clamped) position.
+    Autoscroll(i32, MouseEvent, MouseGeometry),
+    /// A sideways scroll (columns in `lines`), for a program tracking the mouse.
+    ScrollSideways(ScrollEvent, MouseGeometry),
     /// Scrolling to route (wheel events, arrow keys or the scrollback).
     Scroll(ScrollEvent, MouseGeometry),
     /// A request for the viewport's place in the scrollback.
@@ -231,6 +238,8 @@ pub struct Session {
     io_thread: Option<JoinHandle<()>>,
     /// Whether anything is selected, kept current by the IO thread (read without waiting).
     selected: Arc<AtomicBool>,
+    /// Whether the program tracks the mouse, kept current by the IO thread.
+    mouse_tracking: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
     /// The working folder the shell last reported, kept current by the IO thread.
@@ -291,6 +300,7 @@ impl Session {
         let (event_sender, events) = mpsc::channel();
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
+        let mouse_tracking = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
@@ -307,6 +317,7 @@ impl Session {
         let io_thread = thread::Builder::new().name("conch-io".into()).spawn({
             let shared = Shared {
                 selected: Arc::clone(&selected),
+                mouse_tracking: Arc::clone(&mouse_tracking),
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
@@ -329,6 +340,7 @@ impl Session {
             events,
             io_thread: Some(io_thread),
             selected,
+            mouse_tracking,
             title,
             pwd,
             search,
@@ -396,6 +408,52 @@ impl Session {
         geometry: MouseGeometry,
     ) -> Result<(), SessionError> {
         self.send(Message::Mouse(event, geometry))
+    }
+
+    /// Selects everything: the scrollback and the screen.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn select_all(&self) -> Result<(), SessionError> {
+        self.send(Message::SelectAll)
+    }
+
+    /// While a selection is being dragged with the pointer past the top or bottom: scrolls by
+    /// `lines` (negative: up) and extends the selection to `event`'s position (clamped to the
+    /// view). Does nothing unless the left button is selecting.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn autoscroll(
+        &self,
+        lines: i32,
+        event: MouseEvent,
+        geometry: MouseGeometry,
+    ) -> Result<(), SessionError> {
+        self.send(Message::Autoscroll(lines, event, geometry))
+    }
+
+    /// Scrolls sideways by `event.lines` columns (negative: left): wheel-left and wheel-right
+    /// events for a program tracking the mouse; nothing otherwise (the terminal doesn't scroll
+    /// sideways).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn scroll_sideways(
+        &self,
+        event: ScrollEvent,
+        geometry: MouseGeometry,
+    ) -> Result<(), SessionError> {
+        self.send(Message::ScrollSideways(event, geometry))
+    }
+
+    /// Whether the program tracks the mouse (then clicks, including right-clicks, are its), as
+    /// of the output processed so far.
+    pub fn mouse_tracking(&self) -> bool {
+        self.mouse_tracking.load(Ordering::Relaxed)
     }
 
     /// Scrolls by `event.lines` (negative: up, towards older output), the way the program
@@ -1042,6 +1100,7 @@ fn apply_scroll(
 /// What the IO thread keeps current for the `Session` to read without waiting.
 struct Shared {
     selected: Arc<AtomicBool>,
+    mouse_tracking: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
@@ -1101,6 +1160,9 @@ fn io_loop(
         shared
             .selected
             .store(terminal.has_selection(), Ordering::Relaxed);
+        shared
+            .mouse_tracking
+            .store(terminal.mouse_tracking(), Ordering::Relaxed);
         let title = terminal.title();
         let mut shared_title = shared.title.lock().unwrap_or_else(PoisonError::into_inner);
         if *shared_title != title {
@@ -1215,6 +1277,38 @@ fn io_loop(
                 }
                 Route::Nowhere => {}
             },
+            Message::SelectAll => {
+                terminal.select_all();
+                changed(&mut renderer, &mut terminal, events);
+            }
+            Message::Autoscroll(lines, event, geometry) => {
+                if grab == Grab::Select && lines != 0 {
+                    let rows = isize::try_from(lines).unwrap_or(0);
+                    terminal.scroll_viewport(ScrollTo::Delta(rows));
+                    terminal.select_drag(geometry, event.x, event.y);
+                    changed(&mut renderer, &mut terminal, events);
+                }
+            }
+            Message::ScrollSideways(event, geometry) => {
+                if terminal.mouse_tracking() && !event.momentum {
+                    let wheel = MouseEvent {
+                        action: MouseAction::Press,
+                        button: Some(if event.lines < 0 {
+                            MouseButton::WheelLeft
+                        } else {
+                            MouseButton::WheelRight
+                        }),
+                        mods: event.mods,
+                        x: event.x,
+                        y: event.y,
+                    };
+                    key_bytes.clear();
+                    for _ in 0..event.lines.unsigned_abs().min(MAX_SCROLL_LINES) {
+                        mouse.encode(&terminal, geometry, &wheel, &mut key_bytes);
+                    }
+                    writer.send_droppable(&key_bytes);
+                }
+            }
             Message::ResetMouse => {
                 mouse.reset_buttons();
                 terminal.select_reset();
@@ -2302,6 +2396,111 @@ mod key_tests {
             x,
             y,
         }
+    }
+
+    #[test]
+    fn select_all_selects_the_scrollback_and_the_screen() {
+        let session = Session::spawn(sh("seq 1 100; printf END; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "END");
+        session.select_all().expect("select all");
+        let text = session.selection_text().expect("text").expect("selected");
+        assert!(
+            text.starts_with("1\n2\n") && text.trim_end().ends_with("END"),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_past_the_top_scrolls_back_and_extends_the_selection() {
+        let session =
+            Session::spawn(sh("seq 1 100 | sed 's/^/line/'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "line100");
+        let before = session.scrollbar().expect("scrollbar");
+        let none = conch_vt::Mods::NONE;
+        session
+            .send_mouse(left(MouseAction::Press, 5.0, 10.0, none), GEOMETRY)
+            .expect("mouse");
+        // Held above the view: each step scrolls back and the selection follows the top row.
+        let above = left(MouseAction::Motion, 5.0, 0.0, none);
+        session.autoscroll(-5, above, GEOMETRY).expect("autoscroll");
+        let after = session.scrollbar().expect("scrollbar");
+        assert_eq!(after.offset, before.offset - 5, "{before:?} -> {after:?}");
+        let text = session.selection_text().expect("text").expect("selected");
+        let first = before.offset - 5 + 1; // rows are lines 1..=100 from the top
+        assert!(text.starts_with(&format!("line{first}\n")), "{text:?}");
+    }
+
+    #[test]
+    fn autoscroll_without_a_selection_drag_does_nothing() {
+        let session = Session::spawn(sh("seq 1 100; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "100");
+        let before = session.scrollbar().expect("scrollbar");
+        let above = left(MouseAction::Motion, 5.0, 0.0, conch_vt::Mods::NONE);
+        session.autoscroll(-5, above, GEOMETRY).expect("autoscroll");
+        assert_eq!(session.scrollbar().expect("scrollbar"), before);
+    }
+
+    #[test]
+    fn whether_the_program_tracks_the_mouse_is_known() {
+        let session = Session::spawn(
+            sh("printf READY; read x; printf '\\033[?1000hON'; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        assert!(!session.mouse_tracking());
+        session.write_input(b"\r".to_vec()).expect("input");
+        wait_for_screen(&session, "ON");
+        let deadline = Instant::now() + TIMEOUT;
+        while !session.mouse_tracking() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(session.mouse_tracking());
+    }
+
+    #[test]
+    fn sideways_scrolling_goes_only_to_a_program_tracking_the_mouse() {
+        let session = Session::spawn(
+            sh("printf '\\033[?1000h\\033[?1006h'; stty raw -echo; printf READY; dd bs=1 count=20 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        // Left, then momentum (which doesn't reach the program), then right.
+        session
+            .scroll_sideways(scroll(-1), GEOMETRY)
+            .expect("scroll");
+        let mut flick = scroll(-2);
+        flick.momentum = true;
+        session.scroll_sideways(flick, GEOMETRY).expect("scroll");
+        session
+            .scroll_sideways(scroll(1), GEOMETRY)
+            .expect("scroll");
+        // ESC [ < 6 6 ; 1 ; 1 M (button 6, wheel left), then ESC [ < 6 7 ; 1 ; 1 M (wheel
+        // right), nothing between them. Compared without whitespace (the dump wraps).
+        let deadline = Instant::now() + TIMEOUT;
+        let mut dump = String::new();
+        while Instant::now() < deadline {
+            dump = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            if dump.matches("3b314d").count() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dump.contains("1b5b3c36363b313b314d1b5b3c36373b313b314d"),
+            "{dump}"
+        );
+        // Without mouse tracking it changes nothing.
+        let plain = Session::spawn(sh("seq 1 100; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&plain, "100");
+        let before = plain.scrollbar().expect("scrollbar");
+        plain.scroll_sideways(scroll(-3), GEOMETRY).expect("scroll");
+        assert_eq!(plain.scrollbar().expect("scrollbar"), before);
     }
 
     #[test]

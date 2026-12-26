@@ -92,6 +92,13 @@ final class TerminalView: NSView {
     private var keysDown: Set<UInt16> = []
     /// This view's own tracking area (for mouse-moved events), replaced when it updates.
     private var mouseArea: NSTrackingArea?
+    /// Repeats while a selection is dragged past the top or bottom, scrolling that way.
+    private var autoscrollTimer: Timer?
+    /// Where the pointer was last dragged (pixels from the view's top-left), and the modifiers.
+    private var autoscrollPoint: (x: Double, y: Double, flags: UInt64)?
+    /// The axis the current scroll gesture moves along (chosen at its start, kept through its
+    /// momentum), so a slightly diagonal swipe doesn't switch between them.
+    private var scrollSideways: Bool?
     /// Whether a paste confirmation sheet is up (only one at a time).
     private var confirmingPaste = false
     /// The last size sent, so unchanged sizes aren't sent again.
@@ -210,6 +217,7 @@ final class TerminalView: NSView {
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
+        stopAutoscroll()
         stopWatchingWindow()
         cancelComposition()
         surface = nil
@@ -263,6 +271,7 @@ final class TerminalView: NSView {
             view.surface?.setFocused(view.window?.firstResponder === view)
         }
         watch(NSWindow.didResignKeyNotification) { view in
+            view.stopAutoscroll()
             view.cancelComposition()
             view.keysDown = []
             view.surface?.setFocused(false)
@@ -546,6 +555,11 @@ extension TerminalView: NSMenuItemValidation {
         }
     }
 
+    /// Edit > Select All (⌘A): the scrollback and the screen.
+    @objc override func selectAll(_ sender: Any?) {
+        surface?.selectAll()
+    }
+
     /// Edit > Copy (⌘C): the selection to the pasteboard.
     @objc func copy(_ sender: Any?) {
         copySelection()
@@ -626,12 +640,56 @@ extension TerminalView {
     }
 
     override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
-    override func mouseUp(with event: NSEvent) { mouse(event, action: 1, button: 1) }
-    override func mouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 1) }
-    // Right-click (and Control-click, which AppKit turns into one) goes to programs that track
-    // the mouse; there's no context menu yet. If one is added, show it only when the program
-    // doesn't track the mouse.
-    override func rightMouseDown(with event: NSEvent) { mouse(event, action: 0, button: 2) }
+    override func mouseUp(with event: NSEvent) {
+        stopAutoscroll()
+        mouse(event, action: 1, button: 1)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        mouse(event, action: 2, button: 1)
+        updateAutoscroll(event)
+    }
+    // A right-click goes to a program that tracks the mouse; otherwise it shows the context
+    // menu (`menu(for:)`). Control-click doesn't come here: AppKit asks `menu(for:)` first, and
+    // while the program tracks the mouse (no menu) it arrives as a Control-left click.
+    override func rightMouseDown(with event: NSEvent) {
+        if surface?.mouseTracking() == true {
+            mouse(event, action: 0, button: 2)
+        } else {
+            // The menu's actions (Split, Find) are for the pane that was clicked.
+            if window?.firstResponder !== self {
+                window?.makeFirstResponder(self)
+            }
+            super.rightMouseDown(with: event)
+        }
+    }
+
+    /// The context menu (right-click or Control-click), when the program doesn't track the
+    /// mouse. It's for the pane that was clicked (which gets the focus) and its window.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard surface?.mouseTracking() != true else { return nil }
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        cancelComposition()
+        let controller = window?.windowController
+        let menu = NSMenu()
+        func add(_ title: String, _ action: Selector, _ key: String, target: AnyObject?) -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            item.target = target
+            return item
+        }
+        _ = add("Copy", #selector(copy(_:)), "c", target: self)
+        _ = add("Paste", #selector(paste(_:)), "v", target: self)
+        _ = add("Select All", #selector(selectAll(_:)), "a", target: self)
+        menu.addItem(.separator())
+        _ = add("Split Right", #selector(TerminalWindowController.splitRight(_:)), "d", target: controller)
+        let down = add(
+            "Split Down", #selector(TerminalWindowController.splitDown(_:)), "d", target: controller)
+        down.keyEquivalentModifierMask = [.command, .shift]
+        menu.addItem(.separator())
+        _ = add("Find\u{2026}", #selector(TerminalWindowController.showFind(_:)), "f", target: controller)
+        return menu
+    }
     override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }
     override func rightMouseDragged(with event: NSEvent) { mouse(event, action: 2, button: 2) }
     // AppKit reports every other button as `otherMouse…`; only the middle one (button 2) is
@@ -646,14 +704,68 @@ extension TerminalView {
             super.scrollWheel(with: event)
             return
         }
-        // Only vertical scrolling for now (Shift+wheel on a mouse arrives as horizontal).
-        guard event.scrollingDeltaY != 0 else { return }
         let position = pixelPosition(of: event)
+        let flags = UInt64(event.modifierFlags.rawValue)
+        let precise = event.hasPreciseScrollingDeltas
         let momentum = !event.momentumPhase.isEmpty
         let began = event.phase.contains(.began) || event.phase.contains(.mayBegin)
-        surface.scroll(
-            event.scrollingDeltaY, event.hasPreciseScrollingDeltas, momentum, began,
-            UInt64(event.modifierFlags.rawValue), position.x, position.y)
+        // A mouse wheel has no gesture phases: each event is its own gesture.
+        let phaseless = event.phase.isEmpty && event.momentumPhase.isEmpty
+        if began || phaseless {
+            scrollSideways = nil
+        }
+        if began {
+            // Leftovers from the last gesture don't count, on either axis. (Not for a wheel:
+            // a slow notch moves a fraction of a line, and the fractions must add up.)
+            surface.scroll(0, precise, false, true, flags, position.x, position.y)
+            surface.scrollSideways(0, precise, false, true, flags, position.x, position.y)
+        }
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        if scrollSideways == nil, dx != 0 || dy != 0 {
+            // Sideways (also Shift+wheel on a mouse) only for a program tracking the mouse: the
+            // terminal itself doesn't scroll sideways.
+            scrollSideways = surface.mouseTracking() && abs(dx) > abs(dy)
+        }
+        if scrollSideways == true {
+            surface.scrollSideways(dx, precise, momentum, false, flags, position.x, position.y)
+        } else if dy != 0 {
+            surface.scroll(dy, precise, momentum, false, flags, position.x, position.y)
+        }
+    }
+
+    /// While the left button drags with the pointer above or below the view, keeps scrolling
+    /// that way (the selection follows); stops once the pointer is back inside.
+    private func updateAutoscroll(_ event: NSEvent) {
+        let position = pixelPosition(of: event)
+        let height = Double(bounds.height * (window?.backingScaleFactor ?? 2))
+        guard position.y < 0 || position.y > height else {
+            stopAutoscroll()
+            return
+        }
+        autoscrollPoint = (position.x, position.y, UInt64(event.modifierFlags.rawValue))
+        guard autoscrollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.autoscrollStep() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        autoscrollTimer = timer
+        autoscrollStep()
+    }
+
+    private func autoscrollStep() {
+        // The release may never arrive here (a menu or sheet took it): stop once the button is up.
+        guard window != nil, NSEvent.pressedMouseButtons & 1 != 0, let point = autoscrollPoint else {
+            stopAutoscroll()
+            return
+        }
+        surface?.autoscroll(point.x, point.y, point.flags)
+    }
+
+    private func stopAutoscroll() {
+        autoscrollTimer?.invalidate()
+        autoscrollTimer = nil
+        autoscrollPoint = nil
     }
 
     private func middleMouse(_ event: NSEvent, action: UInt8) {

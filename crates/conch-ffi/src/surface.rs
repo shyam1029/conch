@@ -122,6 +122,8 @@ struct Running {
     session: Session,
     exit_code: Option<i32>,
     scroll: ScrollAccumulator,
+    /// Sideways scrolling, added up separately.
+    sideways: ScrollAccumulator,
     /// The font the render thread builds (see [`FontSpec`]).
     font: Arc<std::sync::Mutex<FontSpec>>,
     /// The size set for this terminal with ⌘+ / ⌘−, if any (it outlives config reloads).
@@ -516,6 +518,81 @@ impl TerminalSurface {
         let _ = running.session.scroll(event, geometry);
     }
 
+    /// A sideways scroll (`delta_x` is `NSEvent.scrollingDeltaX`; the rest as in
+    /// [`scroll`](Self::scroll)), added up into whole columns: wheel-left and wheel-right events
+    /// for a program tracking the mouse, nothing otherwise.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the NSEvent fields the Swift view passes through the binding"
+    )]
+    pub fn scroll_sideways(
+        &mut self,
+        delta_x: f64,
+        precise: bool,
+        momentum: bool,
+        began: bool,
+        modifier_flags: u64,
+        x_px: f64,
+        y_px: f64,
+    ) {
+        let geometry = self.stats.geometry();
+        let cell_width_points = f64::from(geometry.cell_width.max(1)) / self.stats.scale();
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        if began {
+            running.sideways.reset();
+        }
+        // Positive `scrollingDeltaX` (content moving right) comes back negative: left.
+        let columns = running.sideways.add(delta_x, precise, cell_width_points);
+        if columns == 0 {
+            return;
+        }
+        let event = ScrollEvent {
+            lines: columns,
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
+            mods: Mods::from_macos_flags(modifier_flags),
+            momentum,
+        };
+        let _ = running.session.scroll_sideways(event, geometry);
+    }
+
+    /// Selects everything: the scrollback and the screen (Edit > Select All).
+    pub fn select_all(&self) {
+        if let Ok(running) = &self.running {
+            let _ = running.session.select_all();
+        }
+    }
+
+    /// While the left button drags a selection with the pointer past the top or bottom of the
+    /// view (`y_px` outside it, in pixels from its top): scrolls one to five rows that way,
+    /// further the further out the pointer is, and extends the selection. Called repeatedly
+    /// while the pointer stays there; does nothing if the drag isn't selecting.
+    pub fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64) {
+        let Ok(running) = &self.running else { return };
+        let geometry = self.stats.geometry();
+        let Some(rows) = autoscroll_rows(y_px, geometry.height, geometry.cell_height) else {
+            return;
+        };
+        let event = MouseEvent {
+            action: MouseAction::Motion,
+            button: Some(MouseButton::Left),
+            mods: Mods::from_macos_flags(modifier_flags),
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
+        };
+        let _ = running.session.autoscroll(rows, event, geometry);
+    }
+
+    /// Whether the program tracks the mouse (then right-clicks are its, not a context menu).
+    pub fn mouse_tracking(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.mouse_tracking())
+    }
+
     /// Applies the current config (after the config file was reloaded): the terminal's own
     /// settings, and the font family, size (unless changed for this terminal) and padding.
     pub fn apply_config(&mut self) {
@@ -812,11 +889,38 @@ fn start(
         session,
         exit_code: None,
         scroll: ScrollAccumulator::default(),
+        sideways: ScrollAccumulator::default(),
         font: shared_font,
         size_override: None,
         padding_pt,
         profile: profile.to_owned(),
     })
+}
+
+/// How many rows to autoscroll for a pointer at `y_px` (pixels from the view's top; the view
+/// is `height` pixels tall, rows `cell_height`): negative above the view, positive below, one
+/// to five rows further out; `None` inside the view (or for a position that isn't finite).
+fn autoscroll_rows(y_px: f64, height: u32, cell_height: u32) -> Option<i32> {
+    let height = f64::from(height);
+    let beyond = if y_px < 0.0 {
+        y_px
+    } else if y_px > height {
+        y_px - height
+    } else {
+        return None;
+    };
+    if !beyond.is_finite() {
+        return None;
+    }
+    let rows = (beyond.abs() / f64::from(cell_height.max(1)))
+        .ceil()
+        .clamp(1.0, 5.0);
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "clamped to 1..=5 just above"
+    )]
+    let rows = rows as i32;
+    Some(if beyond < 0.0 { -rows } else { rows })
 }
 
 /// A position from the view as `f32`, inside `0..size` pixels (the nearest edge for drags that
@@ -842,4 +946,27 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
         .code()
         .or_else(|| status.signal().map(|signal| 128 + signal))
         .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::autoscroll_rows;
+
+    #[test]
+    fn autoscroll_goes_the_way_the_pointer_is_and_faster_further_out() {
+        // A 480-pixel view with 20-pixel rows.
+        assert_eq!(autoscroll_rows(100.0, 480, 20), None, "inside");
+        assert_eq!(autoscroll_rows(0.0, 480, 20), None, "on the edge");
+        assert_eq!(autoscroll_rows(-1.0, 480, 20), Some(-1));
+        assert_eq!(autoscroll_rows(-45.0, 480, 20), Some(-3));
+        assert_eq!(autoscroll_rows(500.0, 480, 20), Some(1));
+        assert_eq!(
+            autoscroll_rows(-10_000.0, 480, 20),
+            Some(-5),
+            "at most five"
+        );
+        assert_eq!(autoscroll_rows(10_000.0, 480, 20), Some(5));
+        assert_eq!(autoscroll_rows(f64::NAN, 480, 20), None);
+        assert_eq!(autoscroll_rows(f64::NEG_INFINITY, 480, 20), None);
+    }
 }

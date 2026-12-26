@@ -268,6 +268,10 @@ extension TerminalSurfaceRefMut {
     public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
         __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
     }
+
+    public func scrollSideways(_ delta_x: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
+        __swift_bridge__$TerminalSurface$scroll_sideways(ptr, delta_x, precise, momentum, began, modifier_flags, x_px, y_px)
+    }
 }
 public class TerminalSurfaceRef {
     var ptr: UnsafeMutableRawPointer
@@ -383,6 +387,18 @@ extension TerminalSurfaceRef {
 
     public func mouseEvent(_ action: UInt8, _ button: UInt8, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
         __swift_bridge__$TerminalSurface$mouse_event(ptr, action, button, modifier_flags, x_px, y_px)
+    }
+
+    public func selectAll() {
+        __swift_bridge__$TerminalSurface$select_all(ptr)
+    }
+
+    public func autoscroll(_ x_px: Double, _ y_px: Double, _ modifier_flags: UInt64) {
+        __swift_bridge__$TerminalSurface$autoscroll(ptr, x_px, y_px, modifier_flags)
+    }
+
+    public func mouseTracking() -> Bool {
+        __swift_bridge__$TerminalSurface$mouse_tracking(ptr)
     }
 }
 extension TerminalSurface: Vectorizable {

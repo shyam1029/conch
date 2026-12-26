@@ -176,6 +176,22 @@ mod ffi {
             x_px: f64,
             y_px: f64,
         );
+        #[swift_bridge(swift_name = "scrollSideways")]
+        fn scroll_sideways(
+            &mut self,
+            delta_x: f64,
+            precise: bool,
+            momentum: bool,
+            began: bool,
+            modifier_flags: u64,
+            x_px: f64,
+            y_px: f64,
+        );
+        #[swift_bridge(swift_name = "selectAll")]
+        fn select_all(&self);
+        fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64);
+        #[swift_bridge(swift_name = "mouseTracking")]
+        fn mouse_tracking(&self) -> bool;
     }
 }
 
