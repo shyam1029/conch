@@ -44,6 +44,29 @@ mod ffi {
     }
 
     extern "Rust" {
+        type ConfigReport;
+
+        fn path(&self) -> String;
+        fn messages(&self) -> String;
+        #[swift_bridge(swift_name = "hasErrors")]
+        fn has_errors(&self) -> bool;
+        fn applied(&self) -> bool;
+
+        #[swift_bridge(swift_name = "configLoadAtLaunch")]
+        fn config_load_at_launch() -> ConfigReport;
+        #[swift_bridge(swift_name = "configReload")]
+        fn config_reload() -> ConfigReport;
+        #[swift_bridge(swift_name = "configPath")]
+        fn config_path() -> String;
+        #[swift_bridge(swift_name = "configCopyOnSelect")]
+        fn config_copy_on_select() -> bool;
+        #[swift_bridge(swift_name = "configConfirmPaste")]
+        fn config_confirm_paste() -> bool;
+        #[swift_bridge(swift_name = "configCreateIfMissing")]
+        fn config_create_if_missing() -> bool;
+    }
+
+    extern "Rust" {
         type TerminalSurface;
 
         #[swift_bridge(init)]
@@ -58,6 +81,8 @@ mod ffi {
         fn set_focused(&self, focused: bool);
         #[swift_bridge(swift_name = "pollExitCode")]
         fn poll_exit_code(&mut self) -> Option<i32>;
+        #[swift_bridge(swift_name = "applyConfig")]
+        fn apply_config(&self);
         #[swift_bridge(swift_name = "selectionText")]
         fn selection_text(&self) -> Option<String>;
         #[swift_bridge(swift_name = "hasSelection")]
@@ -100,8 +125,10 @@ mod ffi {
     }
 }
 
+pub mod config;
 mod surface;
 
+pub use config::ConfigReport;
 pub use ffi::CursorRect;
 pub use surface::TerminalSurface;
 
@@ -114,6 +141,49 @@ impl TerminalSurface {
         // address of the view's own live `CAMetalLayer` (the contract of `from_layer_pointer`).
         unsafe { Self::from_layer_pointer(layer_ptr, width_px, height_px, scale) }
     }
+}
+
+/// Loads the config at launch (see [`config::load_at_launch_from`]). Swift: `configLoadAtLaunch()`.
+fn config_load_at_launch() -> ConfigReport {
+    match config::default_path() {
+        Some(path) => config::load_at_launch_from(&path),
+        None => no_home(),
+    }
+}
+
+/// Reloads the config after it changed (see [`config::reload_from`]). Swift: `configReload()`.
+fn config_reload() -> ConfigReport {
+    match config::default_path() {
+        Some(path) => config::reload_from(&path),
+        None => no_home(),
+    }
+}
+
+/// The report when there's no home folder to find the config in.
+fn no_home() -> ConfigReport {
+    config::no_home()
+}
+
+/// Writes the commented default config file if there's none; whether it exists now.
+/// Swift: `configCreateIfMissing()`.
+fn config_create_if_missing() -> bool {
+    config::default_path()
+        .is_some_and(|path| config::create_if_missing(&path).is_ok() && path.exists())
+}
+
+/// The config file's path (empty without a home folder). Swift: `configPath()`.
+fn config_path() -> String {
+    config::default_path().map_or_else(String::new, |path| path.display().to_string())
+}
+
+/// Swift: `configCopyOnSelect()`.
+fn config_copy_on_select() -> bool {
+    config::copy_on_select()
+}
+
+/// Swift: `configConfirmPaste()`.
+fn config_confirm_paste() -> bool {
+    config::confirm_paste()
 }
 
 /// The Conch core version, for example `"0.1.0"`. Swift: `conchVersion()`.

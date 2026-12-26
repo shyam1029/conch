@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use conch_pty::{Pty, WindowSize};
 use conch_vt::{
-    GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton, MouseEncoder,
-    MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar, Terminal,
-    UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
+    CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
+    MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
+    Terminal, UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
@@ -74,6 +74,19 @@ impl SessionResizer {
             .send(Message::Resize(size))
             .map_err(|_| SessionError::Closed)
     }
+}
+
+/// The config file's settings that the terminal itself applies (see [`Session::configure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSettings {
+    /// About how many lines of history to keep; 0 keeps none.
+    pub scrollback_lines: u32,
+    /// The cursor shown until a program picks one.
+    pub cursor_style: CursorStyle,
+    /// Whether that cursor blinks.
+    pub cursor_blink: bool,
+    /// Which Option keys act as Alt.
+    pub option_as_alt: OptionAsAlt,
 }
 
 /// What happened to a paste (see [`Session::paste`]).
@@ -171,6 +184,8 @@ enum Message {
     Focus(bool),
     /// A request for the selected text.
     SelectionText(Sender<Option<String>>),
+    /// New settings from the config file.
+    Configure(TerminalSettings),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -397,6 +412,16 @@ impl Session {
     /// Copy). Current as of the last message the IO thread handled.
     pub fn has_selection(&self) -> bool {
         self.selected.load(Ordering::Relaxed)
+    }
+
+    /// Applies settings from the config file to the running terminal: scrollback size (lowering it
+    /// drops the oldest history at once), the default cursor, and Option-as-Alt.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn configure(&self, settings: TerminalSettings) -> Result<(), SessionError> {
+        self.send(Message::Configure(settings))
     }
 
     /// Tells programs that asked for focus reports (mode 1004) that the window gained or lost
@@ -909,6 +934,8 @@ fn io_loop(
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
     let mut last_focus: Option<bool> = None;
+    // The config settings applied so far (see `Message::Configure`).
+    let mut applied: Option<TerminalSettings> = None;
     // Where the left button's press went, so its drags and release follow it whatever Shift or
     // the program's mouse mode do meanwhile.
     let mut grab = Grab::None;
@@ -997,6 +1024,22 @@ fn io_loop(
                 mouse.reset_buttons();
                 terminal.select_reset();
                 grab = Grab::None;
+            }
+            Message::Configure(settings) => {
+                // Only what changed: re-applying the default cursor would undo a program's
+                // cursor-blink choice, and re-applying scrollback is pointless.
+                let before = applied.replace(settings);
+                if before.is_none_or(|b| b.scrollback_lines != settings.scrollback_lines) {
+                    terminal.set_scrollback_lines(settings.scrollback_lines);
+                    // A lower limit drops history at once: a scrolled-up view must redraw.
+                    changed(&mut renderer, &mut terminal, events);
+                }
+                let cursor = (settings.cursor_style, settings.cursor_blink);
+                if before.is_none_or(|b| (b.cursor_style, b.cursor_blink) != cursor) {
+                    terminal.set_default_cursor(settings.cursor_style, settings.cursor_blink);
+                    changed(&mut renderer, &mut terminal, events);
+                }
+                keys.set_option_as_alt(settings.option_as_alt);
             }
             Message::SelectionText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
@@ -1720,7 +1763,7 @@ mod key_tests {
     use std::fs::File;
     use std::sync::mpsc;
 
-    use super::{PasteOutcome, ScrollEvent, WRITE_QUEUE_CHUNKS, Writer};
+    use super::{PasteOutcome, ScrollEvent, TerminalSettings, WRITE_QUEUE_CHUNKS, Writer};
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -2138,5 +2181,27 @@ mod key_tests {
             .expect("mouse");
         assert_eq!(session.selection_text().expect("text"), None);
         assert!(!session.has_selection());
+    }
+
+    #[test]
+    fn settings_reach_the_running_terminal() {
+        let session = Session::spawn(
+            sh("printf READY; read x; seq 1 3000; printf DONE; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        session
+            .configure(TerminalSettings {
+                scrollback_lines: 0,
+                cursor_style: conch_vt::CursorStyle::Bar,
+                cursor_blink: false,
+                option_as_alt: conch_vt::OptionAsAlt::Both,
+            })
+            .expect("configure");
+        session.write_input(b"\r".to_vec()).expect("input");
+        wait_for_screen(&session, "DONE");
+        let bar = session.scrollbar().expect("scrollbar");
+        assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
     }
 }

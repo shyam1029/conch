@@ -35,7 +35,7 @@
 
 # --- Behaviour ---
 
-# How many lines of history each terminal keeps (0 to 10000000).
+# How many lines of history each terminal keeps (0 to 10000000; at most 256 MB of memory each).
 # scrollback-lines = 10000
 
 # Copy selected text to the clipboard as soon as the mouse button comes up.

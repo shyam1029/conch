@@ -3,6 +3,18 @@
 #include <stdbool.h>
 typedef struct __swift_bridge__$CursorRect { double x; double y; double width; double height; } __swift_bridge__$CursorRect;
 typedef struct __swift_bridge__$Option$CursorRect { bool is_some; __swift_bridge__$CursorRect val; } __swift_bridge__$Option$CursorRect;
+typedef struct ConfigReport ConfigReport;
+void __swift_bridge__$ConfigReport$_free(void* self);
+
+void* __swift_bridge__$Vec_ConfigReport$new(void);
+void __swift_bridge__$Vec_ConfigReport$drop(void* vec_ptr);
+void __swift_bridge__$Vec_ConfigReport$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_ConfigReport$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_ConfigReport$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_ConfigReport$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_ConfigReport$len(void* vec_ptr);
+void* __swift_bridge__$Vec_ConfigReport$as_ptr(void* vec_ptr);
+
 typedef struct TerminalSurface TerminalSurface;
 void __swift_bridge__$TerminalSurface$_free(void* self);
 
@@ -17,12 +29,23 @@ void* __swift_bridge__$Vec_TerminalSurface$as_ptr(void* vec_ptr);
 
 void* __swift_bridge__$conch_version(void);
 void* __swift_bridge__$libghostty_vt_version(void);
+void* __swift_bridge__$ConfigReport$path(void* self);
+void* __swift_bridge__$ConfigReport$messages(void* self);
+bool __swift_bridge__$ConfigReport$has_errors(void* self);
+bool __swift_bridge__$ConfigReport$applied(void* self);
+void* __swift_bridge__$config_load_at_launch(void);
+void* __swift_bridge__$config_reload(void);
+void* __swift_bridge__$config_path(void);
+bool __swift_bridge__$config_copy_on_select(void);
+bool __swift_bridge__$config_confirm_paste(void);
+bool __swift_bridge__$config_create_if_missing(void);
 void* __swift_bridge__$TerminalSurface$new(uintptr_t layer_ptr, uint32_t width_px, uint32_t height_px, double scale);
 void* __swift_bridge__$TerminalSurface$start_error(void* self);
 void __swift_bridge__$TerminalSurface$resize(void* self, uint32_t width_px, uint32_t height_px, double scale);
 void __swift_bridge__$TerminalSurface$set_visible(void* self, bool visible);
 void __swift_bridge__$TerminalSurface$set_focused(void* self, bool focused);
 struct __private__OptionI32 __swift_bridge__$TerminalSurface$poll_exit_code(void* self);
+void __swift_bridge__$TerminalSurface$apply_config(void* self);
 void* __swift_bridge__$TerminalSurface$selection_text(void* self);
 bool __swift_bridge__$TerminalSurface$has_selection(void* self);
 uint64_t __swift_bridge__$TerminalSurface$frames_presented(void* self);

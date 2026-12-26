@@ -1145,6 +1145,24 @@ mod tests {
     }
 
     #[test]
+    fn the_default_cursor_applies_until_a_program_picks_one() {
+        let mut terminal = Terminal::new(20, 4).expect("terminal");
+        terminal.set_default_cursor(CursorStyle::Underline, true);
+        let state = terminal.take_render_state().expect("first render state");
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.cursor().style, CursorStyle::Underline);
+        assert!(state.cursor().blinking);
+        // A program's choice (steady bar) wins; resetting it (CSI 0 q) returns to the default.
+        terminal.write(b"\x1b[6 q");
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.cursor().style, CursorStyle::Bar);
+        terminal.write(b"\x1b[0 q");
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.cursor().style, CursorStyle::Underline);
+        assert!(state.cursor().blinking);
+    }
+
+    #[test]
     fn osc_11_changes_the_default_background() {
         let (_t, state) = updated(20, 3, b"\x1b]11;rgb:12/34/56\x1b\\");
         assert_eq!(

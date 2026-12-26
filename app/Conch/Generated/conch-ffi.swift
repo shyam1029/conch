@@ -4,6 +4,24 @@ public func conchVersion() -> RustString {
 public func libghosttyVtVersion() -> RustString {
     RustString(ptr: __swift_bridge__$libghostty_vt_version())
 }
+public func configLoadAtLaunch() -> ConfigReport {
+    ConfigReport(ptr: __swift_bridge__$config_load_at_launch())
+}
+public func configReload() -> ConfigReport {
+    ConfigReport(ptr: __swift_bridge__$config_reload())
+}
+public func configPath() -> RustString {
+    RustString(ptr: __swift_bridge__$config_path())
+}
+public func configCopyOnSelect() -> Bool {
+    __swift_bridge__$config_copy_on_select()
+}
+public func configConfirmPaste() -> Bool {
+    __swift_bridge__$config_confirm_paste()
+}
+public func configCreateIfMissing() -> Bool {
+    __swift_bridge__$config_create_if_missing()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -47,6 +65,98 @@ extension __swift_bridge__$Option$CursorRect {
         }
     }
 }
+
+public class ConfigReport: ConfigReportRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$ConfigReport$_free(ptr)
+        }
+    }
+}
+public class ConfigReportRefMut: ConfigReportRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class ConfigReportRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension ConfigReportRef {
+    public func path() -> RustString {
+        RustString(ptr: __swift_bridge__$ConfigReport$path(ptr))
+    }
+
+    public func messages() -> RustString {
+        RustString(ptr: __swift_bridge__$ConfigReport$messages(ptr))
+    }
+
+    public func hasErrors() -> Bool {
+        __swift_bridge__$ConfigReport$has_errors(ptr)
+    }
+
+    public func applied() -> Bool {
+        __swift_bridge__$ConfigReport$applied(ptr)
+    }
+}
+extension ConfigReport: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_ConfigReport$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_ConfigReport$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: ConfigReport) {
+        __swift_bridge__$Vec_ConfigReport$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_ConfigReport$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (ConfigReport(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ConfigReportRef> {
+        let pointer = __swift_bridge__$Vec_ConfigReport$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ConfigReportRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ConfigReportRefMut> {
+        let pointer = __swift_bridge__$Vec_ConfigReport$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ConfigReportRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<ConfigReportRef> {
+        UnsafePointer<ConfigReportRef>(OpaquePointer(__swift_bridge__$Vec_ConfigReport$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_ConfigReport$len(vecPtr)
+    }
+}
+
 
 public class TerminalSurface: TerminalSurfaceRefMut {
     var isOwned: Bool = true
@@ -102,6 +212,10 @@ extension TerminalSurfaceRef {
 
     public func setFocused(_ focused: Bool) {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
+    }
+
+    public func applyConfig() {
+        __swift_bridge__$TerminalSurface$apply_config(ptr)
     }
 
     public func selectionText() -> Optional<RustString> {
