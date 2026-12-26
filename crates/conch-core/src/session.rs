@@ -12,6 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use conch_pty::{ForegroundProbe, Pty, WindowSize};
+
+use crate::finder::{Finder, HighlightSink, SearchState};
 use conch_vt::{
     CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
     MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
@@ -192,6 +194,16 @@ enum Message {
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
     ScreenText(Sender<Result<String, conch_vt::Error>>),
+    /// Where to send search highlights.
+    HighlightSink(HighlightSink),
+    /// Find this text (the find bar's field changed).
+    Find(String),
+    /// Select the next (older) match.
+    FindNext,
+    /// Select the previous (newer) match.
+    FindPrevious,
+    /// Close the search.
+    EndFind,
     /// The renderer is done with the render state (from a [`RenderStateReturn`]).
     RenderStateReturned(RenderState),
     /// Stop the IO thread (sent when the `Session` is dropped).
@@ -221,6 +233,8 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
+    /// The find bar's state, kept current by the IO thread.
+    search: Arc<Mutex<SearchState>>,
     /// Tells which program is in the foreground, without the IO thread (dropped before the
     /// pseudo-terminal, so the program still gets its hang-up signal right away).
     foreground: Option<ForegroundProbe>,
@@ -276,6 +290,7 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
+        let search = Arc::new(Mutex::new(SearchState::default()));
         let foreground = Some(pty.foreground_probe()?);
 
         let reader_messages = messages.clone();
@@ -290,6 +305,7 @@ impl Session {
             let shared = Shared {
                 selected: Arc::clone(&selected),
                 title: Arc::clone(&title),
+                search: Arc::clone(&search),
             };
             move || {
                 io_loop(
@@ -310,6 +326,7 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             title,
+            search,
             foreground,
         })
     }
@@ -496,6 +513,59 @@ impl Session {
     /// the terminal is.
     pub fn foreground_program(&self) -> Option<String> {
         self.foreground.as_ref().and_then(ForegroundProbe::program)
+    }
+
+    /// Where to send the search matches on screen whenever they change (a renderer's
+    /// highlight sink).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn set_highlight_sink(&self, sink: HighlightSink) -> Result<(), SessionError> {
+        self.send(Message::HighlightSink(sink))
+    }
+
+    /// Finds `text` on screen and in the scrollback (ASCII letters in any case), opening the
+    /// search if needed; matches are counted ([`search_state`](Self::search_state)) and
+    /// highlighted. Empty text finds nothing but keeps the search open.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn find(&self, text: &str) -> Result<(), SessionError> {
+        self.send(Message::Find(text.to_owned()))
+    }
+
+    /// Selects the next match, toward older output (wrapping), and scrolls to it.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn find_next(&self) -> Result<(), SessionError> {
+        self.send(Message::FindNext)
+    }
+
+    /// Selects the previous match, toward newer output (wrapping), and scrolls to it.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn find_previous(&self) -> Result<(), SessionError> {
+        self.send(Message::FindPrevious)
+    }
+
+    /// Closes the search: no more highlights.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn end_find(&self) -> Result<(), SessionError> {
+        self.send(Message::EndFind)
+    }
+
+    /// The find bar's state as of the IO thread's last pass (read without waiting).
+    pub fn search_state(&self) -> SearchState {
+        *self.search.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Events from the session: output, exit, errors. Use `recv`, `recv_timeout` or `try_recv`.
@@ -951,6 +1021,24 @@ fn apply_scroll(
 struct Shared {
     selected: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
+    search: Arc<Mutex<SearchState>>,
+}
+
+/// Publishes a search's state and highlights if they changed.
+fn publish_search(
+    finder: &mut Finder,
+    terminal: &Terminal,
+    shared: &Shared,
+    sink: Option<&mut HighlightSink>,
+) {
+    if let Some(state) = finder.changed_state() {
+        *shared.search.lock().unwrap_or_else(PoisonError::into_inner) = state;
+    }
+    if let Some(sink) = sink
+        && let Some(matches) = finder.changed_highlights(terminal)
+    {
+        sink(matches);
+    }
 }
 
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
@@ -980,6 +1068,9 @@ fn io_loop(
     // The clock for telling double and triple clicks apart.
     let started = Instant::now();
     let mut key_bytes = Vec::new();
+    // The open search (find bar) and where its highlights go.
+    let mut finder: Option<Finder> = None;
+    let mut highlight_sink: Option<HighlightSink> = None;
     if let Some(renderer) = renderer.as_mut() {
         renderer.publish_if_due(&mut terminal, events); // the first frame
     }
@@ -993,9 +1084,19 @@ fn io_loop(
             *shared_title = title;
         }
         drop(shared_title);
+        if let Some(finder) = finder.as_mut() {
+            finder.work(&mut terminal);
+            publish_search(finder, &terminal, shared, highlight_sink.as_mut());
+        }
         // Normally wait for the next message; while a frame waits only for time (a render hold to
-        // time out, a retry), wake up then.
-        let deadline = renderer.as_ref().and_then(Renderer::deadline);
+        // time out, a retry) or a search has work left, wake up then.
+        let deadline = [
+            renderer.as_ref().and_then(Renderer::deadline),
+            finder.as_ref().and_then(Finder::deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let message = match deadline {
             Some(deadline) => {
                 match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -1014,6 +1115,23 @@ fn io_loop(
                 Err(_) => break,
             },
         };
+        // Anything that can change what's on screen: the search reads the terminal again.
+        let changes_screen = !matches!(
+            message,
+            Message::RenderStateReturned(_)
+                | Message::Scrollbar(_)
+                | Message::SelectionText(_)
+                | Message::ScreenText(_)
+                | Message::Focus(_)
+                | Message::HighlightSink(_)
+                | Message::Find(_)
+                | Message::FindNext
+                | Message::FindPrevious
+                | Message::EndFind
+        );
+        if changes_screen && let Some(finder) = finder.as_mut() {
+            finder.mark_dirty();
+        }
         match message {
             Message::Output(bytes) => {
                 terminal.write(&bytes);
@@ -1146,6 +1264,37 @@ fn io_loop(
                     let _ = events.send(Event::Error(err));
                 }
                 changed(&mut renderer, &mut terminal, events);
+            }
+            Message::HighlightSink(sink) => {
+                highlight_sink = Some(sink);
+            }
+            Message::Find(text) => {
+                if finder.is_none() {
+                    // Fails only on out-of-memory: then there's no search.
+                    finder = Finder::new(&mut terminal).ok();
+                }
+                if let Some(finder) = finder.as_mut() {
+                    finder.find(&mut terminal, &text);
+                }
+            }
+            Message::FindNext | Message::FindPrevious => {
+                if let Some(finder) = finder.as_mut() {
+                    if matches!(message, Message::FindNext) {
+                        finder.next(&mut terminal);
+                    } else {
+                        finder.previous(&mut terminal);
+                    }
+                    // It may have scrolled to the match.
+                    changed(&mut renderer, &mut terminal, events);
+                }
+            }
+            Message::EndFind => {
+                finder = None;
+                *shared.search.lock().unwrap_or_else(PoisonError::into_inner) =
+                    SearchState::default();
+                if let Some(sink) = highlight_sink.as_mut() {
+                    sink(Vec::new());
+                }
             }
             Message::ScreenText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
@@ -2275,6 +2424,55 @@ mod key_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(program.as_deref(), Some("sleep"));
+    }
+
+    #[test]
+    fn finding_text_counts_selects_and_highlights_matches() {
+        let session = Session::spawn(
+            sh("printf 'foo 1\\nbar\\nfoo 2\\nfoo 3\\nREADY'; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        let (sink, highlights) = mpsc::channel();
+        session
+            .set_highlight_sink(Box::new(move |matches| {
+                let _ = sink.send(matches);
+            }))
+            .expect("sink");
+        session.find("FOO").expect("find");
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline && session.search_state().total != 3 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let state = session.search_state();
+        assert!(state.active);
+        assert_eq!((state.total, state.selected), (3, None));
+        session.find_next().expect("next");
+        let deadline = Instant::now() + TIMEOUT;
+        let mut last = Vec::new();
+        while Instant::now() < deadline {
+            if let Ok(matches) = highlights.recv_timeout(Duration::from_millis(50)) {
+                last = matches;
+            }
+            if session.search_state().selected == Some(0) && last.iter().any(|m| m.selected) {
+                break;
+            }
+        }
+        assert_eq!(session.search_state().selected, Some(0), "the newest match");
+        assert_eq!(last.len(), 3, "all three are on screen: {last:?}");
+        let selected: Vec<_> = last.iter().filter(|m| m.selected).collect();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].start, (0, 3), "\"foo 3\", the lowest");
+        session.end_find().expect("end");
+        let deadline = Instant::now() + TIMEOUT;
+        while Instant::now() < deadline && !last.is_empty() {
+            if let Ok(matches) = highlights.recv_timeout(Duration::from_millis(50)) {
+                last = matches;
+            }
+        }
+        assert!(last.is_empty(), "highlights cleared");
+        assert!(!session.search_state().active);
     }
 
     #[test]
