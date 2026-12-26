@@ -87,6 +87,8 @@ final class TerminalView: NSView {
     private var keyText: [String]?
     /// Whether the input method passed the key being handled on as a command (see `doCommand`).
     private var keyCommandRequested = false
+    /// Delivers key-ups while ⌘ is held, which AppKit doesn't send to the view (see `start`).
+    private var keyUpMonitor: Any?
     /// The input method's composition text (dead key, Japanese input…), shown by Rust at the
     /// cursor.
     private var markedText = ""
@@ -211,6 +213,12 @@ final class TerminalView: NSView {
         // `.common`: keeps polling during live resize and menu tracking.
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+        // While ⌘ is held, AppKit keeps key-ups from the view; a program that got ⌘+key (the
+        // kitty protocol) must still hear its release. Only keys whose press was sent count.
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.commandKeyUp(event) ?? false }
+            return handled ? nil : event
+        }
     }
 
     /// Releases the surface (stopping the render thread, then the shell) and everything watching
@@ -219,6 +227,10 @@ final class TerminalView: NSView {
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+            self.keyUpMonitor = nil
+        }
         stopAutoscroll()
         stopWatchingWindow()
         cancelComposition()
@@ -452,6 +464,15 @@ extension TerminalView {
         }
     }
 
+    /// A key-up with ⌘ held, for this view: sent like any release (see `start`). Whether it was.
+    private func commandKeyUp(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command), event.window === window,
+            window?.firstResponder === self, keysDown.contains(event.keyCode)
+        else { return false }
+        keyUp(with: event)
+        return true
+    }
+
     /// A modifier key alone (Shift, Control, Option, ⌘) went down or up: reported only to a
     /// program that asked the kitty keyboard protocol for all keys.
     override func flagsChanged(with event: NSEvent) {
@@ -464,6 +485,12 @@ extension TerminalView {
         // Which side's key, from the device-dependent bits: releasing one Shift while the other
         // is held still leaves `.shift` set.
         let down = event.modifierFlags.rawValue & mask != 0
+        // A release only for a press that was sent (focus may have moved in between).
+        if down {
+            keysDown.insert(event.keyCode)
+        } else if keysDown.remove(event.keyCode) == nil {
+            return
+        }
         // Not `send`: a modifier key event has no characters to ask for.
         surface.keyEvent(
             down ? 0 : 2, event.keyCode, UInt64(event.modifierFlags.rawValue), "", 0, false)
@@ -626,7 +653,8 @@ extension TerminalView: NSMenuItemValidation {
     /// The paste couldn't be queued: the program isn't reading its input, or the text is more
     /// than the 4 MB that may wait for it. Says so, rather than freezing or dropping it silently.
     private func pasteRefused() {
-        guard let window else {
+        // One notice at a time (repeated ⌘V while it's up just beeps).
+        guard let window, window.attachedSheet == nil else {
             NSSound.beep()
             return
         }
@@ -663,7 +691,8 @@ extension TerminalView: NSMenuItemValidation {
             confirmingPaste = false
             guard response == .alertFirstButtonReturn, let surface else { return }
             if surface.paste(text, true) == 3 {
-                self.pasteRefused()
+                // After the confirmation sheet has gone.
+                DispatchQueue.main.async { self.pasteRefused() }
             }
         }
     }

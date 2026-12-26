@@ -767,10 +767,13 @@ impl Writer {
                 move || {
                     for chunk in chunks {
                         if !write_chunk(&mut file, &chunk, &stopped, &events) {
-                            return;
+                            break;
                         }
                         pending.fetch_sub(chunk.len(), Ordering::SeqCst);
                     }
+                    // Nothing will be written any more: later input is refused as undeliverable
+                    // (disconnected), not as "the program isn't reading".
+                    pending.store(0, Ordering::SeqCst);
                 }
             })?;
         Ok(Self {
@@ -810,9 +813,14 @@ impl Writer {
         match self.try_queue(bytes) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
+                let reason = if bytes.len() > WRITE_QUEUE_BYTES {
+                    "input over 4 MB at once: input dropped"
+                } else {
+                    "the program isn't reading its input: input dropped"
+                };
                 let _ = events.send(Event::Error(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "the program isn't reading its input: input dropped",
+                    reason,
                 )));
                 false
             }
@@ -830,9 +838,16 @@ impl Writer {
     }
 }
 
+impl Writer {
+    /// Stops writing: input still queued is dropped, and the thread ends.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.stop();
     }
 }
 
@@ -1248,6 +1263,8 @@ fn io_loop(
     // Who's in front, to reset what a program left on once the shell is back (see Output).
     let foreground = pty.foreground_probe().ok();
     let mut shell_was_in_front = true;
+    // Whether bracketed paste was already on (the shell's own) when a program took the front.
+    let mut paste_mode_before_program = false;
     // The config settings applied so far (see `Message::Configure`).
     let mut applied: Option<TerminalSettings> = None;
     // Where the left button's press went, so its drags and release follow it whatever Shift or
@@ -1339,11 +1356,20 @@ fn io_loop(
                 // A program that turned bracketed paste on and ended without turning it off
                 // (it crashed, say) would leave pastes wrapped in markers the shell may not
                 // expect. Once the shell is back in front, before its output (whose prompt turns
-                // it on again if the shell uses it), it's turned off.
+                // it on again if the shell uses it), it's turned off: only if it was off when
+                // the program took the front (a shell such as zsh keeps its own on while a key
+                // binding runs a program).
                 let shell_in_front = foreground
                     .as_ref()
                     .is_none_or(ForegroundProbe::shell_in_front);
-                if shell_in_front && !shell_was_in_front && terminal.dec_mode(2004) {
+                if !shell_in_front && shell_was_in_front {
+                    paste_mode_before_program = terminal.dec_mode(2004);
+                }
+                if shell_in_front
+                    && !shell_was_in_front
+                    && !paste_mode_before_program
+                    && terminal.dec_mode(2004)
+                {
                     terminal.write(b"\x1b[?2004l");
                 }
                 shell_was_in_front = shell_in_front;
@@ -1372,8 +1398,9 @@ fn io_loop(
                 key_bytes.clear();
                 keys.encode(&terminal, &event, &mut key_bytes);
                 // Only keys that send something return to the live screen (not releases,
-                // modifiers alone, or shortcuts the program never sees).
-                if !key_bytes.is_empty() {
+                // shortcuts the program never sees, or modifiers alone, even when a program
+                // asked the kitty protocol for them).
+                if !key_bytes.is_empty() && !event.key.is_modifier() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
                 let _ = writer.send(&key_bytes, events);
@@ -1555,6 +1582,8 @@ fn io_loop(
             Message::Shutdown => break,
         }
     }
+    // Nothing more is written to the program, even input still queued, before it's ended.
+    writer.stop();
     // Dropping `pty` here kills the program if it's still running and reaps it; dropping
     // `terminal` frees the libghostty-vt terminal. A render state still held by the renderer
     // stays valid on its own (it's a copy).
@@ -2350,6 +2379,27 @@ mod key_tests {
     }
 
     #[test]
+    fn a_lone_modifier_key_keeps_a_scrolled_up_view_in_place() {
+        // With "report all keys", Shift alone is sent to the program, but it isn't typing.
+        let session = Session::spawn(sh("printf '\\033[>9u'; seq 1 100; cat >/dev/null"), SIZE)
+            .expect("spawn");
+        wait_for_screen(&session, "100");
+        session.scroll(scroll(-10), GEOMETRY).expect("scroll");
+        let scrolled = session.scrollbar().expect("scrollbar");
+        let shift = KeyEvent {
+            action: conch_vt::KeyAction::Press,
+            key: conch_vt::Key::from_macos_keycode(0x38), // left Shift
+            mods: conch_vt::Mods::SHIFT,
+            consumed_mods: conch_vt::Mods::NONE,
+            text: String::new(),
+            unshifted: None,
+            composing: false,
+        };
+        session.send_key(shift).expect("key");
+        assert_eq!(session.scrollbar().expect("scrollbar"), scrolled);
+    }
+
+    #[test]
     fn new_output_keeps_a_scrolled_up_view_in_place() {
         // More output a second later, without any typing (typing would return to the bottom).
         let session = Session::spawn(
@@ -2555,6 +2605,39 @@ mod key_tests {
             dump.contains("GO6869"),
             "pasted without the markers: {dump}"
         );
+    }
+
+    #[test]
+    fn bracketed_paste_the_shell_set_survives_a_job() {
+        // The shell itself has it on (as zsh does) and runs a job that leaves it alone: it
+        // stays on afterwards.
+        let session = Session::spawn(
+            sh(
+                "printf '\\033[?2004h'; set -m; sh -c 'printf job; sleep 0.5'; printf READY; read x; \
+                stty raw -echo; printf GO; dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
+            ),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.write_input(b"\r".to_vec()).expect("input");
+        wait_for_screen(&session, "GO");
+        assert_eq!(
+            session.paste("hi".to_owned(), false).expect("paste"),
+            PasteOutcome::Pasted
+        );
+        // The first two bytes are the paste marker's: "1b 5b".
+        let deadline = Instant::now() + TIMEOUT;
+        let mut dump = String::new();
+        while Instant::now() < deadline && !dump.contains("GO6869") && !dump.contains("GO1b5b") {
+            dump = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dump.contains("GO1b5b"), "still bracketed: {dump}");
     }
 
     #[test]

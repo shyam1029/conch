@@ -38,6 +38,21 @@ use crate::{Error, Terminal};
 pub struct Key(sys::GhosttyKey);
 
 impl Key {
+    /// Whether it's a modifier key (Shift, Control, Option or Command, either side).
+    pub fn is_modifier(self) -> bool {
+        matches!(
+            self.0,
+            sys::GHOSTTY_KEY_SHIFT_LEFT
+                | sys::GHOSTTY_KEY_SHIFT_RIGHT
+                | sys::GHOSTTY_KEY_CONTROL_LEFT
+                | sys::GHOSTTY_KEY_CONTROL_RIGHT
+                | sys::GHOSTTY_KEY_ALT_LEFT
+                | sys::GHOSTTY_KEY_ALT_RIGHT
+                | sys::GHOSTTY_KEY_META_LEFT
+                | sys::GHOSTTY_KEY_META_RIGHT
+        )
+    }
+
     /// A key libghostty-vt doesn't know; it's encoded from its text alone.
     pub const UNIDENTIFIED: Key = Key(sys::GHOSTTY_KEY_UNIDENTIFIED);
     /// The A key.
@@ -729,6 +744,15 @@ mod tests {
             encode(&terminal, &mut encoder, &press(VK_ESCAPE, 0, "\x1b")),
             b"\x1b[27u"
         );
+    }
+
+    #[test]
+    fn modifier_keys_are_known() {
+        for code in [0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36] {
+            assert!(Key::from_macos_keycode(code).is_modifier(), "{code:#x}");
+        }
+        assert!(!Key::from_macos_keycode(VK_A).is_modifier());
+        assert!(!Key::from_macos_keycode(VK_RETURN).is_modifier());
     }
 
     #[test]

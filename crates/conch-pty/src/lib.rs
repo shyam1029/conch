@@ -121,7 +121,8 @@ impl Pty {
 
     /// A new handle for reading the program's output, typically moved to a reader thread.
     ///
-    /// Reads block until output is available.
+    /// Reads block until output is available, unless the handles were made non-blocking with
+    /// [`set_nonblocking`] (all of them share that setting, this `Pty`'s own included).
     ///
     /// # Errors
     ///
@@ -131,7 +132,8 @@ impl Pty {
     }
 
     /// A new handle for writing the program's input, typically moved to a writer thread.
-    /// Writes block while the program isn't reading and its input buffer is full.
+    /// Writes block while the program isn't reading and its input buffer is full (or return
+    /// `WouldBlock`, after [`set_nonblocking`]).
     ///
     /// # Errors
     ///
@@ -233,8 +235,6 @@ impl Drop for Pty {
     }
 }
 
-/// Whether a read error means the terminal's program side has closed (all programs exited).
-///
 /// Makes reads and writes on `file` (and every handle sharing its open file, such as the
 /// pseudo-terminal's reader and writer) return `WouldBlock` instead of waiting.
 ///
@@ -277,6 +277,10 @@ fn wait(
     loop {
         let mut fds = [rustix::event::PollFd::new(file, events)];
         match rustix::event::poll(&mut fds, timeout.as_ref()) {
+            // Not an open file: waiting again would spin.
+            Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::NVAL) => {
+                return Err(Errno::BADF.into());
+            }
             Ok(ready) => return Ok(ready > 0),
             Err(Errno::INTR) => {}
             Err(err) => return Err(err.into()),
@@ -284,6 +288,8 @@ fn wait(
     }
 }
 
+/// Whether a read error means the terminal's program side has closed (all programs exited).
+///
 /// On macOS, reading the master side after the last program exits can fail with `EIO` instead of
 /// returning `Ok(0)`. Treat both as end-of-file.
 pub fn is_closed(error: &io::Error) -> bool {

@@ -43,4 +43,22 @@ struct KeyCompositionTests {
                 wasComposing: true, stillComposing: false, inserted: [], commandRequested: true,
                 keyText: "\u{7f}") == [])
     }
+
+    @Test func moreInputMethodCases() {
+        // Korean Space: the syllable and the space both come as text.
+        #expect(
+            KeyComposition.actions(
+                wasComposing: true, stillComposing: false, inserted: ["한", " "], commandRequested: false,
+                keyText: " ") == [.commit("한"), .commit(" ")])
+        // A jamo that starts the next syllable commits the last one: only the commit.
+        #expect(
+            KeyComposition.actions(
+                wasComposing: true, stillComposing: true, inserted: ["한"], commandRequested: false,
+                keyText: "g") == [.commit("한")])
+        // Escape that commits and passes Escape on: the text, then Escape.
+        #expect(
+            KeyComposition.actions(
+                wasComposing: true, stillComposing: false, inserted: ["한"], commandRequested: true,
+                keyText: "\u{1b}") == [.commit("한"), .key(text: "\u{1b}")])
+    }
 }
