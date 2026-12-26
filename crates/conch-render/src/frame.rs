@@ -6,6 +6,8 @@
 )]
 
 use bytemuck::{Pod, Zeroable};
+use std::collections::HashMap;
+
 use conch_font::{AtlasFormat, CellMetrics, FontStyle, GlyphCache, GlyphSource};
 use conch_vt::{CellWidth, CursorStyle, Rgb, Underline};
 
@@ -108,9 +110,24 @@ pub struct FrameBuilder {
     search: Vec<conch_vt::SearchMatch>,
     /// Shape runs of cells so ligatures show (`font-ligatures`).
     ligatures: bool,
-    /// Per row: a hash of what was shaped and the glyph each cell got (`None`: drawn by
-    /// itself). Shaping is slow, so a row is reshaped only when it changed.
-    shaped_rows: Vec<(u64, Vec<Option<u16>>)>,
+    /// Shaped runs per font style (indexed like [`style_slot`]): run text → glyph IDs, or
+    /// `None` if it didn't shape one glyph per cell. Shaping is slow and runs repeat (and move
+    /// when the screen scrolls), so each distinct run is shaped once.
+    shaped_runs: [HashMap<String, Option<Vec<u16>>>; 4],
+    /// The current row's shaped glyph per cell, reused from row to row.
+    row_glyphs: Vec<Option<u16>>,
+}
+
+/// Most shaped runs remembered before the cache starts over.
+const MAX_SHAPED_RUNS: usize = 8192;
+
+fn style_slot(style: FontStyle) -> usize {
+    match style {
+        FontStyle::Regular => 0,
+        FontStyle::Bold => 1,
+        FontStyle::Italic => 2,
+        FontStyle::BoldItalic => 3,
+    }
 }
 
 /// Behind a search match.
@@ -195,14 +212,21 @@ impl FrameBuilder {
             theme: ThemeOverrides::default(),
             search: Vec::new(),
             ligatures: true,
-            shaped_rows: Vec::new(),
+            shaped_runs: Default::default(),
+            row_glyphs: Vec::new(),
+        }
+    }
+
+    fn forget_shaped_runs(&mut self) {
+        for runs in &mut self.shaped_runs {
+            runs.clear();
         }
     }
 
     /// Turns ligatures on or off (`font-ligatures`).
     pub fn set_ligatures(&mut self, on: bool) {
         self.ligatures = on;
-        self.shaped_rows.clear();
+        self.forget_shaped_runs();
     }
 
     /// Sets the search matches to highlight (empty: none).
@@ -219,7 +243,7 @@ impl FrameBuilder {
     pub fn set_cell_metrics(&mut self, cell: CellMetrics) {
         self.cell = cell;
         // A new font: its glyph IDs differ.
-        self.shaped_rows.clear();
+        self.forget_shaped_runs();
     }
 
     /// The cell metrics in use.
@@ -302,13 +326,27 @@ impl FrameBuilder {
             );
         }
 
-        // Glyphs and decorations.
+        // Glyphs and decorations. Ligatures split at the cursor's cell whenever the cursor is
+        // shown, whatever its blink phase (or they'd flicker with it).
+        let split_at = cursor_cell
+            .filter(|_| grid.cursor().visible)
+            .map(|(x, y, _)| (x, y));
+        let mut shaped = std::mem::take(&mut self.row_glyphs);
         for y in 0..size.rows {
-            let shaped = if self.ligatures {
-                self.shape_row(grid, y, cursor, &preedit, &search, glyphs)
-            } else {
-                Vec::new()
-            };
+            shaped.clear();
+            if self.ligatures {
+                let defaults = (default_foreground, default_background);
+                self.shape_row(
+                    &mut shaped,
+                    grid,
+                    y,
+                    split_at,
+                    &preedit,
+                    &search,
+                    defaults,
+                    glyphs,
+                );
+            }
             for x in 0..size.cols {
                 let cell = grid.cell(x, y);
                 if cell.width == CellWidth::SpacerTail || cell.width == CellWidth::SpacerHead {
@@ -358,6 +396,7 @@ impl FrameBuilder {
                 }
             }
         }
+        self.row_glyphs = shaped;
         self.draw_preedit(
             &preedit,
             glyphs,
@@ -369,21 +408,29 @@ impl FrameBuilder {
         &self.frame
     }
 
-    /// The shaped glyph for each cell of row `y` (`None`: drawn by itself): runs of plain ASCII
-    /// cells with the same font style, selection and search highlight, broken at the cursor (so
-    /// a ligature under it shows its characters), are shaped together. Cached per row.
+    /// Fills `shaped` with the shaped glyph for each cell of row `y` (`None`: drawn by itself):
+    /// runs of plain ASCII cells with the same font style and text colour (which covers
+    /// selection and search highlights), broken at `split_at` (the cursor, so a ligature under
+    /// it shows its characters), are shaped together.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the row and every input to which cells may form a ligature"
+    )]
     fn shape_row<S: GlyphSource>(
         &mut self,
+        shaped: &mut Vec<Option<u16>>,
         grid: &CellGrid,
         y: u16,
-        cursor: Option<CursorTarget>,
+        split_at: Option<(u16, u16)>,
         preedit: &PreeditLayout,
         search: &SearchRows,
+        (default_foreground, default_background): (Rgb, Rgb),
         glyphs: &mut GlyphCache<S>,
-    ) -> Vec<Option<u16>> {
-        use std::hash::{Hash, Hasher};
+    ) {
         let cols = grid.size().cols;
-        // What can be shaped in each cell: its text and what it may be grouped with.
+        shaped.resize(usize::from(cols), None);
+        let theme = self.theme;
+        // What can be shaped in each cell, and what it may be grouped with.
         let key = |x: u16| {
             let cell = grid.cell(x, y);
             let plain = cell.width == CellWidth::Narrow
@@ -391,24 +438,18 @@ impl FrameBuilder {
                 && cell.text.as_bytes()[0].is_ascii_graphic()
                 && !cell.style.invisible()
                 && !preedit.covers(x, y)
-                && cursor.is_none_or(|c| (c.x, c.y) != (x, y));
-            plain.then(|| (font_style(cell), cell.selected, search_at(search, x, y)))
+                && split_at != Some((x, y));
+            plain.then(|| {
+                let search = search_at(search, x, y);
+                let (mut fg, bg) =
+                    resolve(cell, default_foreground, default_background, &theme, search);
+                if cell.style.faint() {
+                    fg = mix(fg, bg);
+                }
+                (font_style(cell), fg)
+            })
         };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for x in 0..cols {
-            key(x)
-                .map(|k| (k, grid.cell(x, y).text.as_str()))
-                .hash(&mut hasher);
-        }
-        let hash = hasher.finish();
-        let row = usize::from(y);
-        if let Some((cached, shaped)) = self.shaped_rows.get(row)
-            && *cached == hash
-            && shaped.len() == usize::from(cols)
-        {
-            return shaped.clone();
-        }
-        let mut shaped = vec![None; usize::from(cols)];
+        let mut text = String::new();
         let mut x = 0;
         while x < cols {
             let Some(run_key) = key(x) else {
@@ -416,25 +457,39 @@ impl FrameBuilder {
                 continue;
             };
             let start = x;
+            text.clear();
             while x < cols && key(x) == Some(run_key) {
+                text.push_str(&grid.cell(x, y).text);
                 x += 1;
             }
-            if x - start >= 2 {
-                let texts: Vec<&str> = (start..x).map(|i| grid.cell(i, y).text.as_str()).collect();
-                if let Some(ids) = glyphs.shape(&texts, run_key.0)
-                    && ids.len() == texts.len()
-                {
-                    for (i, id) in ids.into_iter().enumerate() {
-                        shaped[usize::from(start) + i] = Some(id);
-                    }
+            if x - start < 2 {
+                continue;
+            }
+            let style = run_key.0;
+            // A run shaped before: its glyphs are copied straight from the cache.
+            if let Some(cached) = self.shaped_runs[style_slot(style)].get(text.as_str()) {
+                for (i, &id) in cached.iter().flatten().enumerate() {
+                    shaped[usize::from(start) + i] = Some(id);
+                }
+                continue;
+            }
+            let ids = {
+                let cells: Vec<&str> = (start..x).map(|i| grid.cell(i, y).text.as_str()).collect();
+                let ids = glyphs
+                    .shape(&cells, style)
+                    .filter(|ids| ids.len() == cells.len());
+                if self.shaped_runs.iter().map(HashMap::len).sum::<usize>() >= MAX_SHAPED_RUNS {
+                    self.forget_shaped_runs();
+                }
+                self.shaped_runs[style_slot(style)].insert(text.clone(), ids.clone());
+                ids
+            };
+            if let Some(ids) = ids {
+                for (i, id) in ids.into_iter().enumerate() {
+                    shaped[usize::from(start) + i] = Some(id);
                 }
             }
         }
-        if self.shaped_rows.len() <= row {
-            self.shaped_rows.resize(row + 1, (0, Vec::new()));
-        }
-        self.shaped_rows[row] = (hash, shaped.clone());
-        shaped
     }
 
     /// The composition text: a background over its cells (hiding what's under them), its glyphs,
@@ -1230,6 +1285,34 @@ mod tests {
             .build(&grid, &mut glyphs, &FrameOptions::default())
             .clone();
         assert_eq!(frame.glyphs.len(), 4, "{:?}", frame.glyphs);
+    }
+
+    #[test]
+    fn a_blinking_cursor_keeps_a_ligature_split_while_it_is_hidden() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"a->b\x1b[1;3H");
+        let mut builder = FrameBuilder::new(CELL);
+        let off = FrameOptions {
+            cursor_blink_on: false,
+            ..FrameOptions::default()
+        };
+        let frame = builder.build(&grid, &mut glyphs, &off).clone();
+        assert_eq!(
+            frame.glyphs.len(),
+            4,
+            "still split in the blink's off phase"
+        );
+    }
+
+    #[test]
+    fn a_colour_change_breaks_a_ligature() {
+        let (frame, _) = frame_for(b"a-\x1b[31m>\x1b[0mb");
+        assert_eq!(
+            frame.glyphs.len(),
+            4,
+            "- and > in different colours: {:?}",
+            frame.glyphs
+        );
     }
 
     #[test]
