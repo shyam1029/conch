@@ -13,14 +13,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Called once the window has closed (to forget it).
     var onClose: ((TerminalWindowController) -> Void)?
 
-    init(contentSize: NSSize) {
+    init(contentSize: NSSize, styleMask: NSWindow.StyleMask) {
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: styleMask,
             backing: .buffered,
             defer: false)
         window.title = "Conch"
-        window.contentMinSize = NSSize(width: 320, height: 160)
+        // Small enough for the smallest window the config allows (10 x 5 cells).
+        window.contentMinSize = NSSize(
+            width: min(320, contentSize.width), height: min(160, contentSize.height))
+        window.collectionBehavior.insert(.fullScreenPrimary)
         // Windows are restored by Conch itself later (M2 T11), not by AppKit.
         window.isRestorable = false
         // The controller owns the window; AppKit mustn't release it on close as well.
@@ -81,7 +84,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             view.end()
         }
         terminals.removeAll()
-        onClose?(self)
+        // Forgotten after AppKit has finished closing the window (the registry holds the last
+        // reference to this controller and its window).
+        Task { @MainActor [self] in
+            self.onClose?(self)
+        }
     }
 }
 
@@ -91,31 +98,46 @@ final class TerminalWindows {
     static let shared = TerminalWindows()
     private var controllers: [TerminalWindowController] = []
 
-    /// The terminal with keyboard focus in the key window, if it's a terminal window.
-    var focusedTerminal: TerminalView? {
-        controllers.first { $0.window?.isKeyWindow == true }?.focusedTerminal
-    }
-
     /// How many terminal windows are open.
     var count: Int { controllers.count }
 
+    /// The terminal window in front: the main window (it stays main while a sheet such as the
+    /// paste confirmation is key), if it's a terminal window.
+    private var frontWindow: NSWindow? {
+        controllers.first { $0.window?.isMainWindow == true }?.window
+    }
+
     /// Opens a window with one terminal, sized to the config's `window-columns` and
-    /// `window-rows`, offset from the key window so it doesn't cover it exactly.
+    /// `window-rows` (at most the screen's visible area), cascaded from the window in front or
+    /// centred on the screen.
     @discardableResult
     func newWindow() -> TerminalWindowController {
-        let screen = NSApp.keyWindow?.screen ?? NSScreen.main
+        let previous = frontWindow
+        // One screen for both the size (cells depend on its scale) and the position.
+        let screen = previous?.screen ?? NSScreen.main
         let scale = Double(screen?.backingScaleFactor ?? 2)
-        let size = NSSize(width: configWindowWidth(scale), height: configWindowHeight(scale))
-        let controller = TerminalWindowController(contentSize: size)
+        let requested = configWindowSize(scale)
+        var size = NSSize(width: requested.width, height: requested.height)
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        if let visible = screen?.visibleFrame {
+            let limit = NSWindow.contentRect(forFrameRect: visible, styleMask: styleMask).size
+            size = NSSize(width: min(size.width, limit.width), height: min(size.height, limit.height))
+        }
+        let controller = TerminalWindowController(contentSize: size, styleMask: styleMask)
         controller.onClose = { [weak self] closed in
             self?.controllers.removeAll { $0 === closed }
         }
-        let previous = controllers.first { $0.window?.isKeyWindow == true }?.window
         controllers.append(controller)
         if let window = controller.window {
             if let previous {
                 let topLeft = NSPoint(x: previous.frame.minX, y: previous.frame.maxY)
                 window.setFrameTopLeftPoint(window.cascadeTopLeft(from: topLeft))
+            } else if let visible = screen?.visibleFrame {
+                let frame = window.frame
+                window.setFrameOrigin(
+                    NSPoint(
+                        x: visible.midX - frame.width / 2,
+                        y: visible.midY - frame.height / 2))
             } else {
                 window.center()
             }

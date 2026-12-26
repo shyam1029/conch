@@ -84,10 +84,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TerminalWindows.shared.newWindow()
     }
 
-    /// Clicking the Dock icon with no window open opens one.
+    /// Clicking the Dock icon with no window open opens one (otherwise AppKit brings back a
+    /// minimised window as usual).
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         if !hasVisibleWindows && TerminalWindows.shared.count == 0 {
             TerminalWindows.shared.newWindow()
+            return false
         }
         return true
     }

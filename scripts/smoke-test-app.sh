@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Launches the built Conch app briefly and checks that it works at runtime:
-#   1. it reports the Rust core's versions (the Swift <-> Rust bridge works), and
+#   1. it reports the Rust core's versions (the Swift <-> Rust bridge works),
 #   2. its terminal window presented a frame drawn by the Rust renderer (login shell, render
-#      thread, CoreText, Metal into the window's CAMetalLayer), and
-#   3. the config file was created on first launch, and saving it reloads it.
+#      thread, CoreText, Metal into the window's CAMetalLayer),
+#   3. the config file was created on first launch, and saving it reloads it, and
 #   4. the first window is sized to the config's columns and rows (80 x 24 by default), and
 #      the theme licence notices are in the app.
 #

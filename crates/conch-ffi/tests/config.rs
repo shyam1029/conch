@@ -383,25 +383,50 @@ fn a_new_window_fits_the_configured_columns_and_rows() {
     let _turn = turn();
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
-    write(
-        &path,
-        "window-columns = 100\nwindow-rows = 30\nwindow-padding = 6\nfont-size = 14\n",
-    );
-    config::load_at_launch_from(&path);
-    for scale in [1.0, 2.0, 1.5] {
-        let (width, height) = config::window_content_size(scale);
-        // As the view measures itself: points to pixels, rounded.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let (w_px, h_px) = (
-            (width * scale).round() as u32,
-            (height * scale).round() as u32,
+    for (font_size, padding) in [
+        (13.0, 4.0),
+        (14.0, 6.0),
+        (11.5, 2.5),
+        (17.0, 0.0),
+        (9.0, 10.0),
+    ] {
+        write(
+            &path,
+            &format!(
+                "window-columns = 100\nwindow-rows = 30\nwindow-padding = {padding}\n\
+                 font-size = {font_size}\n"
+            ),
         );
-        let cell = conch_font::FontSet::new("Menlo", 14.0 * scale).metrics();
-        let grid = conch_render::grid_for(w_px, h_px, scale, 6.0, &cell);
-        assert_eq!(
-            (grid.cols, grid.rows),
-            (100, 30),
-            "at {scale}x: {width} x {height} pt"
-        );
+        config::load_at_launch_from(&path);
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let size = config::window_content_size(scale);
+            // As the view measures itself: points to pixels, rounded.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "small positive sizes"
+            )]
+            let (w_px, h_px) = (
+                (size.width * scale).round() as u32,
+                (size.height * scale).round() as u32,
+            );
+            let cell = conch_font::FontSet::new("Menlo", font_size * scale).metrics();
+            let grid = conch_render::grid_for(w_px, h_px, scale, padding, &cell);
+            let context = format!(
+                "{font_size} pt, padding {padding}, at {scale}x: {} x {} pt",
+                size.width, size.height
+            );
+            assert_eq!((grid.cols, grid.rows), (100, 30), "{context}");
+            // No more than a pixel or so beyond the cells and padding.
+            let pad = conch_render::padding_px(padding, scale);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "1 to 3"
+            )]
+            let slack = scale.ceil() as u32;
+            assert!(w_px - (100 * cell.width + 2 * pad) <= slack, "{context}");
+            assert!(h_px - (30 * cell.height + 2 * pad) <= slack, "{context}");
+        }
     }
 }

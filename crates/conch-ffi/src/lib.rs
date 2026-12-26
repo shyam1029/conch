@@ -35,6 +35,13 @@ mod ffi {
         height: f64,
     }
 
+    // A size in points (see `config::window_content_size`).
+    #[swift_bridge(swift_repr = "struct")]
+    struct WindowSize {
+        width: f64,
+        height: f64,
+    }
+
     extern "Rust" {
         #[swift_bridge(swift_name = "conchVersion")]
         fn conch_version() -> String;
@@ -66,10 +73,8 @@ mod ffi {
         fn config_create_if_missing() -> bool;
         #[swift_bridge(swift_name = "configSetDarkAppearance")]
         fn config_set_dark_appearance(dark: bool);
-        #[swift_bridge(swift_name = "configWindowWidth")]
-        fn config_window_width(scale: f64) -> f64;
-        #[swift_bridge(swift_name = "configWindowHeight")]
-        fn config_window_height(scale: f64) -> f64;
+        #[swift_bridge(swift_name = "configWindowSize")]
+        fn config_window_size(scale: f64) -> WindowSize;
     }
 
     extern "Rust" {
@@ -139,7 +144,7 @@ pub mod config;
 mod surface;
 
 pub use config::ConfigReport;
-pub use ffi::CursorRect;
+pub use ffi::{CursorRect, WindowSize};
 pub use surface::TerminalSurface;
 
 impl TerminalSurface {
@@ -196,15 +201,10 @@ fn config_set_dark_appearance(dark: bool) {
     config::set_dark_appearance(dark);
 }
 
-/// Swift: `configWindowWidth(_:)`: a new window's content width in points (see
+/// Swift: `configWindowSize(_:)`: a new window's content size in points (see
 /// [`config::window_content_size`]).
-fn config_window_width(scale: f64) -> f64 {
-    config::window_content_size(scale).0
-}
-
-/// Swift: `configWindowHeight(_:)`: a new window's content height in points.
-fn config_window_height(scale: f64) -> f64 {
-    config::window_content_size(scale).1
+fn config_window_size(scale: f64) -> WindowSize {
+    config::window_content_size(scale)
 }
 
 /// Swift: `configConfirmPaste()`.

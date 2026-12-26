@@ -257,8 +257,8 @@ pub fn theme_overrides() -> conch_render::ThemeOverrides {
 
 /// The content size, in points, of a new window showing the config's `window-columns` by
 /// `window-rows` cells (with its font and padding) at `scale` pixels per point. Rounded up, so the
-/// view's pixel size fits exactly that many cells.
-pub fn window_content_size(scale: f64) -> (f64, f64) {
+/// view's pixel size fits exactly that many cells. (The app fits it to the screen.)
+pub fn window_content_size(scale: f64) -> crate::WindowSize {
     let config = current();
     let scale = conch_render::sane_scale(scale);
     let cell = conch_font::FontSet::new(&config.font_family, config.font_size * scale).metrics();
@@ -268,10 +268,10 @@ pub fn window_content_size(scale: f64) -> (f64, f64) {
         // A hair under, so floating-point noise doesn't add a point.
         ((px - 1e-6) / scale).ceil()
     };
-    (
-        points(config.window_columns, cell.width),
-        points(config.window_rows, cell.height),
-    )
+    crate::WindowSize {
+        width: points(config.window_columns, cell.width),
+        height: points(config.window_rows, cell.height),
+    }
 }
 
 /// `copy-on-select`.

@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 /// A view showing one terminal running the user's login shell, and taking its keyboard and
 /// input-method input.
@@ -45,8 +44,8 @@ final class TerminalView: NSView {
     private var reportedRendererStopped = false
     /// Starting failed once; don't try again on every resize.
     private var startFailed = false
-    /// This view's terminal is finished (its shell exited, its window closed, or SwiftUI removed
-    /// the view): never start another one, even if a late resize arrives.
+    /// This view's terminal is finished (its shell exited, or its window closed or let it go):
+    /// never start another one, even if a late resize arrives.
     private var ended = false
     /// The visibility last sent (the render thread starts out assuming visible).
     private var lastVisible = true
@@ -192,8 +191,8 @@ final class TerminalView: NSView {
             }
             observers.append(observer)
         }
-        // A window closed with its close button isn't always removed from the view hierarchy
-        // right away (SwiftUI may keep it): stop the shell when it closes.
+        // A closed window isn't always taken out of the view hierarchy right away: stop the shell
+        // when it closes (its window controller ends it too).
         watch(NSWindow.willCloseNotification) { $0.end() }
         watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
         watch(NSWindow.didResignKeyNotification) { view in

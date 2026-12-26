@@ -25,11 +25,8 @@ public func configCreateIfMissing() -> Bool {
 public func configSetDarkAppearance(_ dark: Bool) {
     __swift_bridge__$config_set_dark_appearance(dark)
 }
-public func configWindowWidth(_ scale: Double) -> Double {
-    __swift_bridge__$config_window_width(scale)
-}
-public func configWindowHeight(_ scale: Double) -> Double {
-    __swift_bridge__$config_window_height(scale)
+public func configWindowSize(_ scale: Double) -> WindowSize {
+    __swift_bridge__$config_window_size(scale).intoSwiftRepr()
 }
 public struct CursorRect {
     public var x: Double
@@ -71,6 +68,45 @@ extension __swift_bridge__$Option$CursorRect {
             return __swift_bridge__$Option$CursorRect(is_some: true, val: v.intoFfiRepr())
         } else {
             return __swift_bridge__$Option$CursorRect(is_some: false, val: __swift_bridge__$CursorRect())
+        }
+    }
+}
+public struct WindowSize {
+    public var width: Double
+    public var height: Double
+
+    public init(width: Double,height: Double) {
+        self.width = width
+        self.height = height
+    }
+
+    @inline(__always)
+    func intoFfiRepr() -> __swift_bridge__$WindowSize {
+        { let val = self; return __swift_bridge__$WindowSize(width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$WindowSize {
+    @inline(__always)
+    func intoSwiftRepr() -> WindowSize {
+        { let val = self; return WindowSize(width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$Option$WindowSize {
+    @inline(__always)
+    func intoSwiftRepr() -> Optional<WindowSize> {
+        if self.is_some {
+            return self.val.intoSwiftRepr()
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    static func fromSwiftRepr(_ val: Optional<WindowSize>) -> __swift_bridge__$Option$WindowSize {
+        if let v = val {
+            return __swift_bridge__$Option$WindowSize(is_some: true, val: v.intoFfiRepr())
+        } else {
+            return __swift_bridge__$Option$WindowSize(is_some: false, val: __swift_bridge__$WindowSize())
         }
     }
 }
