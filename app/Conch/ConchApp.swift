@@ -36,6 +36,20 @@ struct ConchApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("New Window") { TerminalWindows.shared.newWindow() }
                     .keyboardShortcut("n", modifiers: .command)
+                Button("New Tab") { TerminalWindows.shared.newTab() }
+                    .keyboardShortcut("t", modifiers: .command)
+            }
+            CommandGroup(before: .windowList) {
+                // Also ⌃⇥ / ⌃⇧⇥ (AppKit's own items), and ⌘1 to ⌘9 (TerminalView).
+                Button("Show Previous Tab") {
+                    NSApp.sendAction(#selector(NSWindow.selectPreviousTab(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                Button("Show Next Tab") {
+                    NSApp.sendAction(#selector(NSWindow.selectNextTab(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                Divider()
             }
             CommandGroup(before: .toolbar) {
                 // Sent to the focused terminal (the first responder), so each terminal has its
@@ -100,6 +114,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         secureInput.appDidResignActive()
+    }
+
+    /// Asks before quitting while programs are running in terminals: quitting ends them.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let programs = TerminalWindows.shared.runningPrograms
+        guard !programs.isEmpty else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Quit Conch?"
+        alert.informativeText = TerminalWindowController.describe(programs, endedBy: "Quitting")
+        alert.addButton(withTitle: "Quit")
+        alert.addButton(withTitle: "Cancel")
+        // Quit from the Dock while another app is active: the alert shouldn't hide behind it.
+        NSApp.activate()
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

@@ -5,13 +5,13 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, ExitStatus};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use conch_pty::{Pty, WindowSize};
+use conch_pty::{ForegroundProbe, Pty, WindowSize};
 use conch_vt::{
     CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
     MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
@@ -219,6 +219,11 @@ pub struct Session {
     io_thread: Option<JoinHandle<()>>,
     /// Whether anything is selected, kept current by the IO thread (read without waiting).
     selected: Arc<AtomicBool>,
+    /// The title a program set, kept current by the IO thread (read without waiting).
+    title: Arc<Mutex<Option<String>>>,
+    /// Tells which program is in the foreground, without the IO thread (dropped before the
+    /// pseudo-terminal, so the program still gets its hang-up signal right away).
+    foreground: Option<ForegroundProbe>,
 }
 
 impl Session {
@@ -270,6 +275,8 @@ impl Session {
         let (event_sender, events) = mpsc::channel();
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
+        let title = Arc::new(Mutex::new(None));
+        let foreground = Some(pty.foreground_probe()?);
 
         let reader_messages = messages.clone();
         // The reader thread is detached on purpose: it stops by itself once the program side of
@@ -280,7 +287,10 @@ impl Session {
             .spawn(move || read_loop(reader, &reader_messages))?;
 
         let io_thread = thread::Builder::new().name("conch-io".into()).spawn({
-            let selected = Arc::clone(&selected);
+            let shared = Shared {
+                selected: Arc::clone(&selected),
+                title: Arc::clone(&title),
+            };
             move || {
                 io_loop(
                     terminal,
@@ -289,7 +299,7 @@ impl Session {
                     renderer,
                     &inbox,
                     &event_sender,
-                    &selected,
+                    &shared,
                 );
             }
         })?;
@@ -299,6 +309,8 @@ impl Session {
             events,
             io_thread: Some(io_thread),
             selected,
+            title,
+            foreground,
         })
     }
 
@@ -471,6 +483,21 @@ impl Session {
         Ok(text)
     }
 
+    /// The title a program set (OSC 0 or 2), as of the output processed so far; `None` if none.
+    pub fn title(&self) -> Option<String> {
+        self.title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The program in the foreground if it isn't the shell (see [`ForegroundProbe::program`]):
+    /// whether closing the terminal would interrupt something. Answered right away, however busy
+    /// the terminal is.
+    pub fn foreground_program(&self) -> Option<String> {
+        self.foreground.as_ref().and_then(ForegroundProbe::program)
+    }
+
     /// Events from the session: output, exit, errors. Use `recv`, `recv_timeout` or `try_recv`.
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
@@ -485,6 +512,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Before the IO thread closes the pseudo-terminal: the last handle to it closing is what
+        // sends the program its hang-up signal.
+        self.foreground = None;
         // If the IO thread already stopped, the send fails; nothing to do then.
         let _ = self.messages.send(Message::Shutdown);
         if let Some(io_thread) = self.io_thread.take() {
@@ -917,6 +947,12 @@ fn apply_scroll(
     }
 }
 
+/// What the IO thread keeps current for the `Session` to read without waiting.
+struct Shared {
+    selected: Arc<AtomicBool>,
+    title: Arc<Mutex<Option<String>>>,
+}
+
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
 #[allow(
     clippy::too_many_lines,
@@ -929,7 +965,7 @@ fn io_loop(
     mut renderer: Option<Renderer>,
     inbox: &Receiver<Message>,
     events: &Sender<Event>,
-    selected: &AtomicBool,
+    shared: &Shared,
 ) {
     // Sending an event fails only if the `Session` (and its receiver) is gone, in which case
     // nobody is listening and the Shutdown message is on its way, so those errors are ignored.
@@ -948,7 +984,15 @@ fn io_loop(
         renderer.publish_if_due(&mut terminal, events); // the first frame
     }
     loop {
-        selected.store(terminal.has_selection(), Ordering::Relaxed);
+        shared
+            .selected
+            .store(terminal.has_selection(), Ordering::Relaxed);
+        let title = terminal.title();
+        let mut shared_title = shared.title.lock().unwrap_or_else(PoisonError::into_inner);
+        if *shared_title != title {
+            *shared_title = title;
+        }
+        drop(shared_title);
         // Normally wait for the next message; while a frame waits only for time (a render hold to
         // time out, a retry), wake up then.
         let deadline = renderer.as_ref().and_then(Renderer::deadline);
@@ -2211,6 +2255,26 @@ mod key_tests {
         wait_for_screen(&session, "DONE");
         let bar = session.scrollbar().expect("scrollbar");
         assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
+    }
+
+    #[test]
+    fn the_title_and_the_foreground_program_are_known() {
+        let session = Session::spawn(
+            sh("printf '\\033]2;building\\007READY'; read x; set -m; sleep 30"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        assert_eq!(session.title().as_deref(), Some("building"));
+        assert_eq!(session.foreground_program(), None, "the shell is waiting");
+        session.write_input(b"\r".to_vec()).expect("input");
+        let deadline = Instant::now() + TIMEOUT;
+        let mut program = None;
+        while Instant::now() < deadline && program.as_deref() != Some("sleep") {
+            program = session.foreground_program();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(program.as_deref(), Some("sleep"));
     }
 
     #[test]

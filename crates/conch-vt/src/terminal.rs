@@ -39,6 +39,9 @@ pub enum ScrollTo {
     Delta(isize),
 }
 
+/// The longest title [`Terminal::title`] returns, in bytes (a title is one line in a tab).
+pub const MAX_TITLE_BYTES: usize = 1024;
+
 /// The foreground a new terminal uses (white).
 pub const DEFAULT_FOREGROUND: Rgb = Rgb {
     r: 255,
@@ -382,6 +385,41 @@ impl Terminal {
                 "scrollback line limit rejected"
             );
         }
+    }
+
+    /// The title a program set (OSC 0 or 2), or `None` if none has been set. Invalid UTF-8 is
+    /// replaced, and at most [`MAX_TITLE_BYTES`] are kept.
+    pub fn title(&self) -> Option<String> {
+        let mut title = sys::GhosttyString {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        // SAFETY: TITLE's output type is `GhosttyString *` (terminal.h); `title` is a live value
+        // of that type for the call. `self.raw` is a live handle, and `Terminal` isn't `Sync`, so
+        // nothing else calls into it during `&self`.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_DATA_TITLE,
+                (&raw mut title).cast(),
+            )
+        };
+        if Error::check(code).is_err() || title.ptr.is_null() || title.len == 0 {
+            return None;
+        }
+        // SAFETY: the library returned `len` readable bytes at `ptr`, borrowed until the next
+        // mutating call on the terminal; they're copied out here, within `&self`.
+        let bytes = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
+        let mut title =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TITLE_BYTES)]).into_owned();
+        // Shortened at a character boundary: the cut above can land mid-character, and
+        // replacement characters can make it longer than the limit.
+        let mut end = title.len().min(MAX_TITLE_BYTES);
+        while !title.is_char_boundary(end) {
+            end -= 1;
+        }
+        title.truncate(end);
+        Some(title)
     }
 
     /// Sets the default colours (a theme's); see [`TerminalColors`].
@@ -1045,6 +1083,26 @@ mod tests {
         for n in 0..count {
             terminal.write(format!("line {n}\r\n").as_bytes());
         }
+    }
+
+    #[test]
+    fn programs_set_the_title() {
+        let mut terminal = Terminal::new(20, 3).expect("terminal");
+        assert_eq!(terminal.title(), None);
+        terminal.write(b"\x1b]2;make test\x07");
+        assert_eq!(terminal.title().as_deref(), Some("make test"));
+        terminal.write(b"\x1b]0;~/src \xe2\x80\x94 zsh\x1b\\");
+        assert_eq!(terminal.title().as_deref(), Some("~/src \u{2014} zsh"));
+        // An empty title means none; a long one is cut at a character boundary.
+        terminal.write(b"\x1b]2;\x07");
+        assert_eq!(terminal.title(), None);
+        // Three-byte characters, so the limit falls inside one (1500 bytes: libghostty-vt ignores
+        // much longer titles itself).
+        let long = "\u{20ac}".repeat(500);
+        terminal.write(format!("\x1b]2;{long}\x07").as_bytes());
+        let title = terminal.title().expect("title");
+        assert!(title.len() <= MAX_TITLE_BYTES && title.chars().all(|c| c == '\u{20ac}'));
+        assert_eq!(title.len(), MAX_TITLE_BYTES / 3 * 3);
     }
 
     #[test]

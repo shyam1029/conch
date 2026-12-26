@@ -26,8 +26,8 @@ pub use render::{
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
 pub use terminal::{
-    CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, SCROLLBACK_MAX_BYTES,
-    ScrollTo, Scrollbar, Terminal, TerminalColors,
+    CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, MAX_TITLE_BYTES,
+    SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal, TerminalColors,
 };
 
 /// The libghostty-vt version Conch is built against.
