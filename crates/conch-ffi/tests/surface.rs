@@ -109,6 +109,10 @@ fn a_failed_surface_ignores_calls() {
     surface.set_focused(true);
     assert_eq!(surface.poll_exit_code(), None);
     assert_eq!((surface.columns(), surface.rows()), (0, 0));
+    surface.select_all();
+    surface.autoscroll(10.0, -50.0, 0);
+    surface.scroll_sideways(4.0, false, false, true, 0, 9.0, 9.0);
+    assert!(!surface.mouse_tracking());
 }
 
 #[test]

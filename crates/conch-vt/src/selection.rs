@@ -248,8 +248,18 @@ fn cell_ref(
     };
     let col = u16::try_from(cell(x, geometry.cell_width, size.cols)).ok()?;
     let row = cell(y, geometry.cell_height, size.rows);
+    grid_ref(terminal, sys::GHOSTTY_POINT_TAG_VIEWPORT, col, row)
+}
+
+/// The cell at (`col`, `row`) in the coordinates `tag` names (viewport or screen).
+fn grid_ref(
+    terminal: &Terminal,
+    tag: sys::GhosttyPointTag,
+    col: u16,
+    row: u32,
+) -> Option<sys::GhosttyGridRef> {
     let point = sys::GhosttyPoint {
-        tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+        tag,
         value: sys::GhosttyPointValue {
             coordinate: sys::GhosttyPointCoordinate { x: col, y: row },
         },
@@ -308,6 +318,27 @@ impl Terminal {
             sys::ghostty_terminal_set(self.raw(), sys::GHOSTTY_TERMINAL_OPT_SELECTION, value)
         };
         debug_assert!(Error::check(code).is_ok(), "selection rejected");
+    }
+
+    /// Selects everything: the scrollback and the screen (Edit > Select All).
+    pub fn select_all(&mut self) {
+        let cols = self.size().cols;
+        let Ok(rows) = u32::try_from(self.scrollbar().total) else {
+            return;
+        };
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        let start = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, 0, 0);
+        let end = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, cols - 1, rows - 1);
+        if let (Some(start), Some(end)) = (start, end) {
+            let selection = sys::GhosttySelection {
+                start,
+                end,
+                rectangle: false,
+            };
+            self.set_selection(Some(&selection));
+        }
     }
 
     /// Clears the selection.
@@ -370,6 +401,21 @@ mod tests {
         let mut terminal = Terminal::new(80, 24).expect("terminal");
         terminal.write(b"hello world\r\nsecond line");
         terminal
+    }
+
+    #[test]
+    fn select_all_takes_the_scrollback_and_the_screen() {
+        let mut terminal = Terminal::new(20, 3).expect("terminal");
+        for n in 0..6 {
+            terminal.write(format!("line {n}\r\n").as_bytes());
+        }
+        terminal.write(b"last");
+        terminal.select_all();
+        let text = terminal.selection_text().expect("text").expect("selected");
+        assert!(
+            text.starts_with("line 0\n") && text.trim_end().ends_with("last"),
+            "{text:?}"
+        );
     }
 
     #[test]

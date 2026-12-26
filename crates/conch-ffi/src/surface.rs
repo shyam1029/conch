@@ -122,6 +122,8 @@ struct Running {
     session: Session,
     exit_code: Option<i32>,
     scroll: ScrollAccumulator,
+    /// Sideways scrolling, added up separately.
+    sideways: ScrollAccumulator,
     /// The font the render thread builds (see [`FontSpec`]).
     font: Arc<std::sync::Mutex<FontSpec>>,
     /// The size set for this terminal with ⌘+ / ⌘−, if any (it outlives config reloads).
@@ -516,6 +518,95 @@ impl TerminalSurface {
         let _ = running.session.scroll(event, geometry);
     }
 
+    /// A sideways scroll (`delta_x` is `NSEvent.scrollingDeltaX`; the rest as in
+    /// [`scroll`](Self::scroll)), added up into whole columns: wheel-left and wheel-right events
+    /// for a program tracking the mouse, nothing otherwise.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "mirrors the NSEvent fields the Swift view passes through the binding"
+    )]
+    pub fn scroll_sideways(
+        &mut self,
+        delta_x: f64,
+        precise: bool,
+        momentum: bool,
+        began: bool,
+        modifier_flags: u64,
+        x_px: f64,
+        y_px: f64,
+    ) {
+        let geometry = self.stats.geometry();
+        let cell_width_points = f64::from(geometry.cell_width.max(1)) / self.stats.scale();
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        if began {
+            running.sideways.reset();
+        }
+        // Positive `scrollingDeltaX` (content moving right) comes back negative: left.
+        let columns = running.sideways.add(delta_x, precise, cell_width_points);
+        if columns == 0 {
+            return;
+        }
+        let event = ScrollEvent {
+            lines: columns,
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
+            mods: Mods::from_macos_flags(modifier_flags),
+            momentum,
+        };
+        let _ = running.session.scroll_sideways(event, geometry);
+    }
+
+    /// Selects everything: the scrollback and the screen (Edit > Select All).
+    pub fn select_all(&self) {
+        if let Ok(running) = &self.running {
+            let _ = running.session.select_all();
+        }
+    }
+
+    /// While the left button drags a selection with the pointer past the top or bottom of the
+    /// view (`y_px` outside it, in pixels from its top): scrolls one to five rows that way,
+    /// further the further out the pointer is, and extends the selection. Called repeatedly
+    /// while the pointer stays there; does nothing if the drag isn't selecting.
+    pub fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64) {
+        let Ok(running) = &self.running else { return };
+        let geometry = self.stats.geometry();
+        let height = f64::from(geometry.height);
+        let beyond = if y_px < 0.0 {
+            y_px
+        } else if y_px > height {
+            y_px - height
+        } else {
+            return;
+        };
+        if !beyond.is_finite() {
+            return;
+        }
+        let cell = f64::from(geometry.cell_height.max(1));
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "clamped to 1..=5 rows before the cast"
+        )]
+        let rows = ((beyond.abs() / cell).ceil().clamp(1.0, 5.0) as i32) * beyond.signum() as i32;
+        let event = MouseEvent {
+            action: MouseAction::Motion,
+            button: Some(MouseButton::Left),
+            mods: Mods::from_macos_flags(modifier_flags),
+            x: pixel(x_px, geometry.width),
+            y: pixel(y_px, geometry.height),
+        };
+        let _ = running.session.autoscroll(rows, event, geometry);
+    }
+
+    /// Whether the program tracks the mouse (then right-clicks are its, not a context menu).
+    pub fn mouse_tracking(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.mouse_tracking())
+    }
+
     /// Applies the current config (after the config file was reloaded): the terminal's own
     /// settings, and the font family, size (unless changed for this terminal) and padding.
     pub fn apply_config(&mut self) {
@@ -812,6 +903,7 @@ fn start(
         session,
         exit_code: None,
         scroll: ScrollAccumulator::default(),
+        sideways: ScrollAccumulator::default(),
         font: shared_font,
         size_override: None,
         padding_pt,
