@@ -41,6 +41,21 @@ pub trait GlyphSource {
     /// Rasterises `grapheme` (one terminal cell's text: a character plus any combining marks) in
     /// `style`. `None` for graphemes with no visible pixels, like a space.
     fn rasterize(&mut self, grapheme: &str, style: FontStyle) -> Option<RasterGlyph>;
+
+    /// Shapes a run of cells (one ASCII character each) in `style`, for ligatures: one glyph ID
+    /// per cell, in order, from `style`'s font. `None` if the run doesn't shape that way (then
+    /// each cell is drawn by itself). Sources without shaping return `None`.
+    fn shape(&mut self, cells: &[&str], style: FontStyle) -> Option<Vec<u16>> {
+        let _ = (cells, style);
+        None
+    }
+
+    /// Rasterises glyph `id` of `style`'s font (from [`shape`](Self::shape)), placed relative to
+    /// its own cell (a ligature's last glyph reaches back over the cells before it).
+    fn rasterize_glyph(&mut self, id: u16, style: FontStyle) -> Option<RasterGlyph> {
+        let _ = (id, style);
+        None
+    }
 }
 
 /// Where a cached glyph is, and how to place it in a cell. Positions are device pixels, y down;
@@ -73,6 +88,8 @@ pub struct GlyphCache<S> {
     color: Atlas,
     /// Per style (indexed by [`style_index`]): grapheme → glyph, or `None` for empty glyphs.
     glyphs: [HashMap<String, Option<Glyph>>; 4],
+    /// Per style: shaped glyph ID → glyph, or `None` for empty glyphs.
+    shaped: [HashMap<u16, Option<Glyph>>; 4],
     /// Atlases (gray, colour) that filled up at their limit and are cleared at the next
     /// `begin_frame`.
     reset_pending: [bool; 2],
@@ -110,6 +127,7 @@ impl<S: GlyphSource> GlyphCache<S> {
             gray: Atlas::new(AtlasFormat::Gray8, size),
             color,
             glyphs: Default::default(),
+            shaped: Default::default(),
             reset_pending: [false; 2],
             forget_all_pending: false,
             max_entries: MAX_ENTRIES,
@@ -131,6 +149,9 @@ impl<S: GlyphSource> GlyphCache<S> {
                 for glyphs in &mut self.glyphs {
                     glyphs.retain(|_, glyph| glyph.is_none_or(|g| g.format != format));
                 }
+                for glyphs in &mut self.shaped {
+                    glyphs.retain(|_, glyph| glyph.is_none_or(|g| g.format != format));
+                }
                 cleared = true;
             }
         }
@@ -150,6 +171,9 @@ impl<S: GlyphSource> GlyphCache<S> {
         for glyphs in &mut self.glyphs {
             glyphs.clear();
         }
+        for glyphs in &mut self.shaped {
+            glyphs.clear();
+        }
         self.reset_pending = [false; 2];
         self.forget_all_pending = false;
     }
@@ -167,20 +191,49 @@ impl<S: GlyphSource> GlyphCache<S> {
         if let Some(cached) = self.glyphs[style_index(style)].get(grapheme) {
             return *cached;
         }
-        let glyph = match self.rasterize_and_store(grapheme, style) {
+        let raster = self.source.rasterize(grapheme, style);
+        let glyph = match self.store(raster) {
             Stored::Glyph(glyph) => Some(glyph),
             Stored::Empty => None,
             Stored::Full => return None,
         };
         self.glyphs[style_index(style)].insert(grapheme.to_owned(), glyph);
-        if self.glyphs.iter().map(HashMap::len).sum::<usize>() >= self.max_entries {
-            self.forget_all_pending = true;
-        }
+        self.count_entries();
         glyph
     }
 
-    fn rasterize_and_store(&mut self, grapheme: &str, style: FontStyle) -> Stored {
-        let Some(raster) = self.source.rasterize(grapheme, style) else {
+    /// Shapes a run of cells for ligatures (see [`GlyphSource::shape`]).
+    pub fn shape(&mut self, cells: &[&str], style: FontStyle) -> Option<Vec<u16>> {
+        self.source.shape(cells, style)
+    }
+
+    /// The cached glyph for shaped glyph `id` in `style`, rasterising it on first use.
+    pub fn shaped_glyph(&mut self, id: u16, style: FontStyle) -> Option<Glyph> {
+        if let Some(cached) = self.shaped[style_index(style)].get(&id) {
+            return *cached;
+        }
+        let raster = self.source.rasterize_glyph(id, style);
+        let glyph = match self.store(raster) {
+            Stored::Glyph(glyph) => Some(glyph),
+            Stored::Empty => None,
+            Stored::Full => return None,
+        };
+        self.shaped[style_index(style)].insert(id, glyph);
+        self.count_entries();
+        glyph
+    }
+
+    /// Too many remembered glyphs: forget them all at the next frame.
+    fn count_entries(&mut self) {
+        let entries = self.glyphs.iter().map(HashMap::len).sum::<usize>()
+            + self.shaped.iter().map(HashMap::len).sum::<usize>();
+        if entries >= self.max_entries {
+            self.forget_all_pending = true;
+        }
+    }
+
+    fn store(&mut self, raster: Option<RasterGlyph>) -> Stored {
+        let Some(raster) = raster else {
             return Stored::Empty;
         };
         let max = self.atlas(raster.format).max_size();
@@ -288,6 +341,12 @@ pub struct SyntheticSource {
 }
 
 impl SyntheticSource {
+    /// The glyph ID a "->" pair's first cell shapes to: an empty spacer.
+    pub const SPACER: u16 = 0xF000;
+    /// The glyph ID a "->" pair's second cell shapes to: an arrow two cells wide, reaching back
+    /// over the first cell (as coding fonts draw ligatures).
+    pub const ARROW: u16 = 0xF001;
+
     /// A source drawing for cells of `cell`'s size.
     pub fn new(cell: CellMetrics) -> Self {
         Self { cell }
@@ -295,6 +354,44 @@ impl SyntheticSource {
 }
 
 impl GlyphSource for SyntheticSource {
+    /// Shapes ASCII runs one glyph per character (the character's code), except "->", which
+    /// becomes [`SPACER`](Self::SPACER) then [`ARROW`](Self::ARROW).
+    fn shape(&mut self, cells: &[&str], _style: FontStyle) -> Option<Vec<u16>> {
+        if cells.is_empty() || !cells.iter().all(|c| c.len() == 1 && c.is_ascii()) {
+            return None;
+        }
+        let mut glyphs: Vec<u16> = cells.iter().map(|c| u16::from(c.as_bytes()[0])).collect();
+        for i in 1..glyphs.len() {
+            if glyphs[i - 1] == u16::from(b'-') && glyphs[i] == u16::from(b'>') {
+                glyphs[i - 1] = Self::SPACER;
+                glyphs[i] = Self::ARROW;
+            }
+        }
+        Some(glyphs)
+    }
+
+    #[allow(clippy::cast_possible_wrap, reason = "cell sizes are small")]
+    fn rasterize_glyph(&mut self, id: u16, style: FontStyle) -> Option<RasterGlyph> {
+        match id {
+            Self::SPACER => None,
+            Self::ARROW => {
+                let (width, height) = (self.cell.width * 2, 2);
+                Some(RasterGlyph {
+                    width,
+                    height,
+                    left: -(self.cell.width as i32),
+                    top: (self.cell.height / 2) as i32,
+                    format: AtlasFormat::Gray8,
+                    pixels: vec![255; (width * height) as usize],
+                })
+            }
+            _ => {
+                let c = char::from(u8::try_from(id).ok()?);
+                self.rasterize(&c.to_string(), style)
+            }
+        }
+    }
+
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap,

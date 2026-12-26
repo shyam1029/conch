@@ -540,3 +540,22 @@ fn search_highlights_are_drawn_and_redraw_on_their_own() {
     h.thread.flush();
     assert_eq!(h.last_frame().rects, Vec::new());
 }
+
+#[test]
+fn ligatures_can_be_turned_off_and_on() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[?25la->b");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.last_frame().glyphs.len(), 3, "the arrow is one glyph");
+    h.sender.send(RenderMsg::Ligatures(false));
+    h.thread.flush();
+    assert_eq!(h.last_frame().glyphs.len(), 4, "each character by itself");
+}

@@ -128,6 +128,8 @@ pub enum RenderMsg {
     Theme(crate::ThemeOverrides),
     /// The search matches on screen to highlight (empty: none).
     Highlights(Vec<conch_vt::SearchMatch>),
+    /// Ligatures on or off (`font-ligatures`).
+    Ligatures(bool),
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
     Flush(Sender<u64>),
@@ -307,6 +309,8 @@ struct Loop<P, S> {
     theme: crate::ThemeOverrides,
     /// The search matches to highlight, kept for a builder made later.
     highlights: Vec<conch_vt::SearchMatch>,
+    /// Ligatures on (`font-ligatures`), kept for a builder made later.
+    ligatures: bool,
     blink: BlinkTimer,
     /// Something changed since the last frame.
     dirty: bool,
@@ -336,6 +340,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             preedit: None,
             theme: crate::ThemeOverrides::default(),
             highlights: Vec::new(),
+            ligatures: true,
             blink,
             dirty: false,
             retry_at: None,
@@ -444,6 +449,13 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 }
                 self.dirty = true;
             }
+            RenderMsg::Ligatures(on) => {
+                if let Some(builder) = &mut self.builder {
+                    builder.set_ligatures(on);
+                }
+                self.ligatures = on;
+                self.dirty = true;
+            }
             RenderMsg::Highlights(matches) => {
                 if let Some(builder) = &mut self.builder {
                     builder.set_search_matches(matches.clone());
@@ -470,6 +482,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 builder.set_preedit(self.preedit.clone());
                 builder.set_theme(self.theme);
                 builder.set_search_matches(self.highlights.clone());
+                builder.set_ligatures(self.ligatures);
                 self.builder = Some(builder);
             }
             self.scale = Some(scale);
