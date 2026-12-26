@@ -83,6 +83,8 @@ mod ffi {
         fn config_profile_names() -> String;
         #[swift_bridge(swift_name = "configDefaultProfile")]
         fn config_default_profile() -> String;
+        #[swift_bridge(swift_name = "configProfileProgram")]
+        fn config_profile_program(profile: &str) -> String;
     }
 
     extern "Rust" {
@@ -97,6 +99,8 @@ mod ffi {
             profile: String,
         ) -> TerminalSurface;
 
+        #[swift_bridge(swift_name = "startNotice")]
+        fn start_notice(&self) -> String;
         #[swift_bridge(swift_name = "startError")]
         fn start_error(&self) -> Option<String>;
         fn resize(&self, width_px: u32, height_px: u32, scale: f64);
@@ -259,6 +263,12 @@ fn config_profile_names() -> String {
 /// Swift: `configDefaultProfile()`: the profile new terminals use ("" for none).
 fn config_default_profile() -> String {
     config::default_profile()
+}
+
+/// Swift: `configProfileProgram(_:)`: the program a profile runs instead of the login shell,
+/// or "".
+fn config_profile_program(profile: &str) -> String {
+    config::profile_program(profile)
 }
 
 /// Swift: `configConfirmPaste()`.

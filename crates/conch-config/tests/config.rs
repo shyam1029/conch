@@ -500,3 +500,44 @@ working-directory = 5
     let not_a_table = parse("profile = 3\n");
     assert!(not_a_table.has_errors(), "{:?}", not_a_table.diagnostics);
 }
+
+#[test]
+fn profile_names_and_folders_are_checked() {
+    let loaded = parse(
+        "[profile.\"\"]\nfont-size = 20\n[profile.\"a\\nb\"]\nfont-size = 20\n[profile.\" pad \"]\n\
+         font-size = 20\n[profile.ok]\nworking-directory = \"src\"\n",
+    );
+    let names: Vec<&str> = loaded
+        .config
+        .profiles
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        ["ok"],
+        "bad names are skipped: {:?}",
+        loaded.diagnostics
+    );
+    let errors = loaded
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    assert_eq!(
+        errors, 4,
+        "three names and a relative folder: {:?}",
+        loaded.diagnostics
+    );
+    assert_eq!(
+        loaded
+            .config
+            .profile("ok")
+            .and_then(|p| p.working_directory.as_deref()),
+        None
+    );
+    for good in ["~", "~/src", "/tmp"] {
+        let ok = parse(&format!("[profile.p]\nworking-directory = \"{good}\"\n"));
+        assert!(ok.diagnostics.is_empty(), "{good}: {:?}", ok.diagnostics);
+    }
+}

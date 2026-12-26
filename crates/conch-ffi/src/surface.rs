@@ -136,6 +136,8 @@ struct Running {
 pub struct TerminalSurface {
     running: Result<Running, String>,
     stats: Arc<Stats>,
+    /// Why something other than what was asked for started (see [`start_notice`](Self::start_notice)).
+    notice: String,
 }
 
 impl std::fmt::Debug for TerminalSurface {
@@ -177,10 +179,7 @@ impl TerminalSurface {
         // long as the surface needs it, whatever its owner does afterwards.
         let layer = unsafe { Retained::retain(std::ptr::with_exposed_provenance_mut(layer_ptr)) };
         match layer {
-            Some(layer) => {
-                let command = crate::config::profile_command(profile);
-                Self::start_with_profile(layer, width_px, height_px, scale, command, profile)
-            }
+            Some(layer) => Self::start_profile(layer, width_px, height_px, scale, profile),
             None => Self::failed("no layer to draw into".to_owned()),
         }
     }
@@ -209,19 +208,58 @@ impl TerminalSurface {
     ) -> Self {
         let stats = Arc::new(Stats::default());
         let running = start(layer, width_px, height_px, scale, command, profile, &stats);
-        Self { running, stats }
+        Self {
+            running,
+            stats,
+            notice: String::new(),
+        }
     }
 
     fn failed(message: String) -> Self {
         Self {
             running: Err(message),
             stats: Arc::new(Stats::default()),
+            notice: String::new(),
         }
     }
 
     /// Why the terminal couldn't start, or `None` if it's running.
     pub fn start_error(&self) -> Option<String> {
         self.running.as_ref().err().cloned()
+    }
+
+    /// Starts what `profile` runs ("" for the top-level settings) drawing into `layer`. If the
+    /// profile's own program can't start, the login shell starts instead (with the profile's
+    /// other settings) and [`start_notice`](Self::start_notice) says why, so a broken profile
+    /// never leaves a window without a terminal. Call on the main thread.
+    pub fn start_profile(
+        layer: Retained<CAMetalLayer>,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+        profile: &str,
+    ) -> Self {
+        let command = crate::config::profile_command(profile);
+        let program = crate::config::profile_program(profile);
+        let first =
+            Self::start_with_profile(layer.clone(), width_px, height_px, scale, command, profile);
+        let Err(problem) = &first.running else {
+            return first;
+        };
+        if program.is_empty() {
+            return first; // the login shell itself didn't start: nothing to fall back to
+        }
+        let notice = format!("{problem}; the login shell is used instead");
+        let shell = conch_core::login_shell();
+        let mut fallback =
+            Self::start_with_profile(layer, width_px, height_px, scale, shell, profile);
+        fallback.notice = notice;
+        fallback
+    }
+
+    /// Why the login shell runs instead of the profile's program (it couldn't start), or "".
+    pub fn start_notice(&self) -> String {
+        self.notice.clone()
     }
 
     /// The view's new size in pixels and backing scale factor.
@@ -695,9 +733,11 @@ fn start(
     let factory_font = Arc::clone(&shared_font);
 
     let (sender, receiver) = render_channel();
+    // Named in the error if it can't start (a profile's program, or the shell).
+    let program = command.get_program().to_string_lossy().into_owned();
     let (session, give_back) =
         Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
-            .map_err(|err| format!("can't start the shell: {err}"))?;
+            .map_err(|err| format!("can't start {program}: {err}"))?;
     // The config's terminal settings (scrollback, default cursor, Option-as-Alt) from the start.
     // Fails only if the session has already stopped.
     let _ = session.configure(crate::config::terminal_settings(profile));

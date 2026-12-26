@@ -94,7 +94,10 @@ fn a_program_that_cannot_start_is_reported() {
         Command::new("/nonexistent/conch-test-shell"),
     );
     let error = surface.start_error().expect("an error");
-    assert!(error.starts_with("can't start the shell"), "{error}");
+    assert!(
+        error.starts_with("can't start /nonexistent/conch-test-shell"),
+        "the program is named: {error}"
+    );
 }
 
 #[test]

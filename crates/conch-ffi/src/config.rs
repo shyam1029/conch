@@ -212,6 +212,9 @@ fn report(
         messages.push(warning);
     }
     messages.extend(theme_warnings);
+    if applied {
+        messages.extend(profile_warnings(&loaded.config));
+    }
     ConfigReport {
         path: path.display().to_string(),
         messages: messages.join("\n"),
@@ -351,14 +354,109 @@ pub fn profile_font(profile: &str) -> (String, f64, f64) {
     (family, size, config.window_padding)
 }
 
-/// What a terminal started with `profile` runs: the profile's `command` (else the login shell),
-/// in its `working-directory` (`~` is the home folder; else the home folder), with its `env`.
+/// Problems with the profiles' settings that only show when they're used: a font that can't be
+/// used, a program that can't be found, a folder that isn't there.
+fn profile_warnings(config: &Config) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for profile in &config.profiles {
+        let whose = format!("[profile.{}]", profile.name.escape_debug());
+        if let Some(warning) = profile.font_family.as_deref().and_then(font_warning) {
+            warnings.push(warning.replacen("warning: ", &format!("warning: {whose} "), 1));
+        }
+        if let Some(program) = profile.command.as_ref().and_then(|words| words.first())
+            && resolve_program(program, profile_path(profile)).is_none()
+        {
+            warnings.push(format!(
+                "warning: {whose} `command`: can't find the program \"{}\" (use its full path, \
+                 such as /opt/homebrew/bin/fish); the login shell is used instead",
+                program.escape_debug()
+            ));
+        }
+        if let Some(folder) = profile.working_directory.as_deref()
+            && !expand_home(folder).is_some_and(|folder| folder.is_dir())
+        {
+            warnings.push(format!(
+                "warning: {whose} `working-directory`: there's no folder \"{}\"; the home \
+                 folder is used instead",
+                folder.escape_debug()
+            ));
+        }
+    }
+    warnings
+}
+
+/// The `PATH` a profile sets in its `env`, if it does.
+fn profile_path(profile: &conch_config::Profile) -> Option<&std::ffi::OsStr> {
+    profile
+        .env
+        .iter()
+        .find(|(name, _)| name == "PATH")
+        .map(|(_, value)| std::ffi::OsStr::new(value.as_str()))
+}
+
+/// Where `program` is: a path (`~` for home) if it's an executable file; a bare name looked up
+/// on `path` (else Conch's own `PATH`) and then in Homebrew's usual folders, since apps opened
+/// from the Finder get a minimal `PATH`.
+fn resolve_program(program: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if program.contains('/') {
+        // A full path or one from home; a relative one would depend on Conch's own folder.
+        if !(program.starts_with('/') || program.starts_with("~/")) {
+            return None;
+        }
+        return expand_home(program).filter(|candidate| is_executable(candidate));
+    }
+    let path = path
+        .map(std::ffi::OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join(program))
+        .find(|candidate| is_executable(candidate))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The profile's program and its arguments, the program found (see [`resolve_program`]);
+/// `None` without a command or if it can't be found.
+fn profile_words(profile: &conch_config::Profile) -> Option<Vec<String>> {
+    let (program, args) = profile.command.as_ref()?.split_first()?;
+    let found = resolve_program(program, profile_path(profile))?;
+    let mut words = vec![found.to_string_lossy().into_owned()];
+    words.extend(args.iter().cloned());
+    Some(words)
+}
+
+/// The name of the program a profile runs instead of the login shell (`ssh` for
+/// `command = ["ssh", "host"]`), or "" if it runs the login shell (no command, or one that
+/// can't be found).
+pub fn profile_program(profile: &str) -> String {
+    let config = current();
+    config
+        .profile(profile)
+        .and_then(profile_words)
+        .and_then(|words| {
+            Path::new(&words[0])
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// What a terminal started with `profile` runs: the profile's `command` (else the login shell,
+/// also when its program can't be found), in its `working-directory` (`~` is the home folder;
+/// else the home folder), with its `env`.
 pub fn profile_command(profile: &str) -> std::process::Command {
     let config = current();
     let chosen = config.profile(profile);
     let mut command = chosen
-        .and_then(|p| p.command.as_deref())
-        .and_then(|words| conch_core::program_with(words, std::env::vars_os()))
+        .and_then(profile_words)
+        .and_then(|words| conch_core::program_with(&words, std::env::vars_os()))
         .unwrap_or_else(conch_core::login_shell);
     if let Some(folder) = chosen
         .and_then(|p| p.working_directory.as_deref())

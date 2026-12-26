@@ -27,6 +27,13 @@ final class TerminalView: NSView {
     /// Polls since the foreground program was last asked for (it's asked about once a second).
     private var pollsSinceProgramCheck = 0
     private var foregroundProgram = ""
+    /// The program its profile runs instead of the login shell (`ssh`), or "" (set at start).
+    private var profileProgram = ""
+
+    /// Shells: a profile running one of these is idle at its prompt, like the login shell.
+    private static let shells: Set<String> = [
+        "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh",
+    ]
 
     /// The digit row's key codes (kVK_ANSI_1 to kVK_ANSI_9) and their digits.
     private static let digitRowKeys: [UInt16: Int] = [
@@ -149,6 +156,20 @@ final class TerminalView: NSView {
         // `TerminalSurface::from_layer_pointer`).
         let pointer = UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())
         let surface = TerminalSurface(pointer, size.width, size.height, size.scale, profile)
+        profileProgram = configProfileProgram(profile).toString()
+        let notice = surface.startNotice().toString()
+        if !notice.isEmpty {
+            // The profile's program couldn't start; the login shell runs instead. Say why, without
+            // closing anything.
+            log("Conch: \(notice)")
+            let alert = NSAlert()
+            alert.messageText = "The profile\u{2019}s program couldn\u{2019}t start"
+            alert.informativeText = notice
+            DispatchQueue.main.async { [weak window] in
+                guard let window else { return }
+                alert.beginSheetModal(for: window)
+            }
+        }
         if let error = surface.startError() {
             startFailed = true
             report(startError: error.toString(), in: window)
@@ -305,8 +326,8 @@ final class TerminalView: NSView {
             foregroundProgram = surface.foregroundProgram().toString()
         }
         let set = surface.title().toString()
-        let title =
-            !set.isEmpty ? set : !foregroundProgram.isEmpty ? foregroundProgram : Self.shellName
+        let fallback = profileProgram.isEmpty ? Self.shellName : profileProgram
+        let title = !set.isEmpty ? set : !foregroundProgram.isEmpty ? foregroundProgram : fallback
         if title != self.title {
             self.title = title
             onTitleChange?(title)
@@ -352,8 +373,15 @@ final class TerminalView: NSView {
     /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
     /// would interrupt it.
     func runningProgram() -> String? {
-        let program = surface?.foregroundProgram().toString() ?? ""
-        return program.isEmpty ? nil : program
+        guard let surface else { return nil }
+        let program = surface.foregroundProgram().toString()
+        if !program.isEmpty {
+            return program
+        }
+        // A profile's own program (such as `ssh host`) is what closing would end, unless it's a
+        // shell waiting at its prompt.
+        let profile = profileProgram
+        return profile.isEmpty || Self.shells.contains(profile) ? nil : profile
     }
 
     private func log(_ line: String) {

@@ -540,3 +540,53 @@ fn a_profiles_folder_can_start_from_home_and_the_default_profile_is_known() {
         Some(home.as_path())
     );
 }
+
+#[test]
+fn a_profile_whose_program_cant_be_found_warns_and_uses_the_login_shell() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let missing = dir.path().join("nope");
+    write(
+        &path,
+        &format!(
+            "[profile.gone]\ncommand = \"no-such-program-xyzzy\"\nfont-family = \"No Such Font Xyzzy\"\n\
+             working-directory = \"{}\"\n[profile.sh]\ncommand = [\"sh\", \"-c\", \"exit\"]\n",
+            missing.display()
+        ),
+    );
+    let report = config::load_at_launch_from(&path);
+    let messages = report.messages();
+    assert!(messages.contains("no-such-program-xyzzy"), "{messages}");
+    assert!(
+        messages.contains("[profile.gone]") && messages.contains("No Such Font Xyzzy"),
+        "{messages}"
+    );
+    assert!(
+        messages.contains(&missing.display().to_string()),
+        "{messages}"
+    );
+    let command = config::profile_command("gone");
+    assert!(
+        command.get_envs().any(|(k, _)| k == "TERM"),
+        "falls back to the login shell"
+    );
+    assert_ne!(command.get_program(), "no-such-program-xyzzy");
+    // A bare name is found on the PATH (here sh, in /bin), and named for the title.
+    let sh = config::profile_command("sh");
+    assert_eq!(sh.get_program(), "/bin/sh");
+    assert_eq!(config::profile_program("sh"), "sh");
+    assert_eq!(config::profile_program("gone"), "", "no usable command");
+    assert_eq!(config::profile_program(""), "");
+}
+
+#[test]
+fn a_relative_program_path_isnt_used() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "[profile.r]\ncommand = \"./run\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert!(report.messages().contains("./run"), "{}", report.messages());
+    assert_eq!(config::profile_program("r"), "");
+}

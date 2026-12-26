@@ -42,6 +42,11 @@ public func configProfileNames() -> RustString {
 public func configDefaultProfile() -> RustString {
     RustString(ptr: __swift_bridge__$config_default_profile())
 }
+public func configProfileProgram<GenericToRustStr: ToRustStr>(_ profile: GenericToRustStr) -> RustString {
+    return profile.toRustStr({ profileAsRustStr in
+        RustString(ptr: __swift_bridge__$config_profile_program(profileAsRustStr))
+    })
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -269,6 +274,10 @@ public class TerminalSurfaceRef {
     }
 }
 extension TerminalSurfaceRef {
+    public func startNotice() -> RustString {
+        RustString(ptr: __swift_bridge__$TerminalSurface$start_notice(ptr))
+    }
+
     public func startError() -> Optional<RustString> {
         { let val = __swift_bridge__$TerminalSurface$start_error(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
     }

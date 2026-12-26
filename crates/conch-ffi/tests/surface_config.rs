@@ -179,3 +179,35 @@ fn a_profile_runs_its_command_in_its_folder_with_its_environment() {
         surface.title()
     );
 }
+
+#[test]
+fn a_profile_program_that_fails_to_start_falls_back_to_the_shell_with_a_notice() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Executable, so it passes the check, but its interpreter doesn't exist.
+    let script = dir.path().join("broken");
+    std::fs::write(&script, "#!/nonexistent/interpreter\n").expect("script");
+    let mut permissions = std::fs::metadata(&script).expect("meta").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+    use_config(
+        &dir,
+        &format!("[profile.b]\ncommand = \"{}\"\n", script.display()),
+    );
+    let surface = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "b");
+    assert_eq!(
+        surface.start_error(),
+        None,
+        "the login shell started instead"
+    );
+    let notice = surface.start_notice();
+    assert!(
+        notice.contains("broken") && notice.contains("login shell"),
+        "{notice}"
+    );
+    let plain = TerminalSurface::start_profile(CAMetalLayer::new(), 800, 480, 2.0, "");
+    assert_eq!(plain.start_notice(), "");
+}

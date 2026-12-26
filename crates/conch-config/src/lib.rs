@@ -457,7 +457,6 @@ fn theme_pair_error() -> String {
     "expected a theme name, or \"light:<name>,dark:<name>\"".to_owned()
 }
 
-/// What a value is, for messages.
 /// Reads the `[profile.<name>]` sections into `profiles`, reporting problems in `diagnostics`.
 /// A profile with problems keeps the settings that were fine.
 fn parse_profiles(
@@ -489,6 +488,19 @@ fn parse_profiles(
             .get_key_value(name)
             .and_then(|(key, _)| key.span())
             .map_or(key_start, |span| span.start);
+        let bad_name = name.is_empty() || name.chars().any(char::is_control) || name.trim() != name;
+        if bad_name {
+            report(
+                section_start,
+                Severity::Error,
+                format!(
+                    "profile name \"{}\" can't be used: names need some text, without control \
+                     characters or spaces at either end (ignored)",
+                    name.escape_debug()
+                ),
+            );
+            continue;
+        }
         let Some(options) = section.as_table_like() else {
             report(
                 section_start,
@@ -537,7 +549,12 @@ fn set_profile_option(profile: &mut Profile, key: &str, item: &Item) -> Result<b
         "theme" => profile.theme = Some(theme(text(item, "a theme name")?)?),
         "command" => profile.command = Some(command(item)?),
         "working-directory" => {
-            profile.working_directory = Some(text(item, "a folder")?.to_owned());
+            let folder = text(item, "a folder")?;
+            let home_relative = folder == "~" || folder.starts_with("~/");
+            if !(folder.starts_with('/') || home_relative) {
+                return Err("expected a full path like \"/Users/me/src\" or \"~/src\"".to_owned());
+            }
+            profile.working_directory = Some(folder.to_owned());
         }
         "env" => profile.env = env(item)?,
         _ => return Ok(false),
@@ -593,6 +610,7 @@ fn env(item: &Item) -> Result<Vec<(String, String)>, String> {
         .collect()
 }
 
+/// What a value is, for messages.
 fn describe(item: &Item) -> String {
     match item {
         // Debug formatting quotes strings and escapes line breaks, and shows `10.0` as such.
