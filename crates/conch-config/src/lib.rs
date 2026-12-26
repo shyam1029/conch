@@ -62,6 +62,8 @@ pub struct Config {
     /// `font-ligatures`: draw the font's ligatures (such as `->` as an arrow) in coding fonts
     /// that have them.
     pub font_ligatures: bool,
+    /// `restore-windows`: reopen the windows, tabs and splits (in their folders) at launch.
+    pub restore_windows: bool,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -112,6 +114,7 @@ impl Default for Config {
             confirm_paste: true,
             unfocused_split_opacity: 0.85,
             font_ligatures: true,
+            restore_windows: true,
             default_profile: None,
             profiles: Vec::new(),
         }
@@ -212,7 +215,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 15] = [
+    pub const KEYS: [&str; 16] = [
         "font-family",
         "font-size",
         "theme",
@@ -228,6 +231,7 @@ impl Config {
         "unfocused-split-opacity",
         "font-ligatures",
         "default-profile",
+        "restore-windows",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -362,6 +366,7 @@ impl Config {
             "confirm-paste" => self.confirm_paste = boolean(item)?,
             "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
             "font-ligatures" => self.font_ligatures = boolean(item)?,
+            "restore-windows" => self.restore_windows = boolean(item)?,
             "default-profile" => {
                 self.default_profile = match item.as_str() {
                     Some("") => None,

@@ -85,6 +85,8 @@ mod ffi {
         fn config_default_profile() -> String;
         #[swift_bridge(swift_name = "configProfileProgram")]
         fn config_profile_program(profile: &str) -> String;
+        #[swift_bridge(swift_name = "configRestoreWindows")]
+        fn config_restore_windows() -> bool;
     }
 
     extern "Rust" {
@@ -97,10 +99,13 @@ mod ffi {
             height_px: u32,
             scale: f64,
             profile: String,
+            folder: String,
         ) -> TerminalSurface;
 
         #[swift_bridge(swift_name = "startNotice")]
         fn start_notice(&self) -> String;
+        #[swift_bridge(swift_name = "workingDirectory")]
+        fn working_directory(&self) -> String;
         #[swift_bridge(swift_name = "startError")]
         fn start_error(&self) -> Option<String>;
         fn resize(&self, width_px: u32, height_px: u32, scale: f64);
@@ -182,17 +187,27 @@ pub use ffi::{CursorRect, WindowSize};
 pub use surface::TerminalSurface;
 
 impl TerminalSurface {
-    /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale, profile)`
-    /// (`profile` "" for the top-level settings). See [`TerminalSurface::from_layer_pointer`].
+    /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale, profile,
+    /// folder)` (`profile` "" for the top-level settings; `folder` "" for the profile's). See
+    /// [`TerminalSurface::from_layer_pointer`].
     #[allow(
         clippy::needless_pass_by_value,
         reason = "swift-bridge passes strings from Swift by value"
     )]
-    fn new(layer_ptr: usize, width_px: u32, height_px: u32, scale: f64, profile: String) -> Self {
+    fn new(
+        layer_ptr: usize,
+        width_px: u32,
+        height_px: u32,
+        scale: f64,
+        profile: String,
+        folder: String,
+    ) -> Self {
         // SAFETY: only the generated Swift binding calls this, from `TerminalView` on the main
         // thread, with `UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())`: the
         // address of the view's own live `CAMetalLayer` (the contract of `from_layer_pointer`).
-        unsafe { Self::from_layer_pointer(layer_ptr, width_px, height_px, scale, &profile) }
+        unsafe {
+            Self::from_layer_pointer(layer_ptr, width_px, height_px, scale, &profile, &folder)
+        }
     }
 }
 
@@ -269,6 +284,11 @@ fn config_default_profile() -> String {
 /// or "".
 fn config_profile_program(profile: &str) -> String {
     config::profile_program(profile)
+}
+
+/// Swift: `configRestoreWindows()`: whether to reopen the windows at launch.
+fn config_restore_windows() -> bool {
+    config::current().restore_windows
 }
 
 /// Swift: `configConfirmPaste()`.

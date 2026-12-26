@@ -233,6 +233,8 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
+    /// The working folder the shell last reported, kept current by the IO thread.
+    pwd: Arc<Mutex<Option<String>>>,
     /// The find bar's state, kept current by the IO thread.
     search: Arc<Mutex<SearchState>>,
     /// Tells which program is in the foreground, without the IO thread (dropped before the
@@ -290,6 +292,7 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
+        let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
         let foreground = Some(pty.foreground_probe()?);
 
@@ -305,6 +308,7 @@ impl Session {
             let shared = Shared {
                 selected: Arc::clone(&selected),
                 title: Arc::clone(&title),
+                pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
             };
             move || {
@@ -326,6 +330,7 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             title,
+            pwd,
             search,
             foreground,
         })
@@ -506,6 +511,26 @@ impl Session {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The folder the terminal is in: the one its shell last reported (OSC 7 and friends) if
+    /// it's on this machine and exists, else the shell's own current folder. `None` once the
+    /// shell has exited (and it reported none).
+    pub fn working_directory(&self) -> Option<std::path::PathBuf> {
+        let report = self
+            .pwd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let host = conch_pty::host_name().unwrap_or_default();
+        report
+            .and_then(|report| crate::folder::folder_from_report(&report, &host))
+            .filter(|folder| folder.is_dir())
+            .or_else(|| {
+                self.foreground
+                    .as_ref()
+                    .and_then(ForegroundProbe::shell_folder)
+            })
     }
 
     /// The program in the foreground if it isn't the shell (see [`ForegroundProbe::program`]):
@@ -1021,6 +1046,7 @@ fn apply_scroll(
 struct Shared {
     selected: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
+    pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
 }
 
@@ -1084,6 +1110,12 @@ fn io_loop(
             *shared_title = title;
         }
         drop(shared_title);
+        let pwd = terminal.pwd();
+        let mut shared_pwd = shared.pwd.lock().unwrap_or_else(PoisonError::into_inner);
+        if *shared_pwd != pwd {
+            *shared_pwd = pwd;
+        }
+        drop(shared_pwd);
         if let Some(finder) = finder.as_mut() {
             finder.work(&mut terminal);
             publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
@@ -2408,6 +2440,40 @@ mod key_tests {
         wait_for_screen(&session, "DONE");
         let bar = session.scrollbar().expect("scrollbar");
         assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
+    }
+
+    #[test]
+    fn the_working_folder_is_the_reported_one_else_the_shells() {
+        let reported = Session::spawn(
+            sh("cd /usr/bin; printf '\\033]7;file://localhost/usr/lib\\007READY'; sleep 30"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&reported, "READY");
+        assert_eq!(
+            reported.working_directory(),
+            Some("/usr/lib".into()),
+            "OSC 7 first"
+        );
+        let missing = Session::spawn(
+            sh("cd /usr/bin; printf '\\033]7;file://localhost/nonexistent/xyz\\007READY'; sleep 30"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&missing, "READY");
+        assert_eq!(
+            missing.working_directory(),
+            Some("/usr/bin".into()),
+            "not a folder"
+        );
+        let unreported =
+            Session::spawn(sh("cd /usr/bin; printf READY; sleep 30"), SIZE).expect("spawn");
+        wait_for_screen(&unreported, "READY");
+        assert_eq!(
+            unreported.working_directory(),
+            Some("/usr/bin".into()),
+            "the shell's"
+        );
     }
 
     #[test]

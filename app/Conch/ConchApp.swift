@@ -160,7 +160,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             secureInput.appDidBecomeActive()
         }
         AppConfig.shared.start()
-        TerminalWindows.shared.newWindow()
+        // The windows from last time (restore-windows), else a new one.
+        let restored = WindowRestore.shared.load().map { TerminalWindows.shared.restore($0) } ?? false
+        if !restored {
+            TerminalWindows.shared.newWindow()
+        }
+        WindowRestore.shared.start()
     }
 
     /// Clicking the Dock icon with no window open opens one (otherwise AppKit brings back a
@@ -200,6 +205,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // While the shells still run: their folders are read now.
+        WindowRestore.shared.save()
         secureInput.shutdown()
         TerminalViews.shared.stopAll()
     }

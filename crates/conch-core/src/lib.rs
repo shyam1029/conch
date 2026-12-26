@@ -22,6 +22,7 @@
 
 mod error;
 mod finder;
+mod folder;
 mod scroll;
 mod session;
 mod shell;

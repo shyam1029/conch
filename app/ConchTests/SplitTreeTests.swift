@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import Testing
 
 // SplitTree.swift is compiled into this test bundle (no host app needed).
@@ -83,5 +84,23 @@ struct SplitTreeTests {
         let moved = tree.settingRatio(0.75, at: [.second])
         #expect(moved.frames(in: area)[2] == CGRect(x: 400, y: 0, width: 400, height: 450))
         #expect(tree.settingRatio(0.25, at: [.first]) == tree, "a path to a pane changes nothing")
+    }
+
+    @Test func leavesCanBeMappedKeepingTheLayout() {
+        let tree = SplitTree.leaf(1)
+            .splitting(1, axis: .horizontal, adding: 2)
+            .settingRatio(0.3, at: [])
+        let mapped = tree.mapLeaves { "pane \($0)" }
+        #expect(mapped == SplitTree.split(
+            axis: .horizontal, ratio: 0.3, first: .leaf("pane 1"), second: .leaf("pane 2")))
+        #expect(tree.depth == 1 && SplitTree.leaf(1).depth == 0)
+    }
+
+    @Test func aLayoutSurvivesBeingSavedAndRead() throws {
+        let tree = SplitTree.leaf("a")
+            .splitting("a", axis: .horizontal, adding: "b")
+            .splitting("b", axis: .vertical, adding: "c")
+        let data = try JSONEncoder().encode(tree)
+        #expect(try JSONDecoder().decode(SplitTree<String>.self, from: data) == tree)
     }
 }

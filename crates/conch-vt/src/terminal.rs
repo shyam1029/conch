@@ -42,6 +42,16 @@ pub enum ScrollTo {
 /// The longest title [`Terminal::title`] returns, in bytes (a title is one line in a tab).
 pub const MAX_TITLE_BYTES: usize = 1024;
 
+/// The longest working-folder report kept (a percent-encoded `file://` URL of a long path).
+const MAX_PWD_BYTES: usize = 4096;
+
+/// The strings [`Terminal::string_data`] reads.
+#[derive(Debug, Clone, Copy)]
+enum StringData {
+    Title,
+    Pwd,
+}
+
 /// The foreground a new terminal uses (white).
 pub const DEFAULT_FOREGROUND: Rgb = Rgb {
     r: 255,
@@ -395,26 +405,7 @@ impl Terminal {
     /// The title a program set (OSC 0 or 2), or `None` if none has been set. Invalid UTF-8 is
     /// replaced, and at most [`MAX_TITLE_BYTES`] are kept.
     pub fn title(&self) -> Option<String> {
-        let mut title = sys::GhosttyString {
-            ptr: std::ptr::null(),
-            len: 0,
-        };
-        // SAFETY: TITLE's output type is `GhosttyString *` (terminal.h); `title` is a live value
-        // of that type for the call. `self.raw` is a live handle, and `Terminal` isn't `Sync`, so
-        // nothing else calls into it during `&self`.
-        let code = unsafe {
-            sys::ghostty_terminal_get(
-                self.raw.as_ptr(),
-                sys::GHOSTTY_TERMINAL_DATA_TITLE,
-                (&raw mut title).cast(),
-            )
-        };
-        if Error::check(code).is_err() || title.ptr.is_null() || title.len == 0 {
-            return None;
-        }
-        // SAFETY: the library returned `len` readable bytes at `ptr`, borrowed until the next
-        // mutating call on the terminal; they're copied out here, within `&self`.
-        let bytes = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
+        let bytes = self.string_data(StringData::Title)?;
         let mut title =
             String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TITLE_BYTES)]).into_owned();
         // Shortened at a character boundary: the cut above can land mid-character, and
@@ -425,6 +416,43 @@ impl Terminal {
         }
         title.truncate(end);
         Some(title)
+    }
+
+    /// The working folder the shell last reported (OSC 7, OSC 9;9 or OSC 1337 `CurrentDir`), as
+    /// it sent it: usually a `file://host/path` URL, sometimes a bare path. `None` if none (or
+    /// it was cleared, or isn't UTF-8, or is implausibly long).
+    pub fn pwd(&self) -> Option<String> {
+        let bytes = self.string_data(StringData::Pwd)?;
+        if bytes.len() > MAX_PWD_BYTES {
+            return None;
+        }
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    /// A string the terminal keeps, `None` if it's empty. The bytes are the library's, valid
+    /// until the next change to the terminal, which needs `&mut self`: they can't outlive
+    /// `&self`.
+    fn string_data(&self, which: StringData) -> Option<&[u8]> {
+        let data = match which {
+            StringData::Title => sys::GHOSTTY_TERMINAL_DATA_TITLE,
+            StringData::Pwd => sys::GHOSTTY_TERMINAL_DATA_PWD,
+        };
+        let mut value = sys::GhosttyString {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        // SAFETY: TITLE's and PWD's output type is `GhosttyString *` (terminal.h); `value` is a
+        // live value of that type for the call. `self.raw` is a live handle, and `Terminal` isn't
+        // `Sync`, so nothing else calls into it during `&self`.
+        let code =
+            unsafe { sys::ghostty_terminal_get(self.raw.as_ptr(), data, (&raw mut value).cast()) };
+        if Error::check(code).is_err() || value.ptr.is_null() || value.len == 0 {
+            return None;
+        }
+        // SAFETY: the library returned `len` readable bytes at `ptr`, borrowed until the next
+        // mutating call on the terminal; every such call takes `&mut self`, so the returned
+        // slice (tied to `&self`) can't outlive them.
+        Some(unsafe { std::slice::from_raw_parts(value.ptr, value.len) })
     }
 
     /// Opens a search of this terminal (see [`crate::SearchMut`]); nothing if one is open.
@@ -1120,6 +1148,16 @@ mod tests {
         for n in 0..count {
             terminal.write(format!("line {n}\r\n").as_bytes());
         }
+    }
+
+    #[test]
+    fn programs_report_their_working_folder() {
+        let mut terminal = Terminal::new(20, 3).expect("terminal");
+        assert_eq!(terminal.pwd(), None);
+        terminal.write(b"\x1b]7;file://host/Users/me/src\x07");
+        assert_eq!(terminal.pwd().as_deref(), Some("file://host/Users/me/src"));
+        terminal.write(b"\x1b]7;\x07");
+        assert_eq!(terminal.pwd(), None, "cleared");
     }
 
     #[test]

@@ -269,6 +269,12 @@ pub struct ForegroundProbe {
 }
 
 impl ForegroundProbe {
+    /// The shell's current folder: where it was started or last changed to (`cd`). `None` once
+    /// it has exited.
+    pub fn shell_folder(&self) -> Option<std::path::PathBuf> {
+        process_folder(self.shell)
+    }
+
     /// The program in the foreground when it isn't the shell itself, such as `vim`, `ssh`,
     /// `sudo` or `cat file | less`: closing the terminal would interrupt it. Its name is the
     /// process group leader's, or the newest member's if the leader has exited (as in a pipeline
@@ -361,6 +367,55 @@ fn short_name(pid: i32) -> Option<String> {
 }
 
 const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == 64);
+
+/// A process's current folder, if it exists and can be asked about (it's ours).
+fn process_folder(pid: i32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `info` is a writable `proc_vnodepathinfo` of `size` bytes; proc_pidinfo writes at
+    // most that and returns the bytes written.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    // SAFETY: all-zero bytes are a valid value of this plain C struct, and proc_pidinfo filled
+    // it in completely (it wrote `size` bytes).
+    let info = unsafe { info.assume_init() };
+    // The path is a NUL-terminated C string in a fixed buffer (MAXPATHLEN bytes).
+    let bytes: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .iter()
+        .flatten()
+        .map(|&c| c.cast_unsigned())
+        .take_while(|&b| b != 0)
+        .collect();
+    let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+    path.is_absolute().then_some(path)
+}
+
+/// This machine's host name (as `hostname` shows it), if it has one.
+pub fn host_name() -> Option<String> {
+    let mut buffer = [0_u8; 256];
+    // SAFETY: `buffer` is writable for its length; gethostname writes at most that many bytes.
+    let code = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+    if code != 0 {
+        return None;
+    }
+    // Not NUL-terminated if it was cut short: then the whole buffer is the (shortened) name.
+    let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+    let name = String::from_utf8_lossy(&buffer[..end]).into_owned();
+    (!name.is_empty()).then_some(name)
+}
 
 #[cfg(test)]
 mod tests {
@@ -512,6 +567,24 @@ mod tests {
             program = probe.program();
         }
         program
+    }
+
+    #[test]
+    fn the_shells_folder_is_known() {
+        let pty = Pty::spawn(sh("cd /usr/bin && printf READY && sleep 30"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        let probe = pty.foreground_probe().expect("probe");
+        assert_eq!(
+            probe.shell_folder(),
+            Some(std::path::PathBuf::from("/usr/bin"))
+        );
+    }
+
+    #[test]
+    fn the_host_name_is_known() {
+        let name = host_name().expect("a host name");
+        assert!(!name.is_empty() && !name.contains('\0'), "{name:?}");
     }
 
     #[test]
