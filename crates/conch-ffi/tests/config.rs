@@ -211,3 +211,99 @@ fn a_rejected_file_doesnt_warn_about_its_font() {
         report.messages()
     );
 }
+
+#[test]
+fn a_bundled_theme_colours_the_terminal_and_the_selection() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"Rose Pine\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert_eq!(report.messages(), "", "a known theme");
+    let settings = config::terminal_settings();
+    assert_eq!(
+        settings.colors.background,
+        Some(conch_vt::Rgb {
+            r: 0x19,
+            g: 0x17,
+            b: 0x24
+        })
+    );
+    assert_eq!(
+        settings.colors.palette[1],
+        Some(conch_vt::Rgb {
+            r: 0xeb,
+            g: 0x6f,
+            b: 0x92
+        })
+    );
+    let overrides = config::theme_overrides();
+    assert_eq!(
+        overrides.selection_background,
+        Some(conch_vt::Rgb {
+            r: 0x40,
+            g: 0x3d,
+            b: 0x52
+        })
+    );
+}
+
+#[test]
+fn a_theme_pair_follows_the_appearance() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"light:Rose Pine Dawn,dark:Rose Pine\"\n");
+    config::set_dark_appearance(false);
+    config::load_at_launch_from(&path);
+    let light = config::terminal_settings().colors.background;
+    config::set_dark_appearance(true);
+    let dark = config::terminal_settings().colors.background;
+    assert_eq!(
+        dark,
+        Some(conch_vt::Rgb {
+            r: 0x19,
+            g: 0x17,
+            b: 0x24
+        })
+    );
+    assert_ne!(light, dark);
+}
+
+#[test]
+fn an_unknown_theme_warns_and_keeps_the_default_colours() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"No Such Theme\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert!(!report.has_errors() && report.applied());
+    assert!(
+        report.messages().contains("No Such Theme"),
+        "{}",
+        report.messages()
+    );
+    assert_eq!(
+        config::terminal_settings().colors,
+        conch_vt::TerminalColors::default()
+    );
+}
+
+#[test]
+fn a_theme_file_next_to_the_config_is_found() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(
+        &dir.path().join("themes").join("Mine"),
+        "background = #010203\n",
+    );
+    write(&path, "theme = \"Mine\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert_eq!(report.messages(), "");
+    assert_eq!(
+        config::terminal_settings().colors.background,
+        Some(conch_vt::Rgb { r: 1, g: 2, b: 3 })
+    );
+}

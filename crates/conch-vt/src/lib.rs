@@ -25,7 +25,10 @@ pub use render::{
     Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
-pub use terminal::{CursorPosition, GridSize, SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal};
+pub use terminal::{
+    CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, SCROLLBACK_MAX_BYTES,
+    ScrollTo, Scrollbar, Terminal, TerminalColors,
+};
 
 /// The libghostty-vt version Conch is built against.
 pub use conch_vt_sys::LIBGHOSTTY_VT_VERSION;

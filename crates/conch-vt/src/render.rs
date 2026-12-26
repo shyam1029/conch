@@ -1163,6 +1163,39 @@ mod tests {
     }
 
     #[test]
+    fn theme_colours_apply_and_reset() {
+        let mut terminal = Terminal::new(20, 3).expect("terminal");
+        let state = terminal.take_render_state().expect("first render state");
+        let state = state.update(&mut terminal).expect("update");
+        let built_in = state.colors();
+
+        let mut palette = [None; 256];
+        palette[1] = Some(Rgb { r: 200, g: 0, b: 0 });
+        let colors = crate::TerminalColors {
+            background: Some(Rgb { r: 1, g: 2, b: 3 }),
+            foreground: Some(Rgb { r: 4, g: 5, b: 6 }),
+            cursor: Some(Rgb { r: 7, g: 8, b: 9 }),
+            palette,
+        };
+        terminal.set_colors(&colors);
+        terminal.write(b"\x1b[31mA\x1b[0m\x1b[32mB");
+        let mut state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.colors().background, Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(state.colors().foreground, Rgb { r: 4, g: 5, b: 6 });
+        assert_eq!(state.colors().cursor, Some(Rgb { r: 7, g: 8, b: 9 }));
+        let cells = dump(&mut state);
+        assert!(
+            cells.contains("fg=#c80000"),
+            "palette 1 from the theme: {cells}"
+        );
+
+        // Back to libghostty's own colours.
+        terminal.set_colors(&crate::TerminalColors::default());
+        let state = state.update(&mut terminal).expect("update");
+        assert_eq!(state.colors(), built_in);
+    }
+
+    #[test]
     fn osc_11_changes_the_default_background() {
         let (_t, state) = updated(20, 3, b"\x1b]11;rgb:12/34/56\x1b\\");
         assert_eq!(

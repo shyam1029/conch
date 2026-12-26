@@ -64,6 +64,8 @@ mod ffi {
         fn config_confirm_paste() -> bool;
         #[swift_bridge(swift_name = "configCreateIfMissing")]
         fn config_create_if_missing() -> bool;
+        #[swift_bridge(swift_name = "configSetDarkAppearance")]
+        fn config_set_dark_appearance(dark: bool);
     }
 
     extern "Rust" {
@@ -183,6 +185,11 @@ fn config_path() -> String {
 /// Swift: `configCopyOnSelect()`.
 fn config_copy_on_select() -> bool {
     config::copy_on_select()
+}
+
+/// Swift: `configSetDarkAppearance(_:)`: which half of a `light:…,dark:…` theme applies.
+fn config_set_dark_appearance(dark: bool) {
+    config::set_dark_appearance(dark);
 }
 
 /// Swift: `configConfirmPaste()`.

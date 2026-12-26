@@ -22,6 +22,9 @@ public func configConfirmPaste() -> Bool {
 public func configCreateIfMissing() -> Bool {
     __swift_bridge__$config_create_if_missing()
 }
+public func configSetDarkAppearance(_ dark: Bool) {
+    __swift_bridge__$config_set_dark_appearance(dark)
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double

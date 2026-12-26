@@ -2,13 +2,19 @@
 //! (when they start and when told to apply it) and by the Swift view.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use conch_config::{Config, Loaded, load, load_or_create};
+use conch_config::theme::{Color, ThemeColors, find_theme};
+use conch_config::{Config, Loaded, Theme, load, load_or_create};
 use conch_core::TerminalSettings;
 
 /// The config in effect; `None` until the first load (the defaults apply then).
 static CURRENT: Mutex<Option<Config>> = Mutex::new(None);
+/// Where user theme files are (`themes/` next to the config file), once a config was loaded.
+static THEMES_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Whether the system appearance is dark (picks the half of a `light:…,dark:…` theme pair).
+static DARK: AtomicBool = AtomicBool::new(false);
 
 /// What a load or reload did, for the app to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +78,7 @@ pub fn default_path() -> Option<PathBuf> {
 /// At launch: reads the file (writing the commented defaults if there's none) and applies it.
 /// Options with invalid values keep their defaults; the rest apply.
 pub fn load_at_launch_from(path: &Path) -> ConfigReport {
+    remember_themes_dir(path);
     match load_or_create(path) {
         Ok(loaded) => {
             let report = report(path, &loaded, true);
@@ -88,6 +95,7 @@ pub fn load_at_launch_from(path: &Path) -> ConfigReport {
 /// After the file changed: applies it only if it has no errors (warnings are fine); otherwise,
 /// or if the file is missing or unreadable, the previous settings stay. Never creates the file.
 pub fn reload_from(path: &Path) -> ConfigReport {
+    remember_themes_dir(path);
     // Read once, so the emptiness check and the settings come from the same version of the file.
     let Ok(text) = std::fs::read_to_string(path) else {
         // `load` fails the same way and words the error (naming the file, broken links).
@@ -136,6 +144,9 @@ fn report(path: &Path, loaded: &Loaded, applied: bool) -> ConfigReport {
     if applied && let Some(warning) = font_warning(&loaded.config.font_family) {
         messages.push(warning);
     }
+    if applied && let Err(problem) = theme_colors(&loaded.config) {
+        messages.push(format!("warning: {problem}; using the default colours"));
+    }
     ConfigReport {
         path: path.display().to_string(),
         messages: messages.join("\n"),
@@ -165,6 +176,62 @@ fn font_warning(family: &str) -> Option<String> {
         })
 }
 
+fn remember_themes_dir(path: &Path) {
+    let dir = path.parent().map(|folder| folder.join("themes"));
+    *THEMES_DIR.lock().unwrap_or_else(PoisonError::into_inner) = dir;
+}
+
+/// Tells which system appearance is in effect, for `light:…,dark:…` theme pairs.
+pub fn set_dark_appearance(dark: bool) {
+    DARK.store(dark, Ordering::Relaxed);
+}
+
+/// The colours of `config`'s theme (the half for the current appearance, for a pair).
+///
+/// # Errors
+///
+/// If the theme can't be found or read (see `conch_config::theme::find_theme`).
+fn theme_colors(config: &Config) -> Result<ThemeColors, String> {
+    let name = match &config.theme {
+        Theme::Single(name) => name,
+        Theme::Pair { light, dark } => {
+            if DARK.load(Ordering::Relaxed) {
+                dark
+            } else {
+                light
+            }
+        }
+    };
+    let dir = THEMES_DIR
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    find_theme(name, dir.as_deref())
+}
+
+/// The current theme's colours, or none (the defaults) if it can't be used.
+fn current_theme() -> ThemeColors {
+    theme_colors(&current()).unwrap_or_default()
+}
+
+fn rgb(color: Color) -> conch_vt::Rgb {
+    conch_vt::Rgb {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+    }
+}
+
+/// The theme's colours the renderer applies (selection, text under the cursor).
+pub fn theme_overrides() -> conch_render::ThemeOverrides {
+    let theme = current_theme();
+    conch_render::ThemeOverrides {
+        selection_background: theme.selection_background.map(rgb),
+        selection_foreground: theme.selection_foreground.map(rgb),
+        cursor_text: theme.cursor_text.map(rgb),
+    }
+}
+
 /// `copy-on-select`.
 pub fn copy_on_select() -> bool {
     current().copy_on_select
@@ -178,6 +245,17 @@ pub fn confirm_paste() -> bool {
 /// The settings a terminal applies itself (see `conch_core::Session::configure`).
 pub fn terminal_settings() -> TerminalSettings {
     let config = current();
+    let theme = current_theme();
+    let mut palette = [None; 256];
+    for (slot, color) in palette.iter_mut().zip(theme.palette) {
+        *slot = color.map(rgb);
+    }
+    let colors = conch_vt::TerminalColors {
+        foreground: theme.foreground.map(rgb),
+        background: theme.background.map(rgb),
+        cursor: theme.cursor.map(rgb),
+        palette,
+    };
     TerminalSettings {
         scrollback_lines: config.scrollback_lines,
         cursor_style: match config.cursor_style {
@@ -192,5 +270,6 @@ pub fn terminal_settings() -> TerminalSettings {
             conch_config::OptionAsAlt::Right => conch_vt::OptionAsAlt::Right,
             conch_config::OptionAsAlt::Both => conch_vt::OptionAsAlt::Both,
         },
+        colors,
     }
 }

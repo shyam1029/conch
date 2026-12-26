@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{Document, Item, Value};
 
+pub mod theme;
+
 /// The file written on first launch: every option with its default, commented out.
 pub const DEFAULT_FILE: &str = include_str!("default-config.toml");
 
