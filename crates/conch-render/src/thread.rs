@@ -126,6 +126,8 @@ pub enum RenderMsg {
     },
     /// The theme's selection and cursor-text colours (see [`crate::ThemeOverrides`]).
     Theme(crate::ThemeOverrides),
+    /// The search matches on screen to highlight (empty: none).
+    Highlights(Vec<conch_vt::SearchMatch>),
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
     Flush(Sender<u64>),
@@ -141,6 +143,16 @@ impl RenderSender {
     /// Sends `msg`. `false` if the render thread has stopped (the message is dropped).
     pub fn send(&self, msg: RenderMsg) -> bool {
         self.0.send(msg).is_ok()
+    }
+
+    /// A function that sends search highlights to the render thread (for the session, which
+    /// knows the matches), through the same channel as frames so they stay in order.
+    pub fn highlight_sink(&self) -> impl FnMut(Vec<conch_vt::SearchMatch>) + Send + 'static {
+        let sender = self.clone();
+        move |matches| {
+            // A stopped thread has nothing left to highlight.
+            sender.send(RenderMsg::Highlights(matches));
+        }
     }
 
     /// A frame sink for `conch_core::Session::spawn_with_renderer`: forwards each terminal
@@ -293,6 +305,8 @@ struct Loop<P, S> {
     preedit: Option<String>,
     /// The theme's renderer colours, kept for a builder made later.
     theme: crate::ThemeOverrides,
+    /// The search matches to highlight, kept for a builder made later.
+    highlights: Vec<conch_vt::SearchMatch>,
     blink: BlinkTimer,
     /// Something changed since the last frame.
     dirty: bool,
@@ -321,6 +335,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             focused: true,
             preedit: None,
             theme: crate::ThemeOverrides::default(),
+            highlights: Vec::new(),
             blink,
             dirty: false,
             retry_at: None,
@@ -429,6 +444,13 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 }
                 self.dirty = true;
             }
+            RenderMsg::Highlights(matches) => {
+                if let Some(builder) = &mut self.builder {
+                    builder.set_search_matches(matches.clone());
+                }
+                self.highlights = matches;
+                self.dirty = true;
+            }
             RenderMsg::Flush(done) => flushes.push(done),
             RenderMsg::Shutdown => return false,
         }
@@ -447,6 +469,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 let mut builder = FrameBuilder::new(cell);
                 builder.set_preedit(self.preedit.clone());
                 builder.set_theme(self.theme);
+                builder.set_search_matches(self.highlights.clone());
                 self.builder = Some(builder);
             }
             self.scale = Some(scale);
