@@ -104,6 +104,58 @@ pub struct FrameBuilder {
     preedit: String,
     /// The theme's colours the renderer applies itself.
     theme: ThemeOverrides,
+    /// Search matches on screen (from the find bar).
+    search: Vec<conch_vt::SearchMatch>,
+}
+
+/// Behind a search match.
+pub const SEARCH_MATCH: Rgb = Rgb {
+    r: 0xf0,
+    g: 0xc6,
+    b: 0x74,
+};
+/// Behind the selected search match (the one moved to with next / previous).
+pub const SEARCH_SELECTED: Rgb = Rgb {
+    r: 0xff,
+    g: 0x9f,
+    b: 0x43,
+};
+/// Text in a search match.
+pub const SEARCH_TEXT: Rgb = Rgb {
+    r: 0x1d,
+    g: 0x1f,
+    b: 0x21,
+};
+
+/// Per row, the column ranges (inclusive) of search matches and whether each is the selected
+/// match.
+type SearchRows = Vec<Vec<(u16, u16, bool)>>;
+
+fn search_rows(matches: &[conch_vt::SearchMatch], cols: u16, rows: u16) -> SearchRows {
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let mut by_row: SearchRows = vec![Vec::new(); usize::from(rows)];
+    let last_col = cols.saturating_sub(1);
+    for m in matches {
+        let (start, end) = (m.start, m.end);
+        for y in start.1..=end.1.min(rows.saturating_sub(1)) {
+            let x0 = if y == start.1 { start.0 } else { 0 };
+            let x1 = if y == end.1 { end.0 } else { last_col };
+            if let Some(row) = by_row.get_mut(usize::from(y)) {
+                row.push((x0.min(last_col), x1.min(last_col), m.selected));
+            }
+        }
+    }
+    by_row
+}
+
+/// Whether cell (`x`, `y`) is in a search match, and if so whether that's the selected one.
+fn search_at(rows: &SearchRows, x: u16, y: u16) -> Option<bool> {
+    rows.get(usize::from(y))?
+        .iter()
+        .find(|&&(x0, x1, _)| (x0..=x1).contains(&x))
+        .map(|&(_, _, selected)| selected)
 }
 
 /// A theme's colours that the renderer applies (the terminal's own colours come from the render
@@ -136,7 +188,13 @@ impl FrameBuilder {
             frame: Frame::default(),
             preedit: String::new(),
             theme: ThemeOverrides::default(),
+            search: Vec::new(),
         }
+    }
+
+    /// Sets the search matches to highlight (empty: none).
+    pub fn set_search_matches(&mut self, matches: Vec<conch_vt::SearchMatch>) {
+        self.search = matches;
     }
 
     /// Sets the theme's selection and cursor-text colours.
@@ -203,6 +261,7 @@ impl FrameBuilder {
             [ox + f32::from(x) * cw, oy + f32::from(y) * ch, width, ch]
         });
 
+        let search = search_rows(&self.search, size.cols, size.rows);
         push_backgrounds(
             &mut frame.rects,
             grid,
@@ -211,6 +270,7 @@ impl FrameBuilder {
             default_foreground,
             default_background,
             &self.theme,
+            &search,
         );
 
         if let Some(target) = cursor {
@@ -233,8 +293,13 @@ impl FrameBuilder {
                 if preedit.covers(x, y) {
                     continue;
                 }
-                let (mut fg, bg) =
-                    resolve(cell, default_foreground, default_background, &self.theme);
+                let (mut fg, bg) = resolve(
+                    cell,
+                    default_foreground,
+                    default_background,
+                    &self.theme,
+                    search_at(&search, x, y),
+                );
                 if cell.style.faint() {
                     fg = mix(fg, bg);
                 }
@@ -366,6 +431,10 @@ impl FrameBuilder {
 
 /// Cell backgrounds, merged into runs of equal colour per row (the default background is the
 /// clear colour, so it needs no rectangles).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the frame's geometry and every input to a cell's colour"
+)]
 fn push_backgrounds(
     rects: &mut Vec<RectInstance>,
     grid: &CellGrid,
@@ -374,6 +443,7 @@ fn push_backgrounds(
     default_foreground: Rgb,
     default_background: Rgb,
     theme: &ThemeOverrides,
+    search: &SearchRows,
 ) {
     let size = grid.size();
     for y in 0..size.rows {
@@ -387,6 +457,7 @@ fn push_backgrounds(
                         default_foreground,
                         default_background,
                         theme,
+                        search_at(search, x, y),
                     )
                     .1
                 })
@@ -562,7 +633,19 @@ fn resolve(
     default_foreground: Rgb,
     default_background: Rgb,
     theme: &ThemeOverrides,
+    search: Option<bool>,
 ) -> (Rgb, Rgb) {
+    // A search match stands out over everything else (the selected one most).
+    if let Some(selected) = search {
+        return (
+            SEARCH_TEXT,
+            if selected {
+                SEARCH_SELECTED
+            } else {
+                SEARCH_MATCH
+            },
+        );
+    }
     let fg = cell.fg.unwrap_or(default_foreground);
     let bg = cell.bg.unwrap_or(default_background);
     match (cell.selected, theme.selection_background) {
@@ -1022,6 +1105,70 @@ mod tests {
             inverse,
             [0.0, 0.0, 1.0, 1.0],
             "not the selection colour itself"
+        );
+    }
+
+    #[test]
+    fn search_matches_are_highlighted_and_the_selected_one_stands_out() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"\x1b[?25lab cd ab");
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_search_matches(vec![
+            conch_vt::SearchMatch {
+                start: (0, 0),
+                end: (1, 0),
+                selected: false,
+            },
+            conch_vt::SearchMatch {
+                start: (6, 0),
+                end: (7, 0),
+                selected: true,
+            },
+        ]);
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        let match_bg = rgba(SEARCH_MATCH, 1.0);
+        let selected_bg = rgba(SEARCH_SELECTED, 1.0);
+        assert_eq!(
+            frame.rects,
+            vec![
+                rect(0.0, 0.0, 16.0, 16.0, match_bg),
+                rect(48.0, 0.0, 16.0, 16.0, selected_bg)
+            ]
+        );
+        let text = rgba(SEARCH_TEXT, 1.0);
+        assert_eq!(frame.glyphs[0].color, text, "a");
+        assert_eq!(frame.glyphs[2].color, WHITE, "c: not a match");
+        assert_eq!(frame.glyphs[4].color, text, "the selected match's a");
+        // Matches cleared: nothing highlighted.
+        builder.set_search_matches(Vec::new());
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        assert_eq!(frame.rects, Vec::new());
+    }
+
+    #[test]
+    fn a_match_wrapping_onto_the_next_row_is_highlighted_on_both() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(4, 3, b"\x1b[?25labcdefgh");
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_search_matches(vec![conch_vt::SearchMatch {
+            start: (2, 0),
+            end: (1, 1),
+            selected: false,
+        }]);
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        let bg = rgba(SEARCH_MATCH, 1.0);
+        assert_eq!(
+            frame.rects,
+            vec![
+                rect(16.0, 0.0, 16.0, 16.0, bg),
+                rect(0.0, 16.0, 16.0, 16.0, bg)
+            ]
         );
     }
 

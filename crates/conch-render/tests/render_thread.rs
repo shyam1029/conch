@@ -505,3 +505,38 @@ fn theme_colours_apply_before_and_after_the_first_resize() {
     h.thread.flush();
     assert_eq!(h.last_frame().glyphs[0].color, [1.0, 0.0, 0.0, 1.0]);
 }
+
+#[test]
+fn search_highlights_are_drawn_and_redraw_on_their_own() {
+    let h = harness(SLOW_BLINK);
+    // Before the first resize: kept for the frame builder made then.
+    h.sender
+        .send(RenderMsg::Highlights(vec![conch_vt::SearchMatch {
+            start: (0, 0),
+            end: (1, 0),
+            selected: true,
+        }]));
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[?25lab cd");
+    let state = terminal.take_render_state().expect("state");
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    let c = conch_render::SEARCH_SELECTED;
+    let selected = [
+        f32::from(c.r) / 255.0,
+        f32::from(c.g) / 255.0,
+        f32::from(c.b) / 255.0,
+        1.0,
+    ];
+    assert_eq!(h.last_frame().rects.len(), 1);
+    assert_eq!(h.last_frame().rects[0].color, selected);
+    // Cleared: redrawn without a new frame from the terminal.
+    h.sender.send(RenderMsg::Highlights(Vec::new()));
+    h.thread.flush();
+    assert_eq!(h.last_frame().rects, Vec::new());
+}

@@ -54,6 +54,15 @@ struct ConchApp: App {
                 }
                 .keyboardShortcut("w", modifiers: .command)
             }
+            CommandGroup(after: .textEditing) {
+                // By key window, like Close: a panel in front mustn't send these behind it.
+                Button("Find…") { keyTerminalWindow()?.showFind(nil) }
+                    .keyboardShortcut("f", modifiers: .command)
+                Button("Find Next") { keyTerminalWindow()?.findNext(nil) }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { keyTerminalWindow()?.findPrevious(nil) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
             CommandMenu("Shell") {
                 // Sent to the key window's controller (its window's next responder).
                 Button("Split Right") { send(#selector(TerminalWindowController.splitRight(_:))) }
@@ -122,6 +131,12 @@ struct ConchApp: App {
             }
         }
     }
+}
+
+/// The terminal window that's key (in front, taking keys), if it is one.
+@MainActor
+private func keyTerminalWindow() -> TerminalWindowController? {
+    NSApp.keyWindow?.windowController as? TerminalWindowController
 }
 
 /// Sends a menu action along the responder chain (to the focused terminal, then its window and

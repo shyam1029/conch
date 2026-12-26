@@ -417,3 +417,29 @@ fn a_surface_reports_its_title_and_foreground_program() {
     );
     assert!(eventually(|| surface.foreground_program() == "sleep"));
 }
+
+#[test]
+fn a_surface_finds_text() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh("printf 'abc\\nxyz abc\\nREADY'; sleep 5"),
+    );
+    assert!(eventually(|| surface.columns() > 0), "started");
+    surface.find("abc".to_owned());
+    assert!(
+        eventually(|| surface.search_total() == 2),
+        "{}",
+        surface.search_total()
+    );
+    assert_eq!(surface.search_selected(), -1, "nothing selected yet");
+    surface.find_next();
+    assert!(eventually(|| surface.search_selected() == 0));
+    surface.end_find();
+    assert!(eventually(|| surface.search_total() == 0));
+}

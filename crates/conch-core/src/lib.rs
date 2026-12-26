@@ -21,11 +21,13 @@
 //! ```
 
 mod error;
+mod finder;
 mod scroll;
 mod session;
 mod shell;
 
 pub use error::SessionError;
+pub use finder::{HighlightSink, SearchState};
 pub use scroll::ScrollAccumulator;
 pub use session::{
     Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session, SessionResizer,

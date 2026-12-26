@@ -281,6 +281,34 @@ extension TerminalSurfaceRef {
         RustString(ptr: __swift_bridge__$TerminalSurface$title(ptr))
     }
 
+    public func find<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$find(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func findNext() {
+        __swift_bridge__$TerminalSurface$find_next(ptr)
+    }
+
+    public func findPrevious() {
+        __swift_bridge__$TerminalSurface$find_previous(ptr)
+    }
+
+    public func endFind() {
+        __swift_bridge__$TerminalSurface$end_find(ptr)
+    }
+
+    public func searchTotal() -> UInt64 {
+        __swift_bridge__$TerminalSurface$search_total(ptr)
+    }
+
+    public func searchSelected() -> Int64 {
+        __swift_bridge__$TerminalSurface$search_selected(ptr)
+    }
+
+    public func isSearching() -> Bool {
+        __swift_bridge__$TerminalSurface$is_searching(ptr)
+    }
+
     public func foregroundProgram() -> RustString {
         RustString(ptr: __swift_bridge__$TerminalSurface$foreground_program(ptr))
     }

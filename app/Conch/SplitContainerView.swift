@@ -80,6 +80,16 @@ final class SplitContainerView: NSView {
         return panes[id]?.terminal
     }
 
+    /// Shows (or focuses) the find bar on `terminal`'s pane.
+    func showFindBar(for terminal: TerminalView) {
+        panes[ObjectIdentifier(terminal)]?.showFindBar()
+    }
+
+    /// Whether `terminal`'s pane shows the find bar.
+    func hasFindBar(_ terminal: TerminalView) -> Bool {
+        panes[ObjectIdentifier(terminal)]?.findBar != nil
+    }
+
     /// Zooms `terminal`'s pane to fill the tab, or back if it's zoomed. A single pane doesn't
     /// zoom.
     func toggleZoom(_ terminal: TerminalView) {
@@ -157,6 +167,35 @@ final class SplitContainerView: NSView {
 private final class PaneView: NSView {
     let terminal: TerminalView
     private let overlay = DimOverlay()
+    /// The find bar, while it's open.
+    private(set) var findBar: FindBar?
+
+    /// Opens the find bar at the top right (or focuses it if it's open).
+    func showFindBar() {
+        if findBar == nil {
+            let bar = FindBar(terminal: terminal)
+            bar.translatesAutoresizingMaskIntoConstraints = false
+            bar.onClose = { [weak self] in
+                guard let self else { return }
+                self.findBar?.removeFromSuperview()
+                self.findBar = nil
+                self.window?.makeFirstResponder(self.terminal)
+            }
+            addSubview(bar)
+            // Top right, 360 pt wide when there's room, never past the pane's left edge.
+            let margin: CGFloat = 10
+            let width = bar.widthAnchor.constraint(equalToConstant: 360)
+            width.priority = .defaultHigh
+            NSLayoutConstraint.activate([
+                bar.topAnchor.constraint(equalTo: topAnchor, constant: margin),
+                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -margin),
+                bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: margin),
+                width,
+            ])
+            findBar = bar
+        }
+        findBar?.focus()
+    }
 
     /// The colour it fades toward.
     var dimColor: NSColor = .black {
