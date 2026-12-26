@@ -12,6 +12,9 @@ struct ConchApp: App {
         // (which would also let the repeats through). Terminal.app and Ghostty do the same.
         UserDefaults.standard.register(defaults: ["ApplePressAndHoldEnabled": false])
 
+        // Before any terminal starts: they read the config when they start.
+        AppConfig.shared.loadAtLaunch()
+
         // Written to stdout on launch, so the bridge can be checked from the command line
         // (scripts/smoke-test-app.sh). FileHandle writes are unbuffered, so the line appears
         // even if the app is stopped right after.
@@ -29,6 +32,11 @@ struct ConchApp: App {
         .defaultSize(width: 660, height: 420)
         .commands {
             CommandGroup(after: .appSettings) {
+                Button("Open Config File") { AppConfig.shared.openFile() }
+                    .keyboardShortcut(",", modifiers: .command)
+                Button("Reload Config") { AppConfig.shared.reload() }
+                    .keyboardShortcut(",", modifiers: [.command, .shift])
+                Divider()
                 SecureKeyboardEntryToggle(controller: appDelegate.secureInput)
             }
         }
@@ -46,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.isActive {
             secureInput.appDidBecomeActive()
         }
+        AppConfig.shared.start()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

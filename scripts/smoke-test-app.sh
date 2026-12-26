@@ -2,7 +2,11 @@
 # Launches the built Conch app briefly and checks that it works at runtime:
 #   1. it reports the Rust core's versions (the Swift <-> Rust bridge works), and
 #   2. its terminal window presented a frame drawn by the Rust renderer (login shell, render
-#      thread, CoreText, Metal into the window's CAMetalLayer).
+#      thread, CoreText, Metal into the window's CAMetalLayer), and
+#   3. the config file was created on first launch, and saving it reloads it.
+#
+# The app gets its own config folder ($XDG_CONFIG_HOME in a temporary folder), so the test never
+# touches the real ~/.config.
 #
 # Needs a logged-in GUI session (a window server): without one no window appears, so no frame is
 # presented and the test fails. CI's macOS runners have one.
@@ -15,11 +19,13 @@ BIN="${APP}/Contents/MacOS/Conch"
 [[ -x "${BIN}" ]] || { echo "error: ${BIN} not found; build the app first" >&2; exit 1; }
 
 OUT="$(mktemp)"
+CONFIG_HOME="$(mktemp -d)"
+CONFIG="${CONFIG_HOME}/conch/config.toml"
 PID=""
 # Also stops the app (and its shell) if the script is interrupted.
-trap '[[ -n "${PID}" ]] && kill "${PID}" 2>/dev/null || true; rm -f "${OUT}"' EXIT
+trap '[[ -n "${PID}" ]] && kill "${PID}" 2>/dev/null || true; rm -rf "${OUT}" "${CONFIG_HOME}"' EXIT
 
-"${BIN}" >"${OUT}" 2>&1 &
+XDG_CONFIG_HOME="${CONFIG_HOME}" "${BIN}" >"${OUT}" 2>&1 &
 PID=$!
 
 # Wait up to 30 s for the first frame (the login shell and fonts start first).
@@ -28,13 +34,24 @@ for _ in $(seq 1 300); do
     kill -0 "${PID}" 2>/dev/null || break
     sleep 0.1
 done
+
+# Saving the config reloads it (a valid change is applied).
+if [[ -f "${CONFIG}" ]]; then
+    sleep 1
+    printf 'scrollback-lines = 5000\n' >>"${CONFIG}"
+    for _ in $(seq 1 50); do
+        grep -q 'config reloaded' "${OUT}" && break
+        sleep 0.1
+    done
+fi
 kill "${PID}" 2>/dev/null || true
 wait "${PID}" 2>/dev/null || true
 
 version="$(grep -E '^Conch [0-9.]+ \(libghostty-vt [0-9.]+\)$' "${OUT}" || true)"
 frame="$(grep -E '^Conch: first frame presented \([0-9]+x[0-9]+\)$' "${OUT}" || true)"
-if [[ -n "${version}" && -n "${frame}" ]]; then
-    echo "smoke test passed: ${version}; ${frame#Conch: }"
+reloaded="$(grep -E '^Conch: config reloaded \(applied\)$' "${OUT}" || true)"
+if [[ -n "${version}" && -n "${frame}" && -f "${CONFIG}" && -n "${reloaded}" ]]; then
+    echo "smoke test passed: ${version}; ${frame#Conch: }; config created and reloaded"
 else
     echo "smoke test failed; app output:" >&2
     cat "${OUT}" >&2

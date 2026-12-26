@@ -16,6 +16,12 @@ final class TerminalView: NSView {
     var onExit: ((Int32) -> Void)?
 
     private var surface: TerminalSurface?
+
+    /// Applies the reloaded config's terminal settings (scrollback, default cursor,
+    /// Option-as-Alt).
+    func applyConfig() {
+        surface?.applyConfig()
+    }
     private var pollTimer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var reportedFirstFrame = false
@@ -344,7 +350,8 @@ extension TerminalView: NSMenuItemValidation {
         guard let surface, !confirmingPaste,
             let text = NSPasteboard.general.string(forType: .string)
         else { return }
-        switch surface.paste(text, false) {
+        // With `confirm-paste = false` in the config, multi-line pastes go through unasked.
+        switch surface.paste(text, !configConfirmPaste()) {
         case 1: confirmPaste(text)
         case 3: NSSound.beep()  // the program isn't reading its input
         default: break
@@ -481,8 +488,9 @@ extension TerminalView {
         let position = pixelPosition(of: event)
         surface.mouseEvent(
             action, button, UInt64(event.modifierFlags.rawValue), position.x, position.y)
-        // Copy-on-select: whatever the left button selected goes to the pasteboard on release.
-        if action == 1, button == 1 {
+        // Copy-on-select (`copy-on-select` in the config): whatever the left button selected
+        // goes to the pasteboard on release.
+        if action == 1, button == 1, configCopyOnSelect() {
             copySelection()
         }
     }
@@ -615,6 +623,13 @@ final class TerminalViews {
 
     func add(_ view: TerminalView) {
         views.add(view)
+    }
+
+    /// Applies the reloaded config to every terminal.
+    func applyConfig() {
+        for view in views.allObjects {
+            view.applyConfig()
+        }
     }
 
     /// Stops every terminal: render threads first, then shells, which get SIGHUP.

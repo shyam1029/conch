@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
-use crate::Error;
+use crate::{CursorStyle, Error};
 
 /// A terminal size in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +308,67 @@ impl Terminal {
         self.after_esc = false;
         if self.grapheme_clustering {
             self.write_raw(b"\x1b[?2027h");
+        }
+    }
+
+    /// Keeps about `lines` lines of scrollback (libghostty-vt keeps whole pages, so usually a few
+    /// dozen more); 0 keeps none. Lowering it drops the oldest history at once. The byte limit
+    /// (10,000 bytes, about one page, by default) is lifted so the line count is what counts.
+    pub fn set_scrollback_lines(&mut self, lines: u32) {
+        // Lines are pruned a page at a time, so a line limit of 0 still keeps a page; a byte
+        // limit of 0 is what turns history off.
+        let bytes = if lines == 0 { 0 } else { usize::MAX };
+        let lines = usize::try_from(lines).unwrap_or(usize::MAX);
+        // SAFETY: both options take a `size_t *` (terminal.h), and each points to a live
+        // `usize` for the call; the library copies the value. `&mut self` makes this the only
+        // call on the live handle.
+        unsafe {
+            let bytes = sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+                (&raw const bytes).cast(),
+            );
+            debug_assert!(
+                Error::check(bytes).is_ok(),
+                "scrollback byte limit rejected"
+            );
+            let count = sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+                (&raw const lines).cast(),
+            );
+            debug_assert!(
+                Error::check(count).is_ok(),
+                "scrollback line limit rejected"
+            );
+        }
+    }
+
+    /// The cursor shown until a program picks one (and after it resets its choice with
+    /// `CSI 0 q`).
+    pub fn set_default_cursor(&mut self, style: CursorStyle, blink: bool) {
+        let style = match style {
+            CursorStyle::Bar => sys::GHOSTTY_CURSOR_STYLE_BAR,
+            CursorStyle::Block => sys::GHOSTTY_CURSOR_STYLE_BLOCK,
+            CursorStyle::Underline => sys::GHOSTTY_CURSOR_STYLE_UNDERLINE,
+            CursorStyle::BlockHollow => sys::GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+        };
+        // SAFETY: DEFAULT_CURSOR_STYLE takes a `GhosttyCursorStyle *` and DEFAULT_CURSOR_BLINK a
+        // `bool *` (terminal.h); each points to a live local for the call. `&mut self` makes this
+        // the only call on the live handle.
+        unsafe {
+            let code = sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                (&raw const style).cast(),
+            );
+            debug_assert!(Error::check(code).is_ok(), "default cursor style rejected");
+            let code = sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                (&raw const blink).cast(),
+            );
+            debug_assert!(Error::check(code).is_ok(), "default cursor blink rejected");
         }
     }
 
@@ -869,5 +930,28 @@ mod tests {
         assert_eq!(terminal.scrollbar().offset, 0);
         terminal.scroll_viewport(ScrollTo::Bottom);
         assert_eq!(terminal.scrollbar(), bottom);
+    }
+
+    fn write_lines(terminal: &mut Terminal, count: usize) {
+        for n in 0..count {
+            terminal.write(format!("line {n}\r\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_scrollback_keeps_as_many_lines_as_asked() {
+        let mut terminal = Terminal::new(80, 5).expect("terminal");
+        terminal.set_scrollback_lines(100_000);
+        write_lines(&mut terminal, 5000);
+        let kept = terminal.scrollbar().total;
+        assert!(
+            kept >= 5000,
+            "only {kept} rows kept (the byte limit must be lifted)"
+        );
+
+        let mut none = Terminal::new(80, 5).expect("terminal");
+        none.set_scrollback_lines(0);
+        write_lines(&mut none, 500);
+        assert_eq!(none.scrollbar().total, 5, "no history at all");
     }
 }

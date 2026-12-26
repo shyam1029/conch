@@ -408,6 +408,15 @@ impl TerminalSurface {
         let _ = running.session.scroll(event, geometry);
     }
 
+    /// Applies the current config's terminal settings (after the config file was reloaded).
+    pub fn apply_config(&self) {
+        if let Ok(running) = &self.running {
+            let _ = running
+                .session
+                .configure(crate::config::terminal_settings());
+        }
+    }
+
     /// The visible screen as text (tests and diagnostics), or `None` if the terminal isn't
     /// running.
     pub fn screen_text(&self) -> Option<String> {
@@ -493,6 +502,8 @@ fn start(
     let (session, give_back) =
         Session::spawn_with_renderer(command, grid, Box::new(sender.frame_sink()))
             .map_err(|err| format!("can't start the shell: {err}"))?;
+    // The config's terminal settings (scrollback, default cursor, Option-as-Alt) from the start.
+    let _ = session.configure(crate::config::terminal_settings());
     stats.scale.store(scale.to_bits(), Ordering::Relaxed);
     let resizer = session.resizer();
     let grid_stats = Arc::clone(stats);

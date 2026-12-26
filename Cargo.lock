@@ -173,6 +173,7 @@ dependencies = [
 name = "conch-ffi"
 version = "0.1.0"
 dependencies = [
+ "conch-config",
  "conch-core",
  "conch-font",
  "conch-render",
@@ -180,6 +181,7 @@ dependencies = [
  "objc2",
  "objc2-quartz-core",
  "swift-bridge",
+ "tempfile",
 ]
 
 [[package]]

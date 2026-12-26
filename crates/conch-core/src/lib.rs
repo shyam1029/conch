@@ -29,6 +29,7 @@ pub use error::SessionError;
 pub use scroll::ScrollAccumulator;
 pub use session::{
     Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session, SessionResizer,
+    TerminalSettings,
 };
 pub use shell::{login_shell, login_shell_with};
 
