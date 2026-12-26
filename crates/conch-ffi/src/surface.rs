@@ -586,6 +586,14 @@ impl TerminalSurface {
         let _ = running.session.autoscroll(rows, event, geometry);
     }
 
+    /// The kitty keyboard protocol flags the program set (0 if it isn't using it): ⌘
+    /// combinations go to it only if it is, lone modifier keys only with "report all keys" (8).
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.running
+            .as_ref()
+            .map_or(0, |running| running.session.kitty_keyboard_flags())
+    }
+
     /// Whether the program tracks the mouse (then right-clicks are its, not a context menu).
     pub fn mouse_tracking(&self) -> bool {
         self.running

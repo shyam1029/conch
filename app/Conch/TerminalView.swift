@@ -85,6 +85,10 @@ final class TerminalView: NSView {
     private var lastVisible = true
     /// Text the input method inserted during the current `keyDown` (`nil` outside one).
     private var keyText: [String]?
+    /// Whether the input method passed the key being handled on as a command (see `doCommand`).
+    private var keyCommandRequested = false
+    /// Delivers key-ups while ⌘ is held, which AppKit doesn't send to the view (see `start`).
+    private var keyUpMonitor: Any?
     /// The input method's composition text (dead key, Japanese input…), shown by Rust at the
     /// cursor.
     private var markedText = ""
@@ -209,6 +213,12 @@ final class TerminalView: NSView {
         // `.common`: keeps polling during live resize and menu tracking.
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+        // While ⌘ is held, AppKit keeps key-ups from the view; a program that got ⌘+key (the
+        // kitty protocol) must still hear its release. Only keys whose press was sent count.
+        keyUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyUp) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.commandKeyUp(event) ?? false }
+            return handled ? nil : event
+        }
     }
 
     /// Releases the surface (stopping the render thread, then the shell) and everything watching
@@ -217,6 +227,10 @@ final class TerminalView: NSView {
     func stop() {
         pollTimer?.invalidate()
         pollTimer = nil
+        if let keyUpMonitor {
+            NSEvent.removeMonitor(keyUpMonitor)
+            self.keyUpMonitor = nil
+        }
         stopAutoscroll()
         stopWatchingWindow()
         cancelComposition()
@@ -419,35 +433,77 @@ extension TerminalView {
             super.keyDown(with: event)
             return
         }
-        // ⌘ combinations are app shortcuts. One no menu handled shouldn't type its letter into
-        // the shell. (Forwarding them for the kitty keyboard protocol can come later.)
+        // ⌘ combinations are app shortcuts (the menus had their turn). One no menu took goes
+        // only to a program using the kitty keyboard protocol, which reports it as Super+key;
+        // otherwise it mustn't type its letter into the shell.
         if event.modifierFlags.contains(.command) {
+            if surface?.kittyKeyboardFlags() ?? 0 != 0 {
+                send(event, action: event.isARepeat ? 1 : 0, text: "")
+            }
             return
         }
         // The input method sees every key first: it may insert text, start or update a
         // composition (dead keys, Japanese input…), or leave the key alone.
         let wasComposing = hasMarkedText()
         keyText = []
+        keyCommandRequested = false
         interpretKeyEvents([event])
         let inserted = keyText ?? []
         keyText = nil
-
-        if !inserted.isEmpty {
-            for text in inserted {
-                if wasComposing {
-                    // A composition was committed: send its text, not the key that committed it
-                    // (Return confirming Japanese input mustn't also send Return).
-                    surface?.insertText(text)
-                } else {
-                    send(event, action: event.isARepeat ? 1 : 0, text: text)
-                }
+        let actions = KeyComposition.actions(
+            wasComposing: wasComposing, stillComposing: hasMarkedText(), inserted: inserted,
+            commandRequested: keyCommandRequested, keyText: event.characters ?? "")
+        for action in actions {
+            switch action {
+            case .commit(let text):
+                surface?.insertText(text)
+            case .key(let text):
+                // Not text (arrows, Return, Ctrl+C…): Rust encodes it from the key itself.
+                send(event, action: event.isARepeat ? 1 : 0, text: text)
             }
-        } else if !wasComposing && !hasMarkedText() {
-            // Not text (arrows, Return, Ctrl+C…): Rust encodes it from the key itself.
-            send(event, action: event.isARepeat ? 1 : 0, text: event.characters ?? "")
         }
-        // Otherwise the input method used the key for its composition.
     }
+
+    /// A key-up with ⌘ held, for this view: sent like any release (see `start`). Whether it was.
+    private func commandKeyUp(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command), event.window === window,
+            window?.firstResponder === self, keysDown.contains(event.keyCode)
+        else { return false }
+        keyUp(with: event)
+        return true
+    }
+
+    /// A modifier key alone (Shift, Control, Option, ⌘) went down or up: reported only to a
+    /// program that asked the kitty keyboard protocol for all keys.
+    override func flagsChanged(with event: NSEvent) {
+        guard let surface, surface.kittyKeyboardFlags() & 8 != 0,
+            let mask = Self.modifierKeyMasks[event.keyCode]
+        else {
+            super.flagsChanged(with: event)
+            return
+        }
+        // Which side's key, from the device-dependent bits: releasing one Shift while the other
+        // is held still leaves `.shift` set.
+        let down = event.modifierFlags.rawValue & mask != 0
+        // A release only for a press that was sent (focus may have moved in between).
+        if down {
+            keysDown.insert(event.keyCode)
+        } else if keysDown.remove(event.keyCode) == nil {
+            return
+        }
+        // Not `send`: a modifier key event has no characters to ask for.
+        surface.keyEvent(
+            down ? 0 : 2, event.keyCode, UInt64(event.modifierFlags.rawValue), "", 0, false)
+    }
+
+    /// Modifier keys' virtual key codes and their device-dependent flag bits (IOKit's
+    /// `NX_DEVICE…KEYMASK`).
+    private static let modifierKeyMasks: [UInt16: UInt] = [
+        0x38: 0x02, 0x3C: 0x04,  // left, right Shift
+        0x3B: 0x01, 0x3E: 0x2000,  // left, right Control
+        0x3A: 0x20, 0x3D: 0x40,  // left, right Option
+        0x37: 0x08, 0x36: 0x10,  // left, right Command
+    ]
 
     override func keyUp(with event: NSEvent) {
         guard surface != nil else {
@@ -502,6 +558,11 @@ extension TerminalView {
         if selector == #selector(cancelOperation(_:)) && hasMarkedText() {
             cancelComposition()
         }
+        // During a key-down, the key itself is sent (see `keyDown`): the command only says the
+        // input method passed it on (Korean input commits a syllable on Return and passes it on).
+        if keyText != nil {
+            keyCommandRequested = true
+        }
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -550,7 +611,7 @@ extension TerminalView: NSMenuItemValidation {
         // With `confirm-paste = false` in the config, multi-line pastes go through unasked.
         switch surface.paste(text, !configConfirmPaste()) {
         case 1: confirmPaste(text)
-        case 3: NSSound.beep()  // the program isn't reading its input
+        case 3: pasteRefused()
         default: break
         }
     }
@@ -589,6 +650,21 @@ extension TerminalView: NSMenuItemValidation {
         return true
     }
 
+    /// The paste couldn't be queued: the program isn't reading its input, or the text is more
+    /// than the 4 MB that may wait for it. Says so, rather than freezing or dropping it silently.
+    private func pasteRefused() {
+        // One notice at a time (repeated ⌘V while it's up just beeps).
+        guard let window, window.attachedSheet == nil else {
+            NSSound.beep()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Couldn\u{2019}t paste"
+        alert.informativeText =
+            "The program isn\u{2019}t reading its input fast enough, or the text is over 4 MB."
+        alert.beginSheetModal(for: window)
+    }
+
     private func confirmPaste(_ text: String) {
         guard let window else { return }
         var lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
@@ -615,7 +691,8 @@ extension TerminalView: NSMenuItemValidation {
             confirmingPaste = false
             guard response == .alertFirstButtonReturn, let surface else { return }
             if surface.paste(text, true) == 3 {
-                NSSound.beep()
+                // After the confirmation sheet has gone.
+                DispatchQueue.main.async { self.pasteRefused() }
             }
         }
     }

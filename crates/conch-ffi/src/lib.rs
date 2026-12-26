@@ -192,6 +192,8 @@ mod ffi {
         fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64);
         #[swift_bridge(swift_name = "mouseTracking")]
         fn mouse_tracking(&self) -> bool;
+        #[swift_bridge(swift_name = "kittyKeyboardFlags")]
+        fn kitty_keyboard_flags(&self) -> u8;
     }
 }
 

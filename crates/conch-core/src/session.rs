@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -240,6 +240,8 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// Whether the program tracks the mouse, kept current by the IO thread.
     mouse_tracking: Arc<AtomicBool>,
+    /// The kitty keyboard protocol flags the program set, kept current by the IO thread.
+    kitty_flags: Arc<AtomicU8>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
     /// The working folder the shell last reported, kept current by the IO thread.
@@ -301,6 +303,7 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let mouse_tracking = Arc::new(AtomicBool::new(false));
+        let kitty_flags = Arc::new(AtomicU8::new(0));
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
@@ -318,6 +321,7 @@ impl Session {
             let shared = Shared {
                 selected: Arc::clone(&selected),
                 mouse_tracking: Arc::clone(&mouse_tracking),
+                kitty_flags: Arc::clone(&kitty_flags),
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
@@ -341,6 +345,7 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             mouse_tracking,
+            kitty_flags,
             title,
             pwd,
             search,
@@ -454,6 +459,12 @@ impl Session {
     /// of the output processed so far.
     pub fn mouse_tracking(&self) -> bool {
         self.mouse_tracking.load(Ordering::Relaxed)
+    }
+
+    /// The kitty keyboard protocol flags the program set (0 if it isn't using the protocol), as
+    /// of the output processed so far.
+    pub fn kitty_keyboard_flags(&self) -> u8 {
+        self.kitty_flags.load(Ordering::Relaxed)
     }
 
     /// Scrolls by `event.lines` (negative: up, towards older output), the way the program
@@ -689,6 +700,13 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
             Ok(0) => Message::OutputClosed,
             Ok(n) => Message::Output(buf[..n].to_vec()),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            // The handle is non-blocking (see `Writer::spawn`): wait for output.
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                match conch_pty::wait_readable(&reader) {
+                    Ok(()) => continue,
+                    Err(err) => Message::ReadFailed(err),
+                }
+            }
             Err(err) if conch_pty::is_closed(&err) => Message::OutputClosed,
             Err(err) => Message::ReadFailed(err),
         };
@@ -713,29 +731,76 @@ const SELECTION_WAIT: Duration = Duration::from_millis(500);
 /// Chunks of input waiting for the program; beyond this, more input is dropped.
 const WRITE_QUEUE_CHUNKS: usize = 256;
 
-/// The program's input, written on a thread of its own, so a program that stops reading blocks
-/// only that thread, never the IO thread (which keeps processing output, resizes and frames).
+/// Bytes of input waiting for the program (a paste, typically); beyond this, more is refused.
+const WRITE_QUEUE_BYTES: usize = 4 << 20;
+
+/// How long the writer waits for room before checking whether its session has ended.
+const WRITE_WAIT: Duration = Duration::from_millis(250);
+
+/// The program's input, written on a thread of its own, so a program that stops reading never
+/// holds up the IO thread (which keeps processing output, resizes and frames). Writes don't
+/// block: the thread waits for room in short steps, so once the session has ended it stops
+/// even if some process keeps the terminal open and never reads.
 struct Writer {
     queue: SyncSender<Vec<u8>>,
+    /// Bytes queued or being written.
+    pending: Arc<AtomicUsize>,
+    /// Set when the session is done with the writer: the thread stops instead of waiting.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Writer {
-    /// Starts the writer thread with `file` (a handle to the pseudo-terminal). The thread is
-    /// detached: it ends when the queue closes (the session stopped) or a write fails (the
-    /// program side closed); joining could hang while a stuck program never reads.
+    /// Starts the writer thread with `file` (a handle to the pseudo-terminal), making it
+    /// non-blocking (which the reader, sharing the open file, handles too). The thread is
+    /// detached: it ends when the session drops the writer, or a write fails (the program side
+    /// closed).
     fn spawn(mut file: File, events: Sender<Event>) -> io::Result<Self> {
+        conch_pty::set_nonblocking(&file)?;
         let (queue, chunks) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CHUNKS);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
         thread::Builder::new()
             .name("conch-pty-writer".into())
-            .spawn(move || {
-                for chunk in chunks {
-                    if let Err(err) = file.write_all(&chunk) {
-                        let _ = events.send(Event::Error(err));
-                        return;
+            .spawn({
+                let pending = Arc::clone(&pending);
+                let stopped = Arc::clone(&stopped);
+                move || {
+                    for chunk in chunks {
+                        if !write_chunk(&mut file, &chunk, &stopped, &events) {
+                            break;
+                        }
+                        pending.fetch_sub(chunk.len(), Ordering::SeqCst);
                     }
+                    // Nothing will be written any more: later input is refused as undeliverable
+                    // (disconnected), not as "the program isn't reading".
+                    pending.store(0, Ordering::SeqCst);
                 }
             })?;
-        Ok(Self { queue })
+        Ok(Self {
+            queue,
+            pending,
+            stopped,
+        })
+    }
+
+    /// Counts `len` bytes as waiting, unless that would pass [`WRITE_QUEUE_BYTES`].
+    fn reserve(&self, len: usize) -> bool {
+        let before = self.pending.fetch_add(len, Ordering::SeqCst);
+        if before.saturating_add(len) > WRITE_QUEUE_BYTES {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// Queues `bytes` within the limits; whether they were queued.
+    fn try_queue(&self, bytes: &[u8]) -> Result<(), TrySendError<Vec<u8>>> {
+        if !self.reserve(bytes.len()) {
+            return Err(TrySendError::Full(Vec::new()));
+        }
+        self.queue.try_send(bytes.to_vec()).inspect_err(|_| {
+            self.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
+        })
     }
 
     /// Typed input and query replies. If the program has stopped reading for so long that the
@@ -745,12 +810,17 @@ impl Writer {
         if bytes.is_empty() {
             return true;
         }
-        match self.queue.try_send(bytes.to_vec()) {
+        match self.try_queue(bytes) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
+                let reason = if bytes.len() > WRITE_QUEUE_BYTES {
+                    "input over 4 MB at once: input dropped"
+                } else {
+                    "the program isn't reading its input: input dropped"
+                };
                 let _ = events.send(Event::Error(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "the program isn't reading its input: input dropped",
+                    reason,
                 )));
                 false
             }
@@ -763,9 +833,56 @@ impl Writer {
     /// (they're lossy by nature).
     fn send_droppable(&self, bytes: &[u8]) {
         if !bytes.is_empty() {
-            let _ = self.queue.try_send(bytes.to_vec());
+            let _ = self.try_queue(bytes);
         }
     }
+}
+
+impl Writer {
+    /// Stops writing: input still queued is dropped, and the thread ends.
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Writes all of `chunk` to the non-blocking `file`, waiting for room as needed. Returns false
+/// (the writer should stop) once `stopped` is set or writing fails (reported in `events`).
+fn write_chunk(
+    file: &mut File,
+    chunk: &[u8],
+    stopped: &AtomicBool,
+    events: &Sender<Event>,
+) -> bool {
+    let mut rest = chunk;
+    while !rest.is_empty() {
+        if stopped.load(Ordering::SeqCst) {
+            return false;
+        }
+        let problem = match file.write(rest) {
+            Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+            Ok(written) => {
+                rest = &rest[written..];
+                continue;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                match conch_pty::wait_writable(file, WRITE_WAIT) {
+                    Ok(_) => continue,
+                    Err(err) => err,
+                }
+            }
+            Err(err) => err,
+        };
+        let _ = events.send(Event::Error(problem));
+        return false;
+    }
+    true
 }
 
 /// The IO thread's side of the render-state hand-off (see [`Session::spawn_with_renderer`]).
@@ -1101,6 +1218,7 @@ fn apply_scroll(
 struct Shared {
     selected: Arc<AtomicBool>,
     mouse_tracking: Arc<AtomicBool>,
+    kitty_flags: Arc<AtomicU8>,
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
@@ -1142,6 +1260,11 @@ fn io_loop(
     let mut keys = KeyEncoder::new();
     let mut mouse = MouseEncoder::new();
     let mut last_focus: Option<bool> = None;
+    // Who's in front, to reset what a program left on once the shell is back (see Output).
+    let foreground = pty.foreground_probe().ok();
+    let mut shell_was_in_front = true;
+    // Whether bracketed paste was already on (the shell's own) when a program took the front.
+    let mut paste_mode_before_program = false;
     // The config settings applied so far (see `Message::Configure`).
     let mut applied: Option<TerminalSettings> = None;
     // Where the left button's press went, so its drags and release follow it whatever Shift or
@@ -1163,6 +1286,9 @@ fn io_loop(
         shared
             .mouse_tracking
             .store(terminal.mouse_tracking(), Ordering::Relaxed);
+        shared
+            .kitty_flags
+            .store(terminal.kitty_keyboard_flags(), Ordering::Relaxed);
         let title = terminal.title();
         let mut shared_title = shared.title.lock().unwrap_or_else(PoisonError::into_inner);
         if *shared_title != title {
@@ -1227,6 +1353,26 @@ fn io_loop(
         }
         match message {
             Message::Output(bytes) => {
+                // A program that turned bracketed paste on and ended without turning it off
+                // (it crashed, say) would leave pastes wrapped in markers the shell may not
+                // expect. Once the shell is back in front, before its output (whose prompt turns
+                // it on again if the shell uses it), it's turned off: only if it was off when
+                // the program took the front (a shell such as zsh keeps its own on while a key
+                // binding runs a program).
+                let shell_in_front = foreground
+                    .as_ref()
+                    .is_none_or(ForegroundProbe::shell_in_front);
+                if !shell_in_front && shell_was_in_front {
+                    paste_mode_before_program = terminal.dec_mode(2004);
+                }
+                if shell_in_front
+                    && !shell_was_in_front
+                    && !paste_mode_before_program
+                    && terminal.dec_mode(2004)
+                {
+                    terminal.write(b"\x1b[?2004l");
+                }
+                shell_was_in_front = shell_in_front;
                 terminal.write(&bytes);
                 send_replies(&mut terminal, writer, events);
                 changed(&mut renderer, &mut terminal, events);
@@ -1252,8 +1398,9 @@ fn io_loop(
                 key_bytes.clear();
                 keys.encode(&terminal, &event, &mut key_bytes);
                 // Only keys that send something return to the live screen (not releases,
-                // modifiers alone, or shortcuts the program never sees).
-                if !key_bytes.is_empty() {
+                // shortcuts the program never sees, or modifiers alone, even when a program
+                // asked the kitty protocol for them).
+                if !key_bytes.is_empty() && !event.key.is_modifier() {
                     scroll_to_bottom(&mut terminal, &mut renderer, events);
                 }
                 let _ = writer.send(&key_bytes, events);
@@ -1435,6 +1582,8 @@ fn io_loop(
             Message::Shutdown => break,
         }
     }
+    // Nothing more is written to the program, even input still queued, before it's ended.
+    writer.stop();
     // Dropping `pty` here kills the program if it's still running and reaps it; dropping
     // `terminal` frees the libghostty-vt terminal. A render state still held by the renderer
     // stays valid on its own (it's a copy).
@@ -2090,7 +2239,9 @@ mod key_tests {
     use std::fs::File;
     use std::sync::mpsc;
 
-    use super::{PasteOutcome, ScrollEvent, TerminalSettings, WRITE_QUEUE_CHUNKS, Writer};
+    use super::{
+        PasteOutcome, ScrollEvent, TerminalSettings, WRITE_QUEUE_BYTES, WRITE_QUEUE_CHUNKS, Writer,
+    };
 
     const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
     const TIMEOUT: Duration = Duration::from_secs(10);
@@ -2225,6 +2376,27 @@ mod key_tests {
             bar.total,
             "typing returns to the bottom"
         );
+    }
+
+    #[test]
+    fn a_lone_modifier_key_keeps_a_scrolled_up_view_in_place() {
+        // With "report all keys", Shift alone is sent to the program, but it isn't typing.
+        let session = Session::spawn(sh("printf '\\033[>9u'; seq 1 100; cat >/dev/null"), SIZE)
+            .expect("spawn");
+        wait_for_screen(&session, "100");
+        session.scroll(scroll(-10), GEOMETRY).expect("scroll");
+        let scrolled = session.scrollbar().expect("scrollbar");
+        let shift = KeyEvent {
+            action: conch_vt::KeyAction::Press,
+            key: conch_vt::Key::from_macos_keycode(0x38), // left Shift
+            mods: conch_vt::Mods::SHIFT,
+            consumed_mods: conch_vt::Mods::NONE,
+            text: String::new(),
+            unshifted: None,
+            composing: false,
+        };
+        session.send_key(shift).expect("key");
+        assert_eq!(session.scrollbar().expect("scrollbar"), scrolled);
     }
 
     #[test]
@@ -2386,6 +2558,126 @@ mod key_tests {
             .count();
         assert!(accepted < WRITE_QUEUE_CHUNKS * 2, "the queue never filled");
         assert!(!writer.send(&chunk, &mpsc::channel().0), "still full");
+    }
+
+    #[test]
+    fn the_kitty_keyboard_flags_are_known() {
+        let session = Session::spawn(sh("printf '\\033[>9uREADY'; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        let deadline = Instant::now() + TIMEOUT;
+        while session.kitty_keyboard_flags() != 9 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.kitty_keyboard_flags(), 9);
+    }
+
+    #[test]
+    fn bracketed_paste_is_reset_when_the_shell_is_back_in_front() {
+        // A program (here a job of a shell with job control) turns bracketed paste on and exits
+        // without turning it off; once the shell is in front again, pastes are plain again.
+        let session = Session::spawn(
+            sh(
+                "set -m; sh -c 'printf \"\\033[?2004h\"; sleep 0.5'; printf READY; read x; \
+                stty raw -echo; printf GO; dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
+            ),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.write_input(b"\r".to_vec()).expect("input");
+        wait_for_screen(&session, "GO");
+        assert_eq!(
+            session.paste("hi".to_owned(), false).expect("paste"),
+            PasteOutcome::Pasted
+        );
+        // `od` prints the two bytes it read: "68 69" ("hi"), not "1b 5b" (a paste marker).
+        let deadline = Instant::now() + TIMEOUT;
+        let mut dump = String::new();
+        while Instant::now() < deadline && !dump.contains("GO6869") && !dump.contains("GO1b5b") {
+            dump = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            dump.contains("GO6869"),
+            "pasted without the markers: {dump}"
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_the_shell_set_survives_a_job() {
+        // The shell itself has it on (as zsh does) and runs a job that leaves it alone: it
+        // stays on afterwards.
+        let session = Session::spawn(
+            sh(
+                "printf '\\033[?2004h'; set -m; sh -c 'printf job; sleep 0.5'; printf READY; read x; \
+                stty raw -echo; printf GO; dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
+            ),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        session.write_input(b"\r".to_vec()).expect("input");
+        wait_for_screen(&session, "GO");
+        assert_eq!(
+            session.paste("hi".to_owned(), false).expect("paste"),
+            PasteOutcome::Pasted
+        );
+        // The first two bytes are the paste marker's: "1b 5b".
+        let deadline = Instant::now() + TIMEOUT;
+        let mut dump = String::new();
+        while Instant::now() < deadline && !dump.contains("GO6869") && !dump.contains("GO1b5b") {
+            dump = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dump.contains("GO1b5b"), "still bracketed: {dump}");
+    }
+
+    #[test]
+    fn the_writer_thread_ends_with_its_session_even_if_nobody_reads() {
+        // A pipe nobody reads: the writer has to wait for room that never comes.
+        let (_reader, pipe) = std::io::pipe().expect("pipe");
+        let file = File::from(std::os::fd::OwnedFd::from(pipe));
+        let (events, received) = mpsc::channel();
+        let writer = Writer::spawn(file, events).expect("writer");
+        let chunk = vec![b'x'; 64 * 1024];
+        while writer.send(&chunk, &mpsc::channel().0) {}
+        drop(writer);
+        // The writer thread holds the only sender: the channel disconnects once it has ended
+        // (and closed its handle, dropping what was still queued).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("the writer thread is still blocked")
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_writer_keeps_at_most_four_megabytes_waiting() {
+        let (_reader, pipe) = std::io::pipe().expect("pipe");
+        let file = File::from(std::os::fd::OwnedFd::from(pipe));
+        let writer = Writer::spawn(file, mpsc::channel().0).expect("writer");
+        let none = mpsc::channel().0;
+        assert!(
+            !writer.send(&vec![b'x'; WRITE_QUEUE_BYTES + 1], &none),
+            "too big at once"
+        );
+        // The pipe takes a little of the first megabyte; the rest waits, up to the limit.
+        let megabyte = vec![b'x'; 1 << 20];
+        let accepted = (0..8).take_while(|_| writer.send(&megabyte, &none)).count();
+        assert_eq!(accepted, WRITE_QUEUE_BYTES >> 20);
     }
 
     fn left(action: MouseAction, x: f32, y: f32, mods: conch_vt::Mods) -> MouseEvent {

@@ -400,6 +400,10 @@ extension TerminalSurfaceRef {
     public func mouseTracking() -> Bool {
         __swift_bridge__$TerminalSurface$mouse_tracking(ptr)
     }
+
+    public func kittyKeyboardFlags() -> UInt8 {
+        __swift_bridge__$TerminalSurface$kitty_keyboard_flags(ptr)
+    }
 }
 extension TerminalSurface: Vectorizable {
     public static func vecOfSelfNew() -> UnsafeMutableRawPointer {

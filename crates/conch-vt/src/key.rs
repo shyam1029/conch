@@ -38,6 +38,21 @@ use crate::{Error, Terminal};
 pub struct Key(sys::GhosttyKey);
 
 impl Key {
+    /// Whether it's a modifier key (Shift, Control, Option or Command, either side).
+    pub fn is_modifier(self) -> bool {
+        matches!(
+            self.0,
+            sys::GHOSTTY_KEY_SHIFT_LEFT
+                | sys::GHOSTTY_KEY_SHIFT_RIGHT
+                | sys::GHOSTTY_KEY_CONTROL_LEFT
+                | sys::GHOSTTY_KEY_CONTROL_RIGHT
+                | sys::GHOSTTY_KEY_ALT_LEFT
+                | sys::GHOSTTY_KEY_ALT_RIGHT
+                | sys::GHOSTTY_KEY_META_LEFT
+                | sys::GHOSTTY_KEY_META_RIGHT
+        )
+    }
+
     /// A key libghostty-vt doesn't know; it's encoded from its text alone.
     pub const UNIDENTIFIED: Key = Key(sys::GHOSTTY_KEY_UNIDENTIFIED);
     /// The A key.
@@ -611,6 +626,7 @@ mod tests {
     const VK_F1: u16 = 0x7A;
     const VK_KEYPAD_ENTER: u16 = 0x4C;
     const VK_RIGHT_OPTION: u16 = 0x3D;
+    const VK_LEFT_SHIFT: u16 = 0x38;
 
     // `NSEvent.ModifierFlags` raw bits (device-independent + device-dependent side bits).
     const NS_SHIFT: u64 = 1 << 17;
@@ -727,6 +743,57 @@ mod tests {
         assert_eq!(
             encode(&terminal, &mut encoder, &press(VK_ESCAPE, 0, "\x1b")),
             b"\x1b[27u"
+        );
+    }
+
+    #[test]
+    fn modifier_keys_are_known() {
+        for code in [0x38, 0x3C, 0x3B, 0x3E, 0x3A, 0x3D, 0x37, 0x36] {
+            assert!(Key::from_macos_keycode(code).is_modifier(), "{code:#x}");
+        }
+        assert!(!Key::from_macos_keycode(VK_A).is_modifier());
+        assert!(!Key::from_macos_keycode(VK_RETURN).is_modifier());
+    }
+
+    #[test]
+    fn the_terminal_knows_the_kitty_flags_a_program_set() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        assert_eq!(terminal.kitty_keyboard_flags(), 0);
+        terminal.write(b"\x1b[>9u"); // disambiguate + report all keys
+        assert_eq!(terminal.kitty_keyboard_flags(), 9);
+        terminal.write(b"\x1b[<u");
+        assert_eq!(terminal.kitty_keyboard_flags(), 0);
+    }
+
+    #[test]
+    fn command_combinations_are_reported_with_the_kitty_protocol() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        let mut encoder = KeyEncoder::new();
+        terminal.write(b"\x1b[>1u");
+        let mut event = press(VK_A, NS_COMMAND, "");
+        event.unshifted = Some('a');
+        // Key 97 ('a') with Super (8): modifiers 1 + 8.
+        assert_eq!(encode(&terminal, &mut encoder, &event), b"\x1b[97;9u");
+    }
+
+    #[test]
+    fn a_lone_modifier_key_is_reported_only_when_all_keys_are_asked_for() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        let mut encoder = KeyEncoder::new();
+        let shift = press(VK_LEFT_SHIFT, NS_SHIFT, "");
+        terminal.write(b"\x1b[>1u");
+        assert_eq!(
+            encode(&terminal, &mut encoder, &shift),
+            b"",
+            "not asked for"
+        );
+        terminal.write(b"\x1b[>9u");
+        // Left Shift is key 57441 in the kitty protocol.
+        let bytes = encode(&terminal, &mut encoder, &shift);
+        assert!(
+            bytes.starts_with(b"\x1b[57441;"),
+            "{:?}",
+            String::from_utf8_lossy(&bytes)
         );
     }
 

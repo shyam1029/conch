@@ -113,6 +113,7 @@ fn a_failed_surface_ignores_calls() {
     surface.autoscroll(10.0, -50.0, 0);
     surface.scroll_sideways(4.0, false, false, true, 0, 9.0, 9.0);
     assert!(!surface.mouse_tracking());
+    assert_eq!(surface.kitty_keyboard_flags(), 0);
 }
 
 #[test]

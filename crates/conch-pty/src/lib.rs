@@ -25,7 +25,7 @@
 
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
@@ -121,7 +121,8 @@ impl Pty {
 
     /// A new handle for reading the program's output, typically moved to a reader thread.
     ///
-    /// Reads block until output is available.
+    /// Reads block until output is available, unless the handles were made non-blocking with
+    /// [`set_nonblocking`] (all of them share that setting, this `Pty`'s own included).
     ///
     /// # Errors
     ///
@@ -131,7 +132,8 @@ impl Pty {
     }
 
     /// A new handle for writing the program's input, typically moved to a writer thread.
-    /// Writes block while the program isn't reading and its input buffer is full.
+    /// Writes block while the program isn't reading and its input buffer is full (or return
+    /// `WouldBlock`, after [`set_nonblocking`]).
     ///
     /// # Errors
     ///
@@ -233,6 +235,59 @@ impl Drop for Pty {
     }
 }
 
+/// Makes reads and writes on `file` (and every handle sharing its open file, such as the
+/// pseudo-terminal's reader and writer) return `WouldBlock` instead of waiting.
+///
+/// # Errors
+///
+/// Whatever `fcntl` reports.
+pub fn set_nonblocking(file: &impl AsFd) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(file)?;
+    rustix::fs::fcntl_setfl(file, flags | rustix::fs::OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+/// Waits until `file` can be read (or has closed: the read then says so).
+///
+/// # Errors
+///
+/// Whatever `poll` reports.
+pub fn wait_readable(file: &impl AsFd) -> io::Result<()> {
+    wait(file, rustix::event::PollFlags::IN, None).map(|_| ())
+}
+
+/// Waits up to `timeout` until `file` can take more bytes; whether it can.
+///
+/// # Errors
+///
+/// Whatever `poll` reports.
+pub fn wait_writable(file: &impl AsFd, timeout: std::time::Duration) -> io::Result<bool> {
+    wait(file, rustix::event::PollFlags::OUT, Some(timeout))
+}
+
+fn wait(
+    file: &impl AsFd,
+    events: rustix::event::PollFlags,
+    timeout: Option<std::time::Duration>,
+) -> io::Result<bool> {
+    let timeout = timeout
+        .map(rustix::event::Timespec::try_from)
+        .transpose()
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    loop {
+        let mut fds = [rustix::event::PollFd::new(file, events)];
+        match rustix::event::poll(&mut fds, timeout.as_ref()) {
+            // Not an open file: waiting again would spin.
+            Ok(_) if fds[0].revents().contains(rustix::event::PollFlags::NVAL) => {
+                return Err(Errno::BADF.into());
+            }
+            Ok(ready) => return Ok(ready > 0),
+            Err(Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 /// Whether a read error means the terminal's program side has closed (all programs exited).
 ///
 /// On macOS, reading the master side after the last program exits can fail with `EIO` instead of
@@ -269,6 +324,13 @@ pub struct ForegroundProbe {
 }
 
 impl ForegroundProbe {
+    /// Whether the shell itself is in the foreground (no program it started is): also true if
+    /// that can't be told (the terminal has closed).
+    pub fn shell_in_front(&self) -> bool {
+        rustix::termios::tcgetpgrp(&self.master)
+            .map_or(true, |group| group.as_raw_nonzero().get() == self.shell)
+    }
+
     /// The folder the terminal is in: the foreground program's (a nested shell's, say) if it
     /// can be read, else the shell's. `None` once the shell has exited.
     pub fn folder(&self) -> Option<std::path::PathBuf> {
