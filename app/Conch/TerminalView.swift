@@ -24,6 +24,11 @@ final class TerminalView: NSView {
     private var pollsSinceProgramCheck = 0
     private var foregroundProgram = ""
 
+    /// The digit row's key codes (kVK_ANSI_1 to kVK_ANSI_9) and their digits.
+    private static let digitRowKeys: [UInt16: Int] = [
+        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
+    ]
+
     /// The login shell's name (`zsh` for /bin/zsh), the title until there's a better one.
     private static let shellName: String = {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? ""
@@ -363,9 +368,10 @@ extension TerminalView {
             keyDown(with: event)
             return true
         }
-        // ⌘1 to ⌘8 select that tab, ⌘9 the last one (as in Terminal.app and browsers).
+        // ⌘1 to ⌘8 select that tab, ⌘9 the last one (as in Terminal.app and browsers). By key
+        // position, so the digit row works on layouts where it types other characters (AZERTY).
         if flags.intersection([.command, .shift, .option, .control]) == .command,
-            let digit = event.charactersIgnoringModifiers.flatMap(Int.init), (1...9).contains(digit),
+            let digit = Self.digitRowKeys[event.keyCode],
             let window, let tabs = window.tabbedWindows, tabs.count > 1
         {
             let index = digit == 9 ? tabs.count - 1 : digit - 1

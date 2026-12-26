@@ -12,8 +12,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private(set) weak var focusedTerminal: TerminalView?
     /// Called once the window has closed (to forget it).
     var onClose: ((TerminalWindowController) -> Void)?
-    /// The person confirmed closing although programs are running: close without asking again.
-    private var closeConfirmed = false
 
     init(contentSize: NSSize, styleMask: NSWindow.StyleMask) {
         let window = NSWindow(
@@ -94,29 +92,33 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// them.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         let programs = runningPrograms
-        if closeConfirmed || programs.isEmpty {
+        if programs.isEmpty {
             return true
         }
         let alert = NSAlert()
         let isTab = (sender.tabbedWindows?.count ?? 1) > 1
         alert.messageText = isTab ? "Close this tab?" : "Close this window?"
-        alert.informativeText = Self.describe(programs) + " will be ended."
+        alert.informativeText = Self.describe(programs, endedBy: "Closing")
         alert.addButton(withTitle: "Close")
         alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: sender) { [weak self, weak sender] response in
-            guard response == .alertFirstButtonReturn, let self, let sender else { return }
-            self.closeConfirmed = true
-            sender.close()
+        // The tab asking comes to the front (closing several tabs at once asks in each busy one).
+        sender.makeKeyAndOrderFront(nil)
+        alert.beginSheetModal(for: sender) { [weak sender] response in
+            // `close()` doesn't ask `windowShouldClose` again.
+            guard response == .alertFirstButtonReturn else { return }
+            sender?.close()
         }
         return false
     }
 
-    /// "vim is still running" / "2 programs (vim, ssh) are still running".
-    static func describe(_ programs: [String]) -> String {
+    /// "“vim” is still running. Closing ends it." / "2 programs (vim, ssh) are still running.
+    /// Quitting ends them."
+    static func describe(_ programs: [String], endedBy action: String) -> String {
         if programs.count == 1 {
-            return "\u{201C}\(programs[0])\u{201D} is still running and"
+            return "\u{201C}\(programs[0])\u{201D} is still running. \(action) ends it."
         }
-        return "\(programs.count) programs (\(programs.joined(separator: ", "))) are still running and"
+        let names = programs.joined(separator: ", ")
+        return "\(programs.count) programs (\(names)) are still running. \(action) ends them."
     }
 
     /// The tab bar's + button.
@@ -155,6 +157,18 @@ final class TerminalWindows {
         controllers.first { $0.window?.isMainWindow == true }?.window
     }
 
+    /// A window controller, kept until its window closes.
+    private func makeController(
+        contentSize: NSSize, styleMask: NSWindow.StyleMask
+    ) -> TerminalWindowController {
+        let controller = TerminalWindowController(contentSize: contentSize, styleMask: styleMask)
+        controller.onClose = { [weak self] closed in
+            self?.controllers.removeAll { $0 === closed }
+        }
+        controllers.append(controller)
+        return controller
+    }
+
     /// Every program running in any terminal (other than the shells), for confirming Quit.
     var runningPrograms: [String] {
         controllers.flatMap(\.runningPrograms)
@@ -167,11 +181,7 @@ final class TerminalWindows {
         guard let front = frontWindow else { return newWindow() }
         let styleMask = front.styleMask.intersection([.titled, .closable, .miniaturizable, .resizable])
         let content = front.contentRect(forFrameRect: front.frame).size
-        let controller = TerminalWindowController(contentSize: content, styleMask: styleMask)
-        controller.onClose = { [weak self] closed in
-            self?.controllers.removeAll { $0 === closed }
-        }
-        controllers.append(controller)
+        let controller = makeController(contentSize: content, styleMask: styleMask)
         if let window = controller.window {
             front.addTabbedWindow(window, ordered: .above)
             window.makeKeyAndOrderFront(nil)
@@ -196,11 +206,7 @@ final class TerminalWindows {
             let limit = NSWindow.contentRect(forFrameRect: visible, styleMask: styleMask).size
             size = NSSize(width: min(size.width, limit.width), height: min(size.height, limit.height))
         }
-        let controller = TerminalWindowController(contentSize: size, styleMask: styleMask)
-        controller.onClose = { [weak self] closed in
-            self?.controllers.removeAll { $0 === closed }
-        }
-        controllers.append(controller)
+        let controller = makeController(contentSize: size, styleMask: styleMask)
         if let window = controller.window {
             if let previous {
                 let topLeft = NSPoint(x: previous.frame.minX, y: previous.frame.maxY)

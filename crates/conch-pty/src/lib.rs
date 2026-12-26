@@ -169,17 +169,18 @@ impl Pty {
         self.child.id()
     }
 
-    /// The name of the program in the foreground when it isn't the shell itself, such as `vim`
-    /// or `ssh` (from the terminal's foreground process group; shells with job control give each
-    /// command its own group). `None` while the shell is waiting for input, or if it can't be told.
-    pub fn foreground_program(&self) -> Option<String> {
-        let group = rustix::termios::tcgetpgrp(&self.master).ok()?;
-        let shell = i32::try_from(self.child.id()).ok()?;
-        let group = group.as_raw_nonzero().get();
-        if group == shell {
-            return None;
-        }
-        process_name(group)
+    /// A probe for the program in the foreground, usable from any thread while this `Pty` lives
+    /// (it holds its own handle to the terminal; drop it before the `Pty` so the hang-up signal
+    /// isn't delayed).
+    ///
+    /// # Errors
+    ///
+    /// If the terminal's handle can't be duplicated.
+    pub fn foreground_probe(&self) -> io::Result<ForegroundProbe> {
+        Ok(ForegroundProbe {
+            master: self.master.try_clone()?,
+            shell: i32::try_from(self.child.id()).unwrap_or(i32::MAX),
+        })
     }
 
     /// The program's exit status if it has exited, without waiting.
@@ -260,20 +261,106 @@ fn open_pair(size: WindowSize) -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
-/// A process's short name (as `ps -c` shows it), if it exists.
-fn process_name(pid: i32) -> Option<String> {
-    // PROC_PIDPATHINFO_MAXSIZE: room for any name proc_name returns.
-    let mut buffer = [0_u8; 4 * 1024];
-    let size = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: `buffer` is writable for `size` bytes; proc_name writes at most that many and
-    // returns how many it wrote (0 or less on failure).
-    let written = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), size) };
-    let written = usize::try_from(written)
-        .ok()
-        .filter(|&n| n > 0 && n <= buffer.len())?;
-    let name = String::from_utf8_lossy(&buffer[..written]).into_owned();
+/// Tells which program is in the terminal's foreground (see [`Pty::foreground_probe`]).
+#[derive(Debug)]
+pub struct ForegroundProbe {
+    master: File,
+    shell: i32,
+}
+
+impl ForegroundProbe {
+    /// The program in the foreground when it isn't the shell itself, such as `vim`, `ssh`,
+    /// `sudo` or `cat file | less`: closing the terminal would interrupt it. Its name is the
+    /// process group leader's, or the newest member's if the leader has exited (as in a pipeline
+    /// whose first command finished); `"a program"` if no member can be named. `None` while the
+    /// shell itself is in the foreground, or once the terminal has closed.
+    ///
+    /// Shells give each command its own process group only with job control (interactive
+    /// shells); a program the shell `exec`s, or a background job, isn't reported.
+    pub fn program(&self) -> Option<String> {
+        let group = rustix::termios::tcgetpgrp(&self.master)
+            .ok()?
+            .as_raw_nonzero()
+            .get();
+        if group == self.shell {
+            return None;
+        }
+        let members = group_members(group);
+        if members.is_empty() {
+            return None;
+        }
+        let leader = members
+            .contains(&group)
+            .then(|| short_name(group))
+            .flatten();
+        let newest = || members.iter().max().and_then(|&pid| short_name(pid));
+        Some(
+            leader
+                .or_else(newest)
+                .unwrap_or_else(|| "a program".to_owned()),
+        )
+    }
+}
+
+/// The processes in process group `group` (at most 256).
+fn group_members(group: i32) -> Vec<i32> {
+    let mut pids = vec![0_i32; 256];
+    let Ok(bytes) = libc::c_int::try_from(pids.len() * std::mem::size_of::<i32>()) else {
+        return Vec::new();
+    };
+    // SAFETY: `pids` is writable for `bytes` bytes; proc_listpgrppids writes at most that many
+    // and returns how many process IDs it wrote (0 or less on failure).
+    let count = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(count).unwrap_or(0).min(pids.len());
+    pids.truncate(count);
+    pids.retain(|&pid| pid > 0);
+    pids
+}
+
+/// `struct proc_bsdshortinfo` (`sys/proc_info.h`), which libc doesn't define: unlike `proc_name`,
+/// it can be read for other users' processes (such as `sudo`).
+#[repr(C)]
+#[derive(Default)]
+struct ProcBsdShortInfo {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [u8; 16],
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+}
+
+/// `PROC_PIDT_SHORTBSDINFO` (`sys/proc_info.h`).
+const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+
+/// A process's short name (as `ps -c` shows it, at most 16 bytes), if it exists.
+fn short_name(pid: i32) -> Option<String> {
+    let mut info = ProcBsdShortInfo::default();
+    let size = libc::c_int::try_from(std::mem::size_of::<ProcBsdShortInfo>()).ok()?;
+    // SAFETY: `info` is a writable `proc_bsdshortinfo` of `size` bytes (the layout of
+    // `sys/proc_info.h`: 64 bytes); proc_pidinfo writes at most that and returns the bytes written.
+    let written =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+    if written != size {
+        return None;
+    }
+    let end = info
+        .comm
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(info.comm.len());
+    let name = String::from_utf8_lossy(&info.comm[..end]).into_owned();
     (!name.is_empty()).then_some(name)
 }
+
+const _: () = assert!(std::mem::size_of::<ProcBsdShortInfo>() == 64);
 
 #[cfg(test)]
 mod tests {
@@ -407,22 +494,56 @@ mod tests {
         assert_eq!(rustix::process::test_kill_process(pid), Err(Errno::SRCH));
     }
 
+    /// Keeps reading the terminal's output in the background, as the app does: a shell that is
+    /// exiting waits until its terminal's output has been read.
+    fn keep_reading(mut reader: File) {
+        std::thread::spawn(move || {
+            let mut buffer = [0_u8; 1024];
+            while reader.read(&mut buffer).is_ok_and(|n| n > 0) {}
+        });
+    }
+
+    /// Waits up to 5 s for the foreground program to be `expected`.
+    fn wait_for_program(probe: &ForegroundProbe, expected: &str) -> Option<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut program = probe.program();
+        while std::time::Instant::now() < deadline && program.as_deref() != Some(expected) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            program = probe.program();
+        }
+        program
+    }
+
     #[test]
     fn the_foreground_program_is_reported_by_name() {
         // With job control on (`set -m`), the shell runs `sleep` as the foreground job.
-        let pty = Pty::spawn(sh("printf READY; set -m; sleep 3"), SIZE).expect("spawn");
+        let pty = Pty::spawn(sh("printf READY; set -m; sleep 30"), SIZE).expect("spawn");
         let mut reader = pty.reader().expect("reader");
         read_until(&mut reader, "READY");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut program = None;
-        while std::time::Instant::now() < deadline {
-            program = pty.foreground_program();
-            if program.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert_eq!(program.as_deref(), Some("sleep"));
+        keep_reading(reader);
+        let probe = pty.foreground_probe().expect("probe");
+        assert_eq!(wait_for_program(&probe, "sleep").as_deref(), Some("sleep"));
+    }
+
+    #[test]
+    fn a_pipeline_whose_first_command_ended_still_counts() {
+        let pty = Pty::spawn(sh("printf READY; set -m; true | sleep 30"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        keep_reading(reader);
+        let probe = pty.foreground_probe().expect("probe");
+        assert_eq!(wait_for_program(&probe, "sleep").as_deref(), Some("sleep"));
+    }
+
+    #[test]
+    fn a_program_running_as_root_counts() {
+        // `su` is setuid root; it waits for a password here.
+        let pty = Pty::spawn(sh("printf READY; set -m; su root"), SIZE).expect("spawn");
+        let mut reader = pty.reader().expect("reader");
+        read_until(&mut reader, "READY");
+        keep_reading(reader);
+        let probe = pty.foreground_probe().expect("probe");
+        assert_eq!(wait_for_program(&probe, "su").as_deref(), Some("su"));
     }
 
     #[test]
@@ -430,6 +551,6 @@ mod tests {
         let pty = Pty::spawn(sh("printf READY; read x"), SIZE).expect("spawn");
         let mut reader = pty.reader().expect("reader");
         read_until(&mut reader, "READY");
-        assert_eq!(pty.foreground_program(), None);
+        assert_eq!(pty.foreground_probe().expect("probe").program(), None);
     }
 }

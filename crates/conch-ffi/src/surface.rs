@@ -565,7 +565,7 @@ impl TerminalSurface {
         self.running
             .as_ref()
             .ok()
-            .and_then(|running| running.session.foreground_program().ok().flatten())
+            .and_then(|running| running.session.foreground_program())
             .unwrap_or_default()
     }
 

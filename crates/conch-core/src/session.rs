@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use conch_pty::{Pty, WindowSize};
+use conch_pty::{ForegroundProbe, Pty, WindowSize};
 use conch_vt::{
     CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
     MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
@@ -192,8 +192,6 @@ enum Message {
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
     ScreenText(Sender<Result<String, conch_vt::Error>>),
-    /// Request for the foreground program's name (see [`Pty::foreground_program`]).
-    ForegroundProgram(Sender<Option<String>>),
     /// The renderer is done with the render state (from a [`RenderStateReturn`]).
     RenderStateReturned(RenderState),
     /// Stop the IO thread (sent when the `Session` is dropped).
@@ -223,6 +221,9 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
+    /// Tells which program is in the foreground, without the IO thread (dropped before the
+    /// pseudo-terminal, so the program still gets its hang-up signal right away).
+    foreground: Option<ForegroundProbe>,
 }
 
 impl Session {
@@ -275,6 +276,7 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
+        let foreground = Some(pty.foreground_probe()?);
 
         let reader_messages = messages.clone();
         // The reader thread is detached on purpose: it stops by itself once the program side of
@@ -308,6 +310,7 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             title,
+            foreground,
         })
     }
 
@@ -488,16 +491,11 @@ impl Session {
             .clone()
     }
 
-    /// The program in the foreground if it isn't the shell (see [`Pty::foreground_program`]):
-    /// whether closing the terminal would interrupt something.
-    ///
-    /// # Errors
-    ///
-    /// [`SessionError::Closed`] if the session has stopped.
-    pub fn foreground_program(&self) -> Result<Option<String>, SessionError> {
-        let (reply, answer) = mpsc::channel();
-        self.send(Message::ForegroundProgram(reply))?;
-        answer.recv().map_err(|_| SessionError::Closed)
+    /// The program in the foreground if it isn't the shell (see [`ForegroundProbe::program`]):
+    /// whether closing the terminal would interrupt something. Answered right away, however busy
+    /// the terminal is.
+    pub fn foreground_program(&self) -> Option<String> {
+        self.foreground.as_ref().and_then(ForegroundProbe::program)
     }
 
     /// Events from the session: output, exit, errors. Use `recv`, `recv_timeout` or `try_recv`.
@@ -514,6 +512,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // Before the IO thread closes the pseudo-terminal: the last handle to it closing is what
+        // sends the program its hang-up signal.
+        self.foreground = None;
         // If the IO thread already stopped, the send fails; nothing to do then.
         let _ = self.messages.send(Message::Shutdown);
         if let Some(io_thread) = self.io_thread.take() {
@@ -1145,10 +1146,6 @@ fn io_loop(
                     let _ = events.send(Event::Error(err));
                 }
                 changed(&mut renderer, &mut terminal, events);
-            }
-            Message::ForegroundProgram(reply) => {
-                // The requester may have given up waiting; then the answer is simply dropped.
-                let _ = reply.send(pty.foreground_program());
             }
             Message::ScreenText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
@@ -2263,22 +2260,18 @@ mod key_tests {
     #[test]
     fn the_title_and_the_foreground_program_are_known() {
         let session = Session::spawn(
-            sh("printf '\\033]2;building\\007READY'; read x; set -m; sleep 3"),
+            sh("printf '\\033]2;building\\007READY'; read x; set -m; sleep 30"),
             SIZE,
         )
         .expect("spawn");
         wait_for_screen(&session, "READY");
         assert_eq!(session.title().as_deref(), Some("building"));
-        assert_eq!(
-            session.foreground_program().expect("ask"),
-            None,
-            "the shell is waiting"
-        );
+        assert_eq!(session.foreground_program(), None, "the shell is waiting");
         session.write_input(b"\r".to_vec()).expect("input");
         let deadline = Instant::now() + TIMEOUT;
         let mut program = None;
-        while Instant::now() < deadline && program.is_none() {
-            program = session.foreground_program().expect("ask");
+        while Instant::now() < deadline && program.as_deref() != Some("sleep") {
+            program = session.foreground_program();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(program.as_deref(), Some("sleep"));

@@ -410,8 +410,16 @@ impl Terminal {
         // SAFETY: the library returned `len` readable bytes at `ptr`, borrowed until the next
         // mutating call on the terminal; they're copied out here, within `&self`.
         let bytes = unsafe { std::slice::from_raw_parts(title.ptr, title.len) };
-        let bytes = &bytes[..bytes.len().min(MAX_TITLE_BYTES)];
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        let mut title =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_TITLE_BYTES)]).into_owned();
+        // Shortened at a character boundary: the cut above can land mid-character, and
+        // replacement characters can make it longer than the limit.
+        let mut end = title.len().min(MAX_TITLE_BYTES);
+        while !title.is_char_boundary(end) {
+            end -= 1;
+        }
+        title.truncate(end);
+        Some(title)
     }
 
     /// Sets the default colours (a theme's); see [`TerminalColors`].
@@ -1085,6 +1093,16 @@ mod tests {
         assert_eq!(terminal.title().as_deref(), Some("make test"));
         terminal.write(b"\x1b]0;~/src \xe2\x80\x94 zsh\x1b\\");
         assert_eq!(terminal.title().as_deref(), Some("~/src \u{2014} zsh"));
+        // An empty title means none; a long one is cut at a character boundary.
+        terminal.write(b"\x1b]2;\x07");
+        assert_eq!(terminal.title(), None);
+        // Three-byte characters, so the limit falls inside one (1500 bytes: libghostty-vt ignores
+        // much longer titles itself).
+        let long = "\u{20ac}".repeat(500);
+        terminal.write(format!("\x1b]2;{long}\x07").as_bytes());
+        let title = terminal.title().expect("title");
+        assert!(title.len() <= MAX_TITLE_BYTES && title.chars().all(|c| c == '\u{20ac}'));
+        assert_eq!(title.len(), MAX_TITLE_BYTES / 3 * 3);
     }
 
     #[test]

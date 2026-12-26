@@ -122,9 +122,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !programs.isEmpty else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Quit Conch?"
-        alert.informativeText = TerminalWindowController.describe(programs) + " will be ended."
+        alert.informativeText = TerminalWindowController.describe(programs, endedBy: "Quitting")
         alert.addButton(withTitle: "Quit")
         alert.addButton(withTitle: "Cancel")
+        // Quit from the Dock while another app is active: the alert shouldn't hide behind it.
+        NSApp.activate()
         return alert.runModal() == .alertFirstButtonReturn ? .terminateNow : .terminateCancel
     }
 
