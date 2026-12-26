@@ -15,6 +15,8 @@ final class TerminalView: NSView {
     var onExit: ((Int32) -> Void)?
     /// Called when this terminal gets keyboard focus (its window tracks the focused terminal).
     var onFocus: (() -> Void)?
+    /// The profile it starts with ("" for the top-level settings); set before it's in a window.
+    var profile = ""
     /// Called when the terminal's title changes (see `title`).
     var onTitleChange: ((String) -> Void)?
     /// Called once the person has seen why the terminal couldn't start.
@@ -146,7 +148,7 @@ final class TerminalView: NSView {
         // The layer's address, for Rust to take its own reference to it (see
         // `TerminalSurface::from_layer_pointer`).
         let pointer = UInt(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque())
-        let surface = TerminalSurface(pointer, size.width, size.height, size.scale)
+        let surface = TerminalSurface(pointer, size.width, size.height, size.scale, profile)
         if let error = surface.startError() {
             startFailed = true
             report(startError: error.toString(), in: window)

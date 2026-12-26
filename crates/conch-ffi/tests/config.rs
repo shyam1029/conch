@@ -101,7 +101,7 @@ fn terminal_settings_follow_the_config() {
         "scrollback-lines = 500\ncursor-style = \"underline\"\ncursor-blink = false\noption-as-alt = \"right\"\n",
     );
     config::load_at_launch_from(&path);
-    let settings = config::terminal_settings();
+    let settings = config::terminal_settings("");
     assert_eq!(settings.scrollback_lines, 500);
     assert_eq!(settings.cursor_style, conch_vt::CursorStyle::Underline);
     assert!(!settings.cursor_blink);
@@ -220,7 +220,7 @@ fn a_bundled_theme_colours_the_terminal_and_the_selection() {
     write(&path, "theme = \"Rose Pine\"\n");
     let report = config::load_at_launch_from(&path);
     assert_eq!(report.messages(), "", "a known theme");
-    let settings = config::terminal_settings();
+    let settings = config::terminal_settings("");
     assert_eq!(
         settings.colors.background,
         Some(conch_vt::Rgb {
@@ -237,7 +237,7 @@ fn a_bundled_theme_colours_the_terminal_and_the_selection() {
             b: 0x92
         })
     );
-    let overrides = config::theme_overrides();
+    let overrides = config::theme_overrides("");
     assert_eq!(
         overrides.selection_background,
         Some(conch_vt::Rgb {
@@ -256,9 +256,9 @@ fn a_theme_pair_follows_the_appearance() {
     write(&path, "theme = \"light:Rose Pine Dawn,dark:Rose Pine\"\n");
     config::set_dark_appearance(false);
     config::load_at_launch_from(&path);
-    let light = config::terminal_settings().colors.background;
+    let light = config::terminal_settings("").colors.background;
     config::set_dark_appearance(true);
-    let dark = config::terminal_settings().colors.background;
+    let dark = config::terminal_settings("").colors.background;
     assert_eq!(
         dark,
         Some(conch_vt::Rgb {
@@ -284,7 +284,7 @@ fn an_unknown_theme_warns_and_keeps_the_default_colours() {
         report.messages()
     );
     assert_eq!(
-        config::terminal_settings().colors,
+        config::terminal_settings("").colors,
         conch_vt::TerminalColors::default()
     );
 }
@@ -303,7 +303,7 @@ fn a_theme_file_next_to_the_config_is_found() {
     let report = config::load_at_launch_from(&path);
     assert_eq!(report.messages(), "");
     assert_eq!(
-        config::terminal_settings().colors.background,
+        config::terminal_settings("").colors.background,
         Some(conch_vt::Rgb { r: 1, g: 2, b: 3 })
     );
 }
@@ -321,7 +321,7 @@ fn every_theme_colour_goes_to_its_place() {
     write(&path, "theme = \"Seven\"\n");
     assert_eq!(config::load_at_launch_from(&path).messages(), "");
     let rgb = |b| Some(conch_vt::Rgb { r: 0, g: 0, b });
-    let colors = config::terminal_settings().colors;
+    let colors = config::terminal_settings("").colors;
     assert_eq!(
         (
             colors.background,
@@ -332,7 +332,7 @@ fn every_theme_colour_goes_to_its_place() {
         (rgb(1), rgb(2), rgb(3), rgb(7))
     );
     assert_eq!(colors.palette[1], None);
-    let overrides = config::theme_overrides();
+    let overrides = config::theme_overrides("");
     assert_eq!(
         (
             overrides.cursor_text,
@@ -371,11 +371,11 @@ fn theme_files_are_read_once_per_load() {
     // Changed (or half-saved) after loading: what's in effect stays until the next reload.
     write(&theme, "background = nope\n");
     let rgb = Some(conch_vt::Rgb { r: 1, g: 1, b: 1 });
-    assert_eq!(config::terminal_settings().colors.background, rgb);
+    assert_eq!(config::terminal_settings("").colors.background, rgb);
     write(&theme, "background = #020202\n");
     config::reload_from(&path);
     let rgb = Some(conch_vt::Rgb { r: 2, g: 2, b: 2 });
-    assert_eq!(config::terminal_settings().colors.background, rgb);
+    assert_eq!(config::terminal_settings("").colors.background, rgb);
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn a_new_window_fits_the_configured_columns_and_rows() {
         );
         config::load_at_launch_from(&path);
         for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
-            let size = config::window_content_size(scale);
+            let size = config::window_content_size(scale, "");
             // As the view measures itself: points to pixels, rounded.
             #[allow(
                 clippy::cast_possible_truncation,
@@ -465,4 +465,78 @@ fn font_ligatures_reach_the_renderer_setting() {
     write(&path, "font-ligatures = true\n");
     config::reload_from(&path);
     assert!(config::font_ligatures());
+}
+
+#[test]
+fn a_profile_sets_the_font_theme_and_program() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let work_dir = dir.path().canonicalize().expect("folder");
+    write(
+        &path,
+        &format!(
+            "font-size = 13\n[profile.work]\nfont-size = 17\ntheme = \"Rose Pine\"\n\
+             command = [\"/bin/echo\", \"hello\"]\nworking-directory = \"{}\"\n\
+             env = {{ CONCH_TEST = \"yes\" }}\n",
+            work_dir.display()
+        ),
+    );
+    assert_eq!(config::load_at_launch_from(&path).messages(), "");
+    assert_eq!(config::profile_names(), ["work"]);
+    assert!((config::profile_font("work").1 - 17.0).abs() < f64::EPSILON);
+    assert!(
+        (config::profile_font("").1 - 13.0).abs() < f64::EPSILON,
+        "the top level"
+    );
+    assert!(
+        (config::profile_font("nope").1 - 13.0).abs() < f64::EPSILON,
+        "unknown: top level"
+    );
+    let rose = Some(conch_vt::Rgb {
+        r: 0x19,
+        g: 0x17,
+        b: 0x24,
+    });
+    assert_eq!(config::terminal_settings("work").colors.background, rose);
+    assert_eq!(config::terminal_settings("").colors.background, None);
+    assert!(
+        config::theme_overrides("work")
+            .selection_background
+            .is_some()
+    );
+    let command = config::profile_command("work");
+    assert_eq!(command.get_program(), "/bin/echo");
+    assert_eq!(command.get_args().collect::<Vec<_>>(), ["hello"]);
+    assert_eq!(command.get_current_dir(), Some(work_dir.as_path()));
+    assert!(
+        command
+            .get_envs()
+            .any(|(k, v)| k == "CONCH_TEST" && v == Some("yes".as_ref()))
+    );
+    let shell = config::profile_command("");
+    assert!(
+        shell.get_envs().any(|(k, _)| k == "TERM"),
+        "the login shell"
+    );
+}
+
+#[test]
+fn a_profiles_folder_can_start_from_home_and_the_default_profile_is_known() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(
+        &path,
+        "default-profile = \"p\"\n[profile.p]\nworking-directory = \"~\"\n",
+    );
+    config::load_at_launch_from(&path);
+    assert_eq!(config::default_profile(), "p");
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .expect("HOME");
+    assert_eq!(
+        config::profile_command("p").get_current_dir(),
+        Some(home.as_path())
+    );
 }

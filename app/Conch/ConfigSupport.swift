@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import Foundation
 
 /// The config file (`~/.config/conch/config.toml`): loaded at launch, reloaded when it changes,
@@ -6,6 +7,9 @@ import Foundation
 /// (`conch-config`); this is the app's side.
 @MainActor
 final class AppConfig {
+    /// The config's profiles, for the New Tab / Window with Profile menus.
+    let profiles = ProfileList()
+
     static let shared = AppConfig()
 
     private var watcher: ConfigWatcher?
@@ -38,6 +42,7 @@ final class AppConfig {
         if !report.messages().toString().isEmpty {
             launchReport = report
         }
+        profiles.update()
     }
 
     /// Once the app is running: starts watching the file, then shows any launch problems (after
@@ -76,6 +81,7 @@ final class AppConfig {
         if report.applied() {
             TerminalViews.shared.applyConfig()
             TerminalWindows.shared.applyConfig()
+            profiles.update()
         }
         log("config reloaded (\(report.applied() ? "applied" : "kept previous"))")
         if report.messages().toString().isEmpty {
@@ -252,5 +258,21 @@ final class ConfigWatcher {
             size: info.st_size,
             modifiedSeconds: info.st_mtimespec.tv_sec,
             modifiedNanoseconds: info.st_mtimespec.tv_nsec)
+    }
+}
+
+/// The config's profile names, observed by the menus that list them.
+@MainActor
+@Observable
+final class ProfileList {
+    private(set) var names: [String] = []
+
+    /// Reads the names from the config in effect.
+    func update() {
+        let text = configProfileNames().toString()
+        let names = text.isEmpty ? [] : text.components(separatedBy: "\n")
+        if names != self.names {
+            self.names = names
+        }
     }
 }

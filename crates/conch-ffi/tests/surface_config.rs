@@ -151,3 +151,31 @@ fn a_step_past_the_smallest_size_pins_nothing() {
         "the config's new size applies"
     );
 }
+
+#[test]
+fn a_profile_runs_its_command_in_its_folder_with_its_environment() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().canonicalize().expect("folder");
+    use_config(
+        &dir,
+        &format!(
+            "[profile.p]\ncommand = [\"/bin/sh\", \"-c\", \
+             \"printf '\\\\033]2;%s %s\\\\007' \\\"$CONCH_T\\\" \\\"$PWD\\\"; sleep 5\"]\n\
+             working-directory = \"{}\"\nenv = {{ CONCH_T = \"from-profile\" }}\n",
+            folder.display()
+        ),
+    );
+    let command = conch_ffi::config::profile_command("p");
+    let surface =
+        TerminalSurface::start_with_profile(CAMetalLayer::new(), 800, 480, 2.0, command, "p");
+    let expected = format!("from-profile {}", folder.display());
+    assert!(
+        eventually(|| surface.title() == expected),
+        "{:?}",
+        surface.title()
+    );
+}

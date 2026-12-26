@@ -38,6 +38,7 @@ struct ConchApp: App {
                     .keyboardShortcut("n", modifiers: .command)
                 Button("New Tab") { TerminalWindows.shared.newTab() }
                     .keyboardShortcut("t", modifiers: .command)
+                ProfileMenus(profiles: AppConfig.shared.profiles)
             }
             CommandGroup(replacing: .saveItem) {
                 // Conch's own Close: the focused pane in a split tab, otherwise the tab. (It
@@ -212,5 +213,26 @@ private struct SecureKeyboardEntryToggle: View {
     var body: some View {
         let isOn = controller.isOn
         Toggle("Secure Keyboard Entry", isOn: Binding(get: { isOn }, set: { _ in controller.toggle() }))
+    }
+}
+
+/// File > New Tab with Profile / New Window with Profile, listing the config's profiles
+/// (hidden without any). A view, so the menus follow config reloads.
+private struct ProfileMenus: View {
+    let profiles: ProfileList
+
+    var body: some View {
+        if !profiles.names.isEmpty {
+            Menu("New Tab with Profile") {
+                ForEach(profiles.names, id: \.self) { name in
+                    Button(name) { TerminalWindows.shared.newTab(profile: name) }
+                }
+            }
+            Menu("New Window with Profile") {
+                ForEach(profiles.names, id: \.self) { name in
+                    Button(name) { TerminalWindows.shared.newWindow(profile: name) }
+                }
+            }
+        }
     }
 }

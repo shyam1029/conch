@@ -79,13 +79,42 @@ pub fn login_shell_with(vars: impl IntoIterator<Item = (OsString, OsString)>) ->
     // A leading dash in argv[0] is the traditional way to ask for a login shell; every shell
     // understands it (unlike `-l`, which some don't accept).
     command.arg0(login_name(&shell));
+    // The shell actually started, even if `$SHELL` was unusable.
+    command.env("SHELL", &shell);
+    prepare(&mut command, &env, home);
+    command
+}
+
+/// Runs `words` (a program and its arguments, such as a profile's `command`) the way the login
+/// shell runs: in the home folder, with the same terminal environment. `None` if `words` is
+/// empty. `vars` as in [`login_shell_with`].
+pub fn program_with(
+    words: &[String],
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Option<Command> {
+    let (program, args) = words.split_first()?;
+    let env: HashMap<OsString, OsString> = vars.into_iter().collect();
+    let home = env
+        .get(OsStr::new("HOME"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut command = Command::new(program);
+    command.args(args);
+    prepare(&mut command, &env, home);
+    Some(command)
+}
+
+/// The terminal environment every program Conch starts gets: the home folder, the terminal's
+/// variables, a UTF-8 locale if none is chosen, and other terminals' variables removed.
+fn prepare(command: &mut Command, env: &HashMap<OsString, OsString>, home: PathBuf) {
+    let get = |name: &str| env.get(OsStr::new(name)).filter(|v| !v.is_empty());
     for name in env.keys().filter(|name| is_removed(name)) {
         command.env_remove(name);
     }
     command
         .current_dir(home)
-        // The shell actually started, even if `$SHELL` was unusable.
-        .env("SHELL", &shell)
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
         .env("TERM_PROGRAM", "Conch")
@@ -94,7 +123,6 @@ pub fn login_shell_with(vars: impl IntoIterator<Item = (OsString, OsString)>) ->
     if get("LANG").is_none() && get("LC_ALL").is_none() {
         command.env("LANG", FALLBACK_LANG);
     }
-    command
 }
 
 fn is_removed(name: &OsStr) -> bool {
@@ -202,6 +230,26 @@ mod tests {
             set_to(&command, "TERM_PROGRAM_VERSION").as_deref(),
             Some(crate::VERSION)
         );
+    }
+
+    #[test]
+    fn another_program_gets_the_same_terminal_environment() {
+        let home = std::env::temp_dir();
+        let words = ["/bin/echo".to_owned(), "hi".to_owned(), "there".to_owned()];
+        let command = program_with(
+            &words,
+            vars(&[
+                ("HOME", home.to_str().expect("utf-8")),
+                ("TERM_PROGRAM", "iTerm.app"),
+            ]),
+        )
+        .expect("a program");
+        assert_eq!(command.get_program(), "/bin/echo");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["hi", "there"]);
+        assert_eq!(command.get_current_dir(), Some(home.as_path()));
+        assert_eq!(set_to(&command, "TERM").as_deref(), Some("xterm-256color"));
+        assert_eq!(set_to(&command, "TERM_PROGRAM").as_deref(), Some("Conch"));
+        assert!(program_with(&[], vars(&[])).is_none(), "no program");
     }
 
     #[test]

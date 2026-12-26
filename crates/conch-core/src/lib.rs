@@ -33,7 +33,7 @@ pub use session::{
     Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session, SessionResizer,
     TerminalSettings,
 };
-pub use shell::{login_shell, login_shell_with};
+pub use shell::{login_shell, login_shell_with, program_with};
 
 /// The version of the Conch core crate, taken from `Cargo.toml` at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
