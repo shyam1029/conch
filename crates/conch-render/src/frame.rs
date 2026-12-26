@@ -102,6 +102,20 @@ pub struct FrameBuilder {
     frame: Frame,
     /// Text being composed with an input method, drawn over the cells at the cursor.
     preedit: String,
+    /// The theme's colours the renderer applies itself.
+    theme: ThemeOverrides,
+}
+
+/// A theme's colours that the renderer applies (the terminal's own colours come from the render
+/// state). `None` keeps the default behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ThemeOverrides {
+    /// Behind selected text (without it, a selection is drawn inverted).
+    pub selection_background: Option<Rgb>,
+    /// Selected text (with a selection background; the text keeps its colour otherwise).
+    pub selection_foreground: Option<Rgb>,
+    /// Text under a block cursor (without it, black or white, whichever reads better).
+    pub cursor_text: Option<Rgb>,
 }
 
 /// Where the cursor is drawn this frame.
@@ -121,7 +135,13 @@ impl FrameBuilder {
             cell,
             frame: Frame::default(),
             preedit: String::new(),
+            theme: ThemeOverrides::default(),
         }
+    }
+
+    /// Sets the theme's selection and cursor-text colours.
+    pub fn set_theme(&mut self, theme: ThemeOverrides) {
+        self.theme = theme;
     }
 
     /// Changes the cell metrics (after a font or display-scale change).
@@ -190,6 +210,7 @@ impl FrameBuilder {
             [cw, ch],
             default_foreground,
             default_background,
+            &self.theme,
         );
 
         if let Some(target) = cursor {
@@ -212,14 +233,18 @@ impl FrameBuilder {
                 if preedit.covers(x, y) {
                     continue;
                 }
-                let (mut fg, bg) = resolve(cell, default_foreground, default_background);
+                let (mut fg, bg) =
+                    resolve(cell, default_foreground, default_background, &self.theme);
                 if cell.style.faint() {
                     fg = mix(fg, bg);
                 }
                 let under_block_cursor =
                     cursor.is_some_and(|c| (c.x, c.y) == (x, y) && c.style == CursorStyle::Block);
                 if under_block_cursor {
-                    fg = cursor_text(bg, cursor_color, default_background);
+                    fg = self
+                        .theme
+                        .cursor_text
+                        .unwrap_or_else(|| cursor_text(bg, cursor_color, default_background));
                 }
                 let color = rgba(fg, 1.0);
                 let origin = [ox + f32::from(x) * cw, oy + f32::from(y) * ch];
@@ -348,6 +373,7 @@ fn push_backgrounds(
     [cw, ch]: [f32; 2],
     default_foreground: Rgb,
     default_background: Rgb,
+    theme: &ThemeOverrides,
 ) {
     let size = grid.size();
     for y in 0..size.rows {
@@ -355,7 +381,15 @@ fn push_backgrounds(
         let mut run_color: Option<Rgb> = None;
         for x in 0..=size.cols {
             let bg = (x < size.cols)
-                .then(|| resolve(grid.cell(x, y), default_foreground, default_background).1)
+                .then(|| {
+                    resolve(
+                        grid.cell(x, y),
+                        default_foreground,
+                        default_background,
+                        theme,
+                    )
+                    .1
+                })
                 .filter(|&bg| bg != default_background);
             if bg != run_color {
                 if let Some(color) = run_color {
@@ -521,15 +555,24 @@ fn mix(a: Rgb, b: Rgb) -> Rgb {
     }
 }
 
-/// A cell's foreground and background after defaults and inverse video (and selection, drawn as
-/// inverse until selection colours arrive).
-fn resolve(cell: &GridCell, default_foreground: Rgb, default_background: Rgb) -> (Rgb, Rgb) {
+/// A cell's foreground and background after defaults, inverse video and selection (the theme's
+/// selection colours, or inverted without them).
+fn resolve(
+    cell: &GridCell,
+    default_foreground: Rgb,
+    default_background: Rgb,
+    theme: &ThemeOverrides,
+) -> (Rgb, Rgb) {
     let fg = cell.fg.unwrap_or(default_foreground);
     let bg = cell.bg.unwrap_or(default_background);
-    if cell.style.inverse() == cell.selected {
-        (fg, bg)
-    } else {
-        (bg, fg)
+    match (cell.selected, theme.selection_background) {
+        // The theme's selection colours; without a selection foreground the text keeps its own
+        // (un-inverted) colour, which reads on the selection whether or not the cell is inverse.
+        (true, Some(selection)) => (theme.selection_foreground.unwrap_or(fg), selection),
+        // No selection colours: a selection is drawn inverted, so selected inverse text shows
+        // un-inverted.
+        (selected, _) if cell.style.inverse() == selected => (fg, bg),
+        _ => (bg, fg),
     }
 }
 
@@ -852,6 +895,148 @@ mod tests {
         // A black cursor on a black background: the letter under it turns white, not black.
         let black = with_cursor(b"a\r\x1b]12;#000000\x07", true);
         assert_eq!(black.glyphs[0].color, WHITE);
+    }
+
+    /// A grid of "ab" with the first cell selected (a drag over it).
+    fn grid_with_a_selected_cell() -> CellGrid {
+        selected_first_cell(b"ab")
+    }
+
+    /// A grid of `input` (cursor hidden) with the first cell selected.
+    fn selected_first_cell(input: &[u8]) -> CellGrid {
+        let mut terminal = Terminal::new(10, 3).expect("terminal");
+        terminal.write(b"\x1b[?25l");
+        terminal.write(input);
+        let geometry = conch_vt::MouseGeometry {
+            width: 80,
+            height: 48,
+            cell_width: 8,
+            cell_height: 16,
+            padding: 0,
+        };
+        terminal.select_press(geometry, 1.0, 8.0, 0);
+        terminal.select_drag(geometry, 7.0, 8.0);
+        terminal.select_release(geometry, 7.0, 8.0);
+        let state = terminal.take_render_state().expect("render state");
+        let mut state = state.update(&mut terminal).expect("update");
+        let mut grid = CellGrid::new();
+        grid.update(&mut state);
+        grid
+    }
+
+    #[test]
+    fn the_themes_selection_colours_are_used() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid_with_a_selected_cell();
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_theme(ThemeOverrides {
+            selection_background: Some(Rgb { r: 0, g: 0, b: 255 }),
+            selection_foreground: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 0,
+            }),
+            cursor_text: None,
+        });
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        assert_eq!(
+            frame.rects,
+            vec![rect(0.0, 0.0, 8.0, 16.0, [0.0, 0.0, 1.0, 1.0])]
+        );
+        assert_eq!(frame.glyphs[0].color, [1.0, 1.0, 0.0, 1.0], "selected text");
+        assert_eq!(frame.glyphs[1].color, WHITE, "unselected text");
+    }
+
+    #[test]
+    fn without_selection_colours_a_selection_is_inverted() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid_with_a_selected_cell();
+        let frame = FrameBuilder::new(CELL)
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        assert_eq!(frame.rects, vec![rect(0.0, 0.0, 8.0, 16.0, WHITE)]);
+        assert_eq!(frame.glyphs[0].color, BLACK);
+    }
+
+    /// The background rect colours and glyph colours of "ab" with "a" selected, `a` red on blue
+    /// (`inverse` swaps that), under `theme`.
+    fn selected_colours(inverse: bool, theme: ThemeOverrides) -> (Vec<[f32; 4]>, [f32; 4]) {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let input: &[u8] = if inverse {
+            b"\x1b[7;31;44ma\x1b[0mb"
+        } else {
+            b"\x1b[31;44ma\x1b[0mb"
+        };
+        let grid = selected_first_cell(input);
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_theme(theme);
+        let frame = builder
+            .build(&grid, &mut glyphs, &FrameOptions::default())
+            .clone();
+        (
+            frame.rects.iter().map(|r| r.color).collect(),
+            frame.glyphs[0].color,
+        )
+    }
+
+    #[test]
+    fn selection_and_inverse_together() {
+        // Selected without a theme: inverted, so the text takes the cell's blue background
+        // colour and the background takes its red text colour.
+        let (bgs, fg) = selected_colours(false, ThemeOverrides::default());
+        assert_eq!(bgs.len(), 1);
+        assert_ne!(bgs[0], fg);
+        // Selected and inverse without a theme: the two swaps cancel (as before themes).
+        let (inv_bgs, inv_fg) = selected_colours(true, ThemeOverrides::default());
+        assert_eq!((inv_bgs[0], inv_fg), (fg, bgs[0]));
+
+        // With selection colours, both kinds of cell look selected the same way.
+        let theme = ThemeOverrides {
+            selection_background: Some(Rgb { r: 0, g: 0, b: 255 }),
+            selection_foreground: Some(Rgb {
+                r: 255,
+                g: 255,
+                b: 0,
+            }),
+            cursor_text: None,
+        };
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let yellow = [1.0, 1.0, 0.0, 1.0];
+        assert_eq!(selected_colours(false, theme), (vec![blue], yellow));
+        assert_eq!(selected_colours(true, theme), (vec![blue], yellow));
+    }
+
+    #[test]
+    fn a_selection_background_alone_keeps_the_text_colour_readable() {
+        let theme = ThemeOverrides {
+            selection_background: Some(Rgb { r: 0, g: 0, b: 255 }),
+            ..ThemeOverrides::default()
+        };
+        // The text keeps its own (un-inverted) colour on the selection, for inverse cells too.
+        let (_, plain) = selected_colours(false, theme);
+        let (_, inverse) = selected_colours(true, theme);
+        assert_eq!(plain, inverse);
+        assert_ne!(
+            inverse,
+            [0.0, 0.0, 1.0, 1.0],
+            "not the selection colour itself"
+        );
+    }
+
+    #[test]
+    fn the_themes_cursor_text_colour_is_used() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"a\r");
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_theme(ThemeOverrides {
+            cursor_text: Some(Rgb { r: 0, g: 255, b: 0 }),
+            ..ThemeOverrides::default()
+        });
+        let options = FrameOptions::default();
+        let frame = builder.build(&grid, &mut glyphs, &options).clone();
+        assert_eq!(frame.glyphs[0].color, [0.0, 1.0, 0.0, 1.0]);
     }
 
     #[test]

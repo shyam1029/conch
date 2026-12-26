@@ -22,6 +22,12 @@ public func configConfirmPaste() -> Bool {
 public func configCreateIfMissing() -> Bool {
     __swift_bridge__$config_create_if_missing()
 }
+public func configSetDarkAppearance(_ dark: Bool) {
+    __swift_bridge__$config_set_dark_appearance(dark)
+}
+public func configWindowSize(_ scale: Double) -> WindowSize {
+    __swift_bridge__$config_window_size(scale).intoSwiftRepr()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -62,6 +68,45 @@ extension __swift_bridge__$Option$CursorRect {
             return __swift_bridge__$Option$CursorRect(is_some: true, val: v.intoFfiRepr())
         } else {
             return __swift_bridge__$Option$CursorRect(is_some: false, val: __swift_bridge__$CursorRect())
+        }
+    }
+}
+public struct WindowSize {
+    public var width: Double
+    public var height: Double
+
+    public init(width: Double,height: Double) {
+        self.width = width
+        self.height = height
+    }
+
+    @inline(__always)
+    func intoFfiRepr() -> __swift_bridge__$WindowSize {
+        { let val = self; return __swift_bridge__$WindowSize(width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$WindowSize {
+    @inline(__always)
+    func intoSwiftRepr() -> WindowSize {
+        { let val = self; return WindowSize(width: val.width, height: val.height); }()
+    }
+}
+extension __swift_bridge__$Option$WindowSize {
+    @inline(__always)
+    func intoSwiftRepr() -> Optional<WindowSize> {
+        if self.is_some {
+            return self.val.intoSwiftRepr()
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    static func fromSwiftRepr(_ val: Optional<WindowSize>) -> __swift_bridge__$Option$WindowSize {
+        if let v = val {
+            return __swift_bridge__$Option$WindowSize(is_some: true, val: v.intoFfiRepr())
+        } else {
+            return __swift_bridge__$Option$WindowSize(is_some: false, val: __swift_bridge__$WindowSize())
         }
     }
 }
@@ -186,6 +231,18 @@ extension TerminalSurfaceRefMut {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
 
+    public func applyConfig() {
+        __swift_bridge__$TerminalSurface$apply_config(ptr)
+    }
+
+    public func adjustFontSize(_ steps: Int32) {
+        __swift_bridge__$TerminalSurface$adjust_font_size(ptr, steps)
+    }
+
+    public func resetFontSize() {
+        __swift_bridge__$TerminalSurface$reset_font_size(ptr)
+    }
+
     public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
         __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
     }
@@ -212,10 +269,6 @@ extension TerminalSurfaceRef {
 
     public func setFocused(_ focused: Bool) {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
-    }
-
-    public func applyConfig() {
-        __swift_bridge__$TerminalSurface$apply_config(ptr)
     }
 
     public func selectionText() -> Optional<RustString> {

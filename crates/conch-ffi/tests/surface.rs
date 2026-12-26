@@ -370,3 +370,30 @@ fn a_triple_click_selects_the_line_for_copying() {
         surface.selection_text()
     );
 }
+
+#[test]
+fn the_text_size_changes_per_terminal_and_resets() {
+    if !has_gpu() {
+        return;
+    }
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 5"));
+    assert!(eventually(|| surface.columns() > 0), "grid known");
+    let normal = surface.columns();
+    surface.adjust_font_size(6);
+    assert!(
+        eventually(|| surface.columns() < normal),
+        "bigger text, fewer columns"
+    );
+    surface.adjust_font_size(-6);
+    surface.adjust_font_size(-2);
+    assert!(
+        eventually(|| surface.columns() > normal),
+        "smaller text, more columns"
+    );
+    surface.reset_font_size();
+    assert!(
+        eventually(|| surface.columns() == normal),
+        "back to the config's size"
+    );
+}

@@ -15,7 +15,7 @@ use conch_pty::{Pty, WindowSize};
 use conch_vt::{
     CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
     MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
-    Terminal, UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
+    Terminal, TerminalColors, UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
@@ -87,6 +87,8 @@ pub struct TerminalSettings {
     pub cursor_blink: bool,
     /// Which Option keys act as Alt.
     pub option_as_alt: OptionAsAlt,
+    /// The theme's colours (default foreground, background, cursor, palette).
+    pub colors: TerminalColors,
 }
 
 /// What happened to a paste (see [`Session::paste`]).
@@ -184,8 +186,8 @@ enum Message {
     Focus(bool),
     /// A request for the selected text.
     SelectionText(Sender<Option<String>>),
-    /// New settings from the config file.
-    Configure(TerminalSettings),
+    /// New settings from the config file (boxed: the palette makes them large).
+    Configure(Box<TerminalSettings>),
     /// New window size.
     Resize(GridSize),
     /// Request for the screen text; the answer goes back on the included channel.
@@ -421,7 +423,7 @@ impl Session {
     ///
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn configure(&self, settings: TerminalSettings) -> Result<(), SessionError> {
-        self.send(Message::Configure(settings))
+        self.send(Message::Configure(Box::new(settings)))
     }
 
     /// Tells programs that asked for focus reports (mode 1004) that the window gained or lost
@@ -1026,6 +1028,7 @@ fn io_loop(
                 grab = Grab::None;
             }
             Message::Configure(settings) => {
+                let settings = *settings;
                 // Only what changed: re-applying the default cursor would undo a program's
                 // cursor-blink choice, and re-applying scrollback is pointless.
                 let before = applied.replace(settings);
@@ -1040,6 +1043,10 @@ fn io_loop(
                     changed(&mut renderer, &mut terminal, events);
                 }
                 keys.set_option_as_alt(settings.option_as_alt);
+                if before.is_none_or(|b| b.colors != settings.colors) {
+                    terminal.set_colors(&settings.colors);
+                    changed(&mut renderer, &mut terminal, events);
+                }
             }
             Message::SelectionText(reply) => {
                 // The requester may have given up waiting; then the answer is simply dropped.
@@ -2197,11 +2204,47 @@ mod key_tests {
                 cursor_style: conch_vt::CursorStyle::Bar,
                 cursor_blink: false,
                 option_as_alt: conch_vt::OptionAsAlt::Both,
+                colors: conch_vt::TerminalColors::default(),
             })
             .expect("configure");
         session.write_input(b"\r".to_vec()).expect("input");
         wait_for_screen(&session, "DONE");
         let bar = session.scrollbar().expect("scrollbar");
         assert_eq!(bar.total, bar.len, "no history kept: {bar:?}");
+    }
+
+    #[test]
+    fn theme_colours_reach_the_running_terminal() {
+        // Asks for the background colour (OSC 11) once told to, and prints the reply readably.
+        let session = Session::spawn(
+            sh(
+                "stty raw -echo; printf READY; dd bs=1 count=1 2>/dev/null >/dev/null; \
+                printf '\\033]11;?\\033\\\\'; dd bs=1 count=25 2>/dev/null | tr '\\033' E; \
+                printf ' END'; sleep 5",
+            ),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        let colors = conch_vt::TerminalColors {
+            background: Some(conch_vt::Rgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56,
+            }),
+            ..conch_vt::TerminalColors::default()
+        };
+        session
+            .configure(TerminalSettings {
+                scrollback_lines: 1000,
+                cursor_style: conch_vt::CursorStyle::Block,
+                cursor_blink: false,
+                option_as_alt: conch_vt::OptionAsAlt::No,
+                colors,
+            })
+            .expect("configure");
+        session.write_input(b"x".to_vec()).expect("input");
+        let screen = wait_for_screen(&session, "END");
+        assert!(screen.contains("rgb:1212/3434/5656"), "{screen}");
     }
 }

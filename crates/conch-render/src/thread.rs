@@ -118,6 +118,14 @@ pub enum RenderMsg {
     /// Text being composed with an input method (drawn at the cursor, underlined), or `None` when
     /// composition ends.
     Preedit(Option<String>),
+    /// The font or padding changed: fonts are rebuilt with the font factory (at the current
+    /// scale) and the grid is recomputed with `padding_pt` points of padding.
+    Refont {
+        /// The new padding, in points.
+        padding_pt: f64,
+    },
+    /// The theme's selection and cursor-text colours (see [`crate::ThemeOverrides`]).
+    Theme(crate::ThemeOverrides),
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
     Flush(Sender<u64>),
@@ -283,6 +291,8 @@ struct Loop<P, S> {
     visible: bool,
     focused: bool,
     preedit: Option<String>,
+    /// The theme's renderer colours, kept for a builder made later.
+    theme: crate::ThemeOverrides,
     blink: BlinkTimer,
     /// Something changed since the last frame.
     dirty: bool,
@@ -310,6 +320,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             visible: true,
             focused: true,
             preedit: None,
+            theme: crate::ThemeOverrides::default(),
             blink,
             dirty: false,
             retry_at: None,
@@ -403,6 +414,21 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 self.preedit = text;
                 self.dirty = true;
             }
+            RenderMsg::Refont { padding_pt } => {
+                self.config.padding_pt = padding_pt;
+                // Rebuilt on the next resize; redo the current one (unless a newer one waits).
+                self.glyphs = None;
+                if let (Some((width, height)), Some(scale)) = (self.surface_size, self.scale) {
+                    self.pending_resize.get_or_insert((width, height, scale));
+                }
+            }
+            RenderMsg::Theme(theme) => {
+                self.theme = theme;
+                if let Some(builder) = &mut self.builder {
+                    builder.set_theme(theme);
+                }
+                self.dirty = true;
+            }
             RenderMsg::Flush(done) => flushes.push(done),
             RenderMsg::Shutdown => return false,
         }
@@ -420,6 +446,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             } else {
                 let mut builder = FrameBuilder::new(cell);
                 builder.set_preedit(self.preedit.clone());
+                builder.set_theme(self.theme);
                 self.builder = Some(builder);
             }
             self.scale = Some(scale);

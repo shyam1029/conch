@@ -170,3 +170,263 @@ fn creating_the_file_for_opening_doesnt_change_the_settings() {
         "creating the file isn't loading it"
     );
 }
+
+#[test]
+fn a_font_that_isnt_installed_is_a_warning() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "font-family = \"No Such Font Xyzzy\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert!(
+        !report.has_errors() && report.applied(),
+        "{}",
+        report.messages()
+    );
+    assert!(
+        report.messages().contains("No Such Font Xyzzy"),
+        "{}",
+        report.messages()
+    );
+    write(&path, "font-family = \"Menlo\"\n");
+    assert_eq!(config::reload_from(&path).messages(), "");
+}
+
+#[test]
+fn a_rejected_file_doesnt_warn_about_its_font() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "font-family = \"Menlo\"\n");
+    config::load_at_launch_from(&path);
+    write(
+        &path,
+        "font-family = \"No Such Font Xyzzy\"\nfont-size = \"big\"\n",
+    );
+    let report = config::reload_from(&path);
+    assert!(!report.applied());
+    assert!(
+        !report.messages().contains("No Such Font"),
+        "{}",
+        report.messages()
+    );
+}
+
+#[test]
+fn a_bundled_theme_colours_the_terminal_and_the_selection() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"Rose Pine\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert_eq!(report.messages(), "", "a known theme");
+    let settings = config::terminal_settings();
+    assert_eq!(
+        settings.colors.background,
+        Some(conch_vt::Rgb {
+            r: 0x19,
+            g: 0x17,
+            b: 0x24
+        })
+    );
+    assert_eq!(
+        settings.colors.palette[1],
+        Some(conch_vt::Rgb {
+            r: 0xeb,
+            g: 0x6f,
+            b: 0x92
+        })
+    );
+    let overrides = config::theme_overrides();
+    assert_eq!(
+        overrides.selection_background,
+        Some(conch_vt::Rgb {
+            r: 0x40,
+            g: 0x3d,
+            b: 0x52
+        })
+    );
+}
+
+#[test]
+fn a_theme_pair_follows_the_appearance() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"light:Rose Pine Dawn,dark:Rose Pine\"\n");
+    config::set_dark_appearance(false);
+    config::load_at_launch_from(&path);
+    let light = config::terminal_settings().colors.background;
+    config::set_dark_appearance(true);
+    let dark = config::terminal_settings().colors.background;
+    assert_eq!(
+        dark,
+        Some(conch_vt::Rgb {
+            r: 0x19,
+            g: 0x17,
+            b: 0x24
+        })
+    );
+    assert_ne!(light, dark);
+}
+
+#[test]
+fn an_unknown_theme_warns_and_keeps_the_default_colours() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"No Such Theme\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert!(!report.has_errors() && report.applied());
+    assert!(
+        report.messages().contains("No Such Theme"),
+        "{}",
+        report.messages()
+    );
+    assert_eq!(
+        config::terminal_settings().colors,
+        conch_vt::TerminalColors::default()
+    );
+}
+
+#[test]
+fn a_theme_file_next_to_the_config_is_found() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(
+        &dir.path().join("themes").join("Mine"),
+        "background = #010203\n",
+    );
+    write(&path, "theme = \"Mine\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert_eq!(report.messages(), "");
+    assert_eq!(
+        config::terminal_settings().colors.background,
+        Some(conch_vt::Rgb { r: 1, g: 2, b: 3 })
+    );
+}
+
+#[test]
+fn every_theme_colour_goes_to_its_place() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(
+        &dir.path().join("themes").join("Seven"),
+        "background = #000001\nforeground = #000002\ncursor-color = #000003\ncursor-text = #000004\nselection-background = #000005\nselection-foreground = #000006\npalette = 9=#000007\n",
+    );
+    write(&path, "theme = \"Seven\"\n");
+    assert_eq!(config::load_at_launch_from(&path).messages(), "");
+    let rgb = |b| Some(conch_vt::Rgb { r: 0, g: 0, b });
+    let colors = config::terminal_settings().colors;
+    assert_eq!(
+        (
+            colors.background,
+            colors.foreground,
+            colors.cursor,
+            colors.palette[9]
+        ),
+        (rgb(1), rgb(2), rgb(3), rgb(7))
+    );
+    assert_eq!(colors.palette[1], None);
+    let overrides = config::theme_overrides();
+    assert_eq!(
+        (
+            overrides.cursor_text,
+            overrides.selection_background,
+            overrides.selection_foreground
+        ),
+        (rgb(4), rgb(5), rgb(6))
+    );
+}
+
+#[test]
+fn both_halves_of_a_theme_pair_are_checked() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "theme = \"light:Rose Pine Dawn,dark:Rose Pyne\"\n");
+    config::set_dark_appearance(false);
+    let report = config::load_at_launch_from(&path);
+    assert!(
+        report.messages().contains("Rose Pyne"),
+        "{}",
+        report.messages()
+    );
+}
+
+#[test]
+fn theme_files_are_read_once_per_load() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    let theme = dir.path().join("themes").join("Mine");
+    std::fs::create_dir(dir.path().join("themes")).expect("mkdir");
+    write(&theme, "background = #010101\n");
+    write(&path, "theme = \"Mine\"\n");
+    config::load_at_launch_from(&path);
+    // Changed (or half-saved) after loading: what's in effect stays until the next reload.
+    write(&theme, "background = nope\n");
+    let rgb = Some(conch_vt::Rgb { r: 1, g: 1, b: 1 });
+    assert_eq!(config::terminal_settings().colors.background, rgb);
+    write(&theme, "background = #020202\n");
+    config::reload_from(&path);
+    let rgb = Some(conch_vt::Rgb { r: 2, g: 2, b: 2 });
+    assert_eq!(config::terminal_settings().colors.background, rgb);
+}
+
+#[test]
+fn a_new_window_fits_the_configured_columns_and_rows() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    for (font_size, padding) in [
+        (13.0, 4.0),
+        (14.0, 6.0),
+        (11.5, 2.5),
+        (17.0, 0.0),
+        (9.0, 10.0),
+    ] {
+        write(
+            &path,
+            &format!(
+                "window-columns = 100\nwindow-rows = 30\nwindow-padding = {padding}\n\
+                 font-size = {font_size}\n"
+            ),
+        );
+        config::load_at_launch_from(&path);
+        for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let size = config::window_content_size(scale);
+            // As the view measures itself: points to pixels, rounded.
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "small positive sizes"
+            )]
+            let (w_px, h_px) = (
+                (size.width * scale).round() as u32,
+                (size.height * scale).round() as u32,
+            );
+            let cell = conch_font::FontSet::new("Menlo", font_size * scale).metrics();
+            let grid = conch_render::grid_for(w_px, h_px, scale, padding, &cell);
+            let context = format!(
+                "{font_size} pt, padding {padding}, at {scale}x: {} x {} pt",
+                size.width, size.height
+            );
+            assert_eq!((grid.cols, grid.rows), (100, 30), "{context}");
+            // No more than a pixel or so beyond the cells and padding.
+            let pad = conch_render::padding_px(padding, scale);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "1 to 3"
+            )]
+            let slack = scale.ceil() as u32;
+            assert!(w_px - (100 * cell.width + 2 * pad) <= slack, "{context}");
+            assert!(h_px - (30 * cell.height + 2 * pad) <= slack, "{context}");
+        }
+    }
+}

@@ -1,0 +1,153 @@
+//! The terminal surface following config changes (font size, padding). These tests change the
+//! process-wide config, so they live in their own test binary (process) and take turns.
+
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use conch_ffi::TerminalSurface;
+use conch_render::{GpuContext, GpuError};
+use objc2_quartz_core::CAMetalLayer;
+
+/// Whether this machine has a GPU; without one the test is skipped, unless CI requires it.
+fn has_gpu() -> bool {
+    match GpuContext::new() {
+        Ok(_) => true,
+        Err(GpuError::NoDevice) if std::env::var_os("CONCH_REQUIRE_METAL").is_none() => {
+            eprintln!("no Metal device: test skipped");
+            false
+        }
+        Err(err) => panic!("Metal unavailable: {err}"),
+    }
+}
+
+fn eventually(mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn sh(script: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", script]);
+    command
+}
+
+/// The config is process-wide: these tests take turns for their whole run.
+static TURN: Mutex<()> = Mutex::new(());
+
+fn turn() -> MutexGuard<'static, ()> {
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Loads `text` as the config in effect (the process-wide config the surface reads).
+fn use_config(dir: &tempfile::TempDir, text: &str) {
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, text).expect("write config");
+    conch_ffi::config::load_at_launch_from(&path);
+}
+
+#[test]
+fn a_reloaded_config_changes_the_font_size_and_padding_live() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    use_config(&dir, "font-size = 13\nwindow-padding = 4\n");
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 5"));
+    assert!(eventually(|| surface.columns() > 0), "grid known");
+    let normal = surface.columns();
+    use_config(&dir, "font-size = 20\nwindow-padding = 4\n");
+    surface.apply_config();
+    assert!(
+        eventually(|| surface.columns() < normal),
+        "bigger font from the config"
+    );
+    let bigger = surface.columns();
+    use_config(&dir, "font-size = 20\nwindow-padding = 40\n");
+    surface.apply_config();
+    assert!(
+        eventually(|| surface.columns() < bigger),
+        "more padding, fewer columns"
+    );
+}
+
+#[test]
+fn a_size_set_in_one_terminal_outlives_reloads_until_reset() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    use_config(&dir, "font-size = 13\n");
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 5"));
+    assert!(eventually(|| surface.columns() > 0), "grid known");
+    let normal = surface.columns();
+    surface.adjust_font_size(7);
+    assert!(
+        eventually(|| surface.columns() < normal),
+        "bigger text applied"
+    );
+    let pinned = surface.columns();
+    use_config(&dir, "font-size = 11\n");
+    surface.apply_config();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(surface.columns(), pinned, "the terminal's own size stays");
+    surface.reset_font_size();
+    assert!(
+        eventually(|| surface.columns() > pinned),
+        "back to the config's 11 pt"
+    );
+}
+
+#[test]
+fn stepping_back_to_the_config_size_follows_the_config_again() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    use_config(&dir, "font-size = 13\n");
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 5"));
+    assert!(eventually(|| surface.columns() > 0), "grid known");
+    let normal = surface.columns();
+    surface.adjust_font_size(1);
+    surface.adjust_font_size(-1);
+    use_config(&dir, "font-size = 20\n");
+    surface.apply_config();
+    assert!(
+        eventually(|| surface.columns() < normal),
+        "following the config again"
+    );
+}
+
+#[test]
+fn a_step_past_the_smallest_size_pins_nothing() {
+    let _turn = turn();
+    if !has_gpu() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    use_config(&dir, "font-size = 4\n");
+    let mut surface =
+        TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, sh("sleep 5"));
+    assert!(eventually(|| surface.columns() > 0), "grid known");
+    let tiny = surface.columns();
+    // Already the smallest: this step changes nothing, so the terminal keeps following the config.
+    surface.adjust_font_size(-1);
+    use_config(&dir, "font-size = 20\n");
+    surface.apply_config();
+    assert!(
+        eventually(|| surface.columns() < tiny),
+        "the config's new size applies"
+    );
+}

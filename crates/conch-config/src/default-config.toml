@@ -9,13 +9,18 @@
 # The font family name, as shown in Font Book. Characters it lacks come from fallback fonts.
 # font-family = "Menlo"
 
-# The font size in points (4 to 200).
+# The font size in points (4 to 200). View > Make Text Bigger / Smaller (⌘= / ⌘−) changes it
+# for one terminal; Make Text Normal Size (⌘0) goes back to this.
 # font-size = 13
 
 # --- Look ---
 
 # The colour theme: one name, or a pair that follows the system's light/dark appearance,
-# for example "light:GitHub Light,dark:Dracula".
+# for example "light:Rose Pine Dawn,dark:Rose Pine". Bundled: Catppuccin Latte, Catppuccin
+# Mocha, GitHub Light Default, GitHub Dark Default, One Half Light, One Half Dark, Rose Pine
+# Dawn, Rose Pine, TokyoNight Day, TokyoNight. Your own themes (Ghostty's theme format) go in
+# the "themes" folder next to this file, named as the file is named; after editing one, save
+# this file or use Reload Config to see it.
 # theme = "default"
 
 # The cursor shape: "block", "bar" or "underline".

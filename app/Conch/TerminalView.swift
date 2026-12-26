@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import SwiftUI
 
 /// A view showing one terminal running the user's login shell, and taking its keyboard and
 /// input-method input.
@@ -14,13 +13,30 @@ import SwiftUI
 final class TerminalView: NSView {
     /// Called when the shell exits, with its exit code.
     var onExit: ((Int32) -> Void)?
+    /// Called when this terminal gets keyboard focus (its window tracks the focused terminal).
+    var onFocus: (() -> Void)?
 
     private var surface: TerminalSurface?
 
-    /// Applies the reloaded config's terminal settings (scrollback, default cursor,
-    /// Option-as-Alt).
+    /// Applies the reloaded config: terminal settings (scrollback, default cursor,
+    /// Option-as-Alt), font and padding.
     func applyConfig() {
         surface?.applyConfig()
+    }
+
+    /// View > Make Text Bigger (⌘+, or ⌘=): this terminal only, until Make Text Normal Size.
+    @objc func makeTextBigger(_ sender: Any?) {
+        surface?.adjustFontSize(1)
+    }
+
+    /// View > Make Text Smaller (⌘−).
+    @objc func makeTextSmaller(_ sender: Any?) {
+        surface?.adjustFontSize(-1)
+    }
+
+    /// View > Make Text Normal Size (⌘0): back to the config's `font-size`.
+    @objc func makeTextNormalSize(_ sender: Any?) {
+        surface?.resetFontSize()
     }
     private var pollTimer: Timer?
     private var observers: [NSObjectProtocol] = []
@@ -28,8 +44,8 @@ final class TerminalView: NSView {
     private var reportedRendererStopped = false
     /// Starting failed once; don't try again on every resize.
     private var startFailed = false
-    /// This view's terminal is finished (its shell exited, its window closed, or SwiftUI removed
-    /// the view): never start another one, even if a late resize arrives.
+    /// This view's terminal is finished (its shell exited, or its window closed or let it go):
+    /// never start another one, even if a late resize arrives.
     private var ended = false
     /// The visibility last sent (the render thread starts out assuming visible).
     private var lastVisible = true
@@ -175,8 +191,8 @@ final class TerminalView: NSView {
             }
             observers.append(observer)
         }
-        // A window closed with its close button isn't always removed from the view hierarchy
-        // right away (SwiftUI may keep it): stop the shell when it closes.
+        // A closed window isn't always taken out of the view hierarchy right away: stop the shell
+        // when it closes (its window controller ends it too).
         watch(NSWindow.willCloseNotification) { $0.end() }
         watch(NSWindow.didBecomeKeyNotification) { $0.surface?.setFocused(true) }
         watch(NSWindow.didResignKeyNotification) { view in
@@ -308,6 +324,13 @@ extension TerminalView {
             keyDown(with: event)
             return true
         }
+        // ⌘= (⌘+ without Shift on many layouts) makes text bigger too; the menu item is ⌘+.
+        if flags.intersection([.command, .shift, .option, .control]) == .command,
+            event.charactersIgnoringModifiers == "="
+        {
+            makeTextBigger(nil)
+            return true
+        }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -318,6 +341,14 @@ extension TerminalView {
         if selector == #selector(cancelOperation(_:)) && hasMarkedText() {
             cancelComposition()
         }
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocus?()
+        }
+        return accepted
     }
 
     /// Losing keyboard focus ends any composition (cancelled, as Terminal.app does).
@@ -592,25 +623,6 @@ extension TerminalView: @preconcurrency NSTextInputClient {
 
     private static func plainText(_ string: Any) -> String {
         (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
-    }
-}
-
-/// `TerminalView` in SwiftUI. Closes its window when the shell exits.
-struct TerminalViewRepresentable: NSViewRepresentable {
-    func makeNSView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: .zero)
-        view.onExit = { [weak view] _ in
-            view?.window?.close()
-        }
-        TerminalViews.shared.add(view)
-        return view
-    }
-
-    func updateNSView(_ nsView: TerminalView, context: Context) {}
-
-    static func dismantleNSView(_ nsView: TerminalView, coordinator: ()) {
-        nsView.onExit = nil
-        nsView.end()
     }
 }
 
