@@ -13,6 +13,7 @@ mod mouse;
 mod paste;
 mod render;
 mod screen_text;
+mod search;
 mod selection;
 mod terminal;
 pub mod unicode;
@@ -25,6 +26,7 @@ pub use render::{
     Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
+pub use search::{Search, SearchMatch, SearchStatus};
 pub use terminal::{
     CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, MAX_TITLE_BYTES,
     SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal, TerminalColors,
