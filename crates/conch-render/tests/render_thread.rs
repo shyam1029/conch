@@ -193,6 +193,55 @@ fn fonts_are_rebuilt_only_when_the_scale_changes() {
 }
 
 #[test]
+fn a_font_change_rebuilds_the_fonts_and_reports_the_new_grid() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Resize {
+        width: 800,
+        height: 480,
+        scale: 2.0,
+    });
+    h.thread.flush();
+    let _ = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first grid");
+    h.sender.send(RenderMsg::Refont { padding_pt: 10.0 });
+    h.thread.flush();
+    assert_eq!(
+        *h.font_scales.lock().expect("lock"),
+        vec![2.0, 2.0],
+        "rebuilt at the same scale"
+    );
+    let (grid, _) = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("new grid");
+    assert_eq!(grid, conch_render::grid_for(800, 480, 2.0, 10.0, &CELL));
+}
+
+#[test]
+fn a_font_change_before_the_first_resize_applies_with_it() {
+    let h = harness(SLOW_BLINK);
+    h.sender.send(RenderMsg::Refont { padding_pt: 6.0 });
+    h.sender.send(RenderMsg::Resize {
+        width: 800,
+        height: 480,
+        scale: 2.0,
+    });
+    h.thread.flush();
+    let (grid, _) = h
+        .grid_sizes
+        .recv_timeout(Duration::from_secs(5))
+        .expect("grid");
+    assert_eq!(grid, conch_render::grid_for(800, 480, 2.0, 6.0, &CELL));
+    assert_eq!(
+        *h.font_scales.lock().expect("lock"),
+        vec![2.0],
+        "built once"
+    );
+}
+
+#[test]
 fn frames_are_drawn_and_every_state_is_given_back() {
     let h = harness(SLOW_BLINK);
     h.sender.send(RenderMsg::Resize {

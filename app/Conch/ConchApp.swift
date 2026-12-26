@@ -31,6 +31,24 @@ struct ConchApp: App {
         // About 80 x 24 cells of 13 pt Menlo.
         .defaultSize(width: 660, height: 420)
         .commands {
+            CommandGroup(before: .toolbar) {
+                // Sent to the focused terminal (the first responder), so each terminal has its
+                // own size.
+                Button("Make Text Bigger") {
+                    NSApp.sendAction(#selector(TerminalView.makeTextBigger(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("=", modifiers: .command)
+                Button("Make Text Smaller") {
+                    NSApp.sendAction(#selector(TerminalView.makeTextSmaller(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("-", modifiers: .command)
+                Button("Make Text Normal Size") {
+                    NSApp.sendAction(
+                        #selector(TerminalView.makeTextNormalSize(_:)), to: nil, from: nil)
+                }
+                .keyboardShortcut("0", modifiers: .command)
+                Divider()
+            }
             CommandGroup(after: .appSettings) {
                 Button("Open Config File") { AppConfig.shared.openFile() }
                     .keyboardShortcut(",", modifiers: .command)

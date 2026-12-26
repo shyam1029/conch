@@ -82,7 +82,11 @@ mod ffi {
         #[swift_bridge(swift_name = "pollExitCode")]
         fn poll_exit_code(&mut self) -> Option<i32>;
         #[swift_bridge(swift_name = "applyConfig")]
-        fn apply_config(&self);
+        fn apply_config(&mut self);
+        #[swift_bridge(swift_name = "adjustFontSize")]
+        fn adjust_font_size(&mut self, steps: i32);
+        #[swift_bridge(swift_name = "resetFontSize")]
+        fn reset_font_size(&mut self);
         #[swift_bridge(swift_name = "selectionText")]
         fn selection_text(&self) -> Option<String>;
         #[swift_bridge(swift_name = "hasSelection")]

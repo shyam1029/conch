@@ -118,6 +118,12 @@ pub enum RenderMsg {
     /// Text being composed with an input method (drawn at the cursor, underlined), or `None` when
     /// composition ends.
     Preedit(Option<String>),
+    /// The font or padding changed: fonts are rebuilt with the font factory (at the current
+    /// scale) and the grid is recomputed with `padding_pt` points of padding.
+    Refont {
+        /// The new padding, in points.
+        padding_pt: f64,
+    },
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
     Flush(Sender<u64>),
@@ -402,6 +408,14 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 }
                 self.preedit = text;
                 self.dirty = true;
+            }
+            RenderMsg::Refont { padding_pt } => {
+                self.config.padding_pt = padding_pt;
+                // Rebuilt on the next resize; redo the current one (unless a newer one waits).
+                self.glyphs = None;
+                if let (Some((width, height)), Some(scale)) = (self.surface_size, self.scale) {
+                    self.pending_resize.get_or_insert((width, height, scale));
+                }
             }
             RenderMsg::Flush(done) => flushes.push(done),
             RenderMsg::Shutdown => return false,

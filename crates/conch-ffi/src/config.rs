@@ -131,13 +131,30 @@ pub fn create_if_missing(path: &Path) -> std::io::Result<()> {
 }
 
 fn report(path: &Path, loaded: &Loaded, applied: bool) -> ConfigReport {
-    let messages: Vec<String> = loaded.diagnostics.iter().map(ToString::to_string).collect();
+    let mut messages: Vec<String> = loaded.diagnostics.iter().map(ToString::to_string).collect();
+    if let Some(warning) = font_warning(&loaded.config.font_family) {
+        messages.push(warning);
+    }
     ConfigReport {
         path: path.display().to_string(),
         messages: messages.join("\n"),
         has_errors: loaded.has_errors(),
         applied,
     }
+}
+
+/// A warning when `family` can't be used (not installed, or not monospaced): Conch then uses the
+/// system's monospaced font.
+fn font_warning(family: &str) -> Option<String> {
+    conch_font::FontSet::new(family, conch_font::DEFAULT_SIZE_PX)
+        .fell_back()
+        .then(|| {
+            format!(
+                "warning: font-family \"{}\" isn't installed or isn't monospaced; using the \
+                 system's monospaced font",
+                family.escape_debug()
+            )
+        })
 }
 
 /// `copy-on-select`.

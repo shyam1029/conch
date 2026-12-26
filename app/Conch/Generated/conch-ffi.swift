@@ -186,6 +186,18 @@ extension TerminalSurfaceRefMut {
         __swift_bridge__$TerminalSurface$poll_exit_code(ptr).intoSwiftRepr()
     }
 
+    public func applyConfig() {
+        __swift_bridge__$TerminalSurface$apply_config(ptr)
+    }
+
+    public func adjustFontSize(_ steps: Int32) {
+        __swift_bridge__$TerminalSurface$adjust_font_size(ptr, steps)
+    }
+
+    public func resetFontSize() {
+        __swift_bridge__$TerminalSurface$reset_font_size(ptr)
+    }
+
     public func scroll(_ delta_y: Double, _ precise: Bool, _ momentum: Bool, _ began: Bool, _ modifier_flags: UInt64, _ x_px: Double, _ y_px: Double) {
         __swift_bridge__$TerminalSurface$scroll(ptr, delta_y, precise, momentum, began, modifier_flags, x_px, y_px)
     }
@@ -212,10 +224,6 @@ extension TerminalSurfaceRef {
 
     public func setFocused(_ focused: Bool) {
         __swift_bridge__$TerminalSurface$set_focused(ptr, focused)
-    }
-
-    public func applyConfig() {
-        __swift_bridge__$TerminalSurface$apply_config(ptr)
     }
 
     public func selectionText() -> Optional<RustString> {

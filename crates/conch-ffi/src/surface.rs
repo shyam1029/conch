@@ -23,11 +23,26 @@ use objc2_quartz_core::CAMetalLayer;
 
 use crate::ffi::CursorRect;
 
-/// The font until settings exist (M2).
-const FONT_FAMILY: &str = "Menlo";
-const FONT_POINTS: f64 = 13.0;
-/// Space around the text, in points.
-const PADDING_POINTS: f64 = 4.0;
+/// The terminal's font: the config's family, and its size unless changed for this terminal with
+/// ⌘+ / ⌘−. Shared with the render thread's font factory, which reads it when it builds fonts.
+#[derive(Debug, Clone, PartialEq)]
+struct FontSpec {
+    family: String,
+    points: f64,
+}
+
+/// Text sizes a terminal can be set to (⌘+ / ⌘−), in points; the config allows the same range.
+const FONT_POINTS_RANGE: std::ops::RangeInclusive<f64> = 4.0..=200.0;
+
+/// The font, size and padding from the config in effect.
+fn configured_font() -> (FontSpec, f64) {
+    let config = crate::config::current();
+    let font = FontSpec {
+        family: config.font_family,
+        points: config.font_size,
+    };
+    (font, config.window_padding)
+}
 
 /// Counters the render thread updates and the main thread reads.
 #[derive(Debug, Default)]
@@ -43,6 +58,8 @@ struct Stats {
     cell: [AtomicU32; 2],
     /// The backing scale factor last sent (`f64` bits; 0 before the first resize).
     scale: AtomicU64,
+    /// The padding in points (`f64` bits), as the render thread uses it.
+    padding_pt: AtomicU64,
 }
 
 impl Stats {
@@ -54,7 +71,10 @@ impl Stats {
             height: load(&self.drawable[1]),
             cell_width: load(&self.cell[0]),
             cell_height: load(&self.cell[1]),
-            padding: padding_px(PADDING_POINTS, self.scale()),
+            padding: padding_px(
+                f64::from_bits(self.padding_pt.load(Ordering::Relaxed)),
+                self.scale(),
+            ),
         }
     }
 
@@ -103,6 +123,12 @@ struct Running {
     session: Session,
     exit_code: Option<i32>,
     scroll: ScrollAccumulator,
+    /// The font the render thread builds (see [`FontSpec`]).
+    font: Arc<std::sync::Mutex<FontSpec>>,
+    /// The size set for this terminal with ⌘+ / ⌘−, if any (it outlives config reloads).
+    size_override: Option<f64>,
+    /// The padding in effect, in points.
+    padding_pt: f64,
 }
 
 /// One terminal drawn into a view's `CAMetalLayer`.
@@ -408,14 +434,74 @@ impl TerminalSurface {
         let _ = running.session.scroll(event, geometry);
     }
 
-    /// Applies the current config's terminal settings (after the config file was reloaded).
-    pub fn apply_config(&self) {
-        if let Ok(running) = &self.running {
-            // Fails only if the session has already stopped.
-            let _ = running
-                .session
-                .configure(crate::config::terminal_settings());
+    /// Applies the current config (after the config file was reloaded): the terminal's own
+    /// settings, and the font family, size (unless changed for this terminal) and padding.
+    pub fn apply_config(&mut self) {
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        // Fails only if the session has already stopped.
+        let _ = running
+            .session
+            .configure(crate::config::terminal_settings());
+        let (mut font, padding_pt) = configured_font();
+        if let Some(points) = running.size_override {
+            font.points = points;
         }
+        Self::set_font(running, &self.stats, font, padding_pt);
+    }
+
+    /// Makes the text `steps` points bigger (or smaller, if negative) in this terminal only. The
+    /// size stays until [`reset_font_size`](Self::reset_font_size), even across config reloads.
+    pub fn adjust_font_size(&mut self, steps: i32) {
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        let current = running
+            .font
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .points;
+        let points = (current + f64::from(steps))
+            .clamp(*FONT_POINTS_RANGE.start(), *FONT_POINTS_RANGE.end());
+        running.size_override = Some(points);
+        let mut font = running
+            .font
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        font.points = points;
+        let padding_pt = running.padding_pt;
+        Self::set_font(running, &self.stats, font, padding_pt);
+    }
+
+    /// Goes back to the config's text size (⌘0).
+    pub fn reset_font_size(&mut self) {
+        let Ok(running) = &mut self.running else {
+            return;
+        };
+        running.size_override = None;
+        let (font, padding_pt) = configured_font();
+        Self::set_font(running, &self.stats, font, padding_pt);
+    }
+
+    /// Switches to `font` and `padding_pt` if either changed: the render thread rebuilds its fonts
+    /// and grid, and the shell gets the new size.
+    fn set_font(running: &mut Running, stats: &Stats, font: FontSpec, padding_pt: f64) {
+        let mut current = running
+            .font
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *current == font && running.padding_pt.to_bits() == padding_pt.to_bits() {
+            return;
+        }
+        *current = font;
+        drop(current);
+        running.padding_pt = padding_pt;
+        stats
+            .padding_pt
+            .store(padding_pt.to_bits(), Ordering::Relaxed);
+        running.sender.send(RenderMsg::Refont { padding_pt });
     }
 
     /// The visible screen as text (tests and diagnostics), or `None` if the terminal isn't
@@ -473,9 +559,9 @@ impl TerminalSurface {
     }
 }
 
-/// The glyph source and cell metrics at `scale` pixels per point.
-fn fonts(scale: f64) -> (CoreTextSource, CellMetrics) {
-    let fonts = FontSet::new(FONT_FAMILY, FONT_POINTS * scale);
+/// The glyph source and cell metrics for `font` at `scale` pixels per point.
+fn build_fonts(font: &FontSpec, scale: f64) -> (CoreTextSource, CellMetrics) {
+    let fonts = FontSet::new(&font.family, font.points * scale);
     let cell = fonts.metrics();
     (CoreTextSource::new(fonts), cell)
 }
@@ -496,8 +582,14 @@ fn start(
 
     // The session starts at the grid the render thread will report (same rules: `grid_for`), so
     // its first report doesn't change the shell's size.
-    let cell = FontSet::new(FONT_FAMILY, FONT_POINTS * sane_scale(scale)).metrics();
-    let grid = grid_for(width_px, height_px, scale, PADDING_POINTS, &cell);
+    let (font, padding_pt) = configured_font();
+    let cell = FontSet::new(&font.family, font.points * sane_scale(scale)).metrics();
+    let grid = grid_for(width_px, height_px, scale, padding_pt, &cell);
+    stats
+        .padding_pt
+        .store(padding_pt.to_bits(), Ordering::Relaxed);
+    let shared_font = Arc::new(std::sync::Mutex::new(font));
+    let factory_font = Arc::clone(&shared_font);
 
     let (sender, receiver) = render_channel();
     let (session, give_back) =
@@ -514,7 +606,13 @@ fn start(
         sender.clone(),
         RenderConfig {
             surface,
-            fonts: Box::new(fonts),
+            fonts: Box::new(move |scale| {
+                let font = factory_font
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                build_fonts(&font, scale)
+            }),
             give_back: Box::new(move |state| give_back.give_back(state)),
             on_grid_size: Box::new(move |grid, cell| {
                 grid_stats.columns.store(grid.cols, Ordering::Relaxed);
@@ -524,7 +622,7 @@ fn start(
                 // Fails only once the session has stopped; nothing to resize then.
                 let _ = resizer.resize(grid);
             }),
-            padding_pt: PADDING_POINTS,
+            padding_pt,
             blink_interval: BlinkTimer::DEFAULT_INTERVAL,
         },
     )
@@ -540,6 +638,9 @@ fn start(
         session,
         exit_code: None,
         scroll: ScrollAccumulator::default(),
+        font: shared_font,
+        size_override: None,
+        padding_pt,
     })
 }
 

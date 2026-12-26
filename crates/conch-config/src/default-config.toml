@@ -9,7 +9,8 @@
 # The font family name, as shown in Font Book. Characters it lacks come from fallback fonts.
 # font-family = "Menlo"
 
-# The font size in points (4 to 200).
+# The font size in points (4 to 200). View > Make Text Bigger / Smaller (⌘= / ⌘−) changes it
+# for one terminal; Make Text Normal Size (⌘0) goes back to this.
 # font-size = 13
 
 # --- Look ---

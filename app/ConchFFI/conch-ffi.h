@@ -46,6 +46,8 @@ void __swift_bridge__$TerminalSurface$set_visible(void* self, bool visible);
 void __swift_bridge__$TerminalSurface$set_focused(void* self, bool focused);
 struct __private__OptionI32 __swift_bridge__$TerminalSurface$poll_exit_code(void* self);
 void __swift_bridge__$TerminalSurface$apply_config(void* self);
+void __swift_bridge__$TerminalSurface$adjust_font_size(void* self, int32_t steps);
+void __swift_bridge__$TerminalSurface$reset_font_size(void* self);
 void* __swift_bridge__$TerminalSurface$selection_text(void* self);
 bool __swift_bridge__$TerminalSurface$has_selection(void* self);
 uint64_t __swift_bridge__$TerminalSurface$frames_presented(void* self);

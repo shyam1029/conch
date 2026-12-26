@@ -17,10 +17,25 @@ final class TerminalView: NSView {
 
     private var surface: TerminalSurface?
 
-    /// Applies the reloaded config's terminal settings (scrollback, default cursor,
-    /// Option-as-Alt).
+    /// Applies the reloaded config: terminal settings (scrollback, default cursor,
+    /// Option-as-Alt), font and padding.
     func applyConfig() {
         surface?.applyConfig()
+    }
+
+    /// View > Make Text Bigger (⌘=): this terminal only, until Make Text Normal Size.
+    @objc func makeTextBigger(_ sender: Any?) {
+        surface?.adjustFontSize(1)
+    }
+
+    /// View > Make Text Smaller (⌘−).
+    @objc func makeTextSmaller(_ sender: Any?) {
+        surface?.adjustFontSize(-1)
+    }
+
+    /// View > Make Text Normal Size (⌘0): back to the config's `font-size`.
+    @objc func makeTextNormalSize(_ sender: Any?) {
+        surface?.resetFontSize()
     }
     private var pollTimer: Timer?
     private var observers: [NSObjectProtocol] = []

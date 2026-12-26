@@ -170,3 +170,24 @@ fn creating_the_file_for_opening_doesnt_change_the_settings() {
         "creating the file isn't loading it"
     );
 }
+
+#[test]
+fn a_font_that_isnt_installed_is_a_warning() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "font-family = \"No Such Font Xyzzy\"\n");
+    let report = config::load_at_launch_from(&path);
+    assert!(
+        !report.has_errors() && report.applied(),
+        "{}",
+        report.messages()
+    );
+    assert!(
+        report.messages().contains("No Such Font Xyzzy"),
+        "{}",
+        report.messages()
+    );
+    write(&path, "font-family = \"Menlo\"\n");
+    assert_eq!(config::reload_from(&path).messages(), "");
+}
