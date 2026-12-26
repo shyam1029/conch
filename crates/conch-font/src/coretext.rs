@@ -14,16 +14,19 @@
 //! contrast boost to match Terminal.app's weight is judged on screen when text is first drawn
 //! in the window (M1 T9).
 
+use std::ptr::NonNull;
+
 use objc2_core_foundation::{
-    CFArray, CFAttributedString, CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGFloat,
+    CFArray, CFAttributedString, CFBoolean, CFDictionary, CFRange, CFRetained, CFString, CFType,
+    CGFloat, CGPoint, CGRect,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGColorSpace,
     CGContext, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB,
 };
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun, kCTFontAttributeName,
-    kCTForegroundColorFromContextAttributeName,
+    CTFont, CTFontOrientation, CTFontSymbolicTraits, CTLine, CTLineBoundsOptions, CTRun,
+    kCTFontAttributeName, kCTForegroundColorFromContextAttributeName,
 };
 
 use crate::atlas::AtlasFormat;
@@ -36,6 +39,9 @@ const MARGIN: CGFloat = 1.0;
 /// Longest grapheme drawn, in characters. libghostty-vt keeps far fewer per cell; anything longer
 /// is junk from a program and isn't worth shaping.
 const MAX_GRAPHEME_CHARS: usize = 128;
+
+/// The longest run shaped at once, in cells (a row; longer runs are drawn cell by cell).
+const MAX_SHAPED_CELLS: usize = 1024;
 
 /// A [`GlyphSource`] that draws with a [`FontSet`] through CoreText, falling back to other
 /// installed fonts for characters the font set lacks.
@@ -72,11 +78,6 @@ impl CoreTextSource {
 }
 
 impl GlyphSource for CoreTextSource {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "bitmap bounds are small, checked against max_side before converting"
-    )]
     fn rasterize(&mut self, grapheme: &str, style: FontStyle) -> Option<RasterGlyph> {
         if grapheme.is_empty() || grapheme.chars().nth(MAX_GRAPHEME_CHARS).is_some() {
             return None;
@@ -89,6 +90,107 @@ impl GlyphSource for CoreTextSource {
         if !(bounds.size.width > 0.0 && bounds.size.height > 0.0) {
             return None; // nothing visible (a space), or NaN
         }
+        let colour = uses_colour_font(&line);
+        self.bitmap(bounds, colour, |context, x, y| {
+            CGContext::set_text_position(Some(context), x, y);
+            // SAFETY: valid line and context; drawing writes only into the context's own bitmap.
+            unsafe { line.draw(context) };
+        })
+    }
+
+    /// Shapes an ASCII run as one CoreText line and keeps the result only if it's one glyph
+    /// per cell, in order, from `style`'s own font (no fallback font, no reordering): then a
+    /// ligature is a spacer glyph followed by a glyph reaching back over it.
+    fn shape(&mut self, cells: &[&str], style: FontStyle) -> Option<Vec<u16>> {
+        let printable = |c: &&str| c.len() == 1 && c.as_bytes()[0].is_ascii_graphic();
+        if cells.is_empty() || cells.len() > MAX_SHAPED_CELLS || !cells.iter().all(printable) {
+            return None;
+        }
+        let font = self.fonts.font(style);
+        // SAFETY: a valid font; read-only getter.
+        if unsafe { font.symbolic_traits() }.contains(CTFontSymbolicTraits::TraitColorGlyphs) {
+            return None;
+        }
+        let line = make_line(&cells.concat(), &self.fonts, style)?;
+        // SAFETY: CTLineGetGlyphRuns returns an array of CTRun objects (documented).
+        let runs: CFRetained<CFArray<CTRun>> =
+            unsafe { CFRetained::cast_unchecked(line.glyph_runs()) };
+        let mut runs = runs.iter();
+        let (Some(run), None) = (runs.next(), runs.next()) else {
+            return None; // several runs: a fallback font or a style change
+        };
+        if !run_uses_font(&run, font) {
+            return None;
+        }
+        // SAFETY: a valid run; read-only getter.
+        let count = usize::try_from(unsafe { run.glyph_count() }).ok()?;
+        if count != cells.len() {
+            return None;
+        }
+        let mut glyphs = vec![0_u16; count];
+        let mut indices: Vec<isize> = vec![0; count];
+        let all = CFRange {
+            location: 0,
+            length: 0,
+        };
+        // SAFETY: both buffers hold `count` entries, the run's glyph count; a zero-length range
+        // asks for all of them (CTRun.h).
+        unsafe {
+            run.glyphs(all, NonNull::new(glyphs.as_mut_ptr())?);
+            run.string_indices(all, NonNull::new(indices.as_mut_ptr())?);
+        }
+        let in_order = indices
+            .iter()
+            .enumerate()
+            .all(|(i, &index)| usize::try_from(index).is_ok_and(|index| index == i));
+        in_order.then_some(glyphs)
+    }
+
+    fn rasterize_glyph(&mut self, id: u16, style: FontStyle) -> Option<RasterGlyph> {
+        let font = self.fonts.font(style);
+        let mut glyph = id;
+        // SAFETY: one glyph and NULL for the per-glyph rects; returns the overall bounds.
+        let bounds = unsafe {
+            font.bounding_rects_for_glyphs(
+                CTFontOrientation::Default,
+                NonNull::from(&mut glyph),
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+        if !(bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+            return None; // nothing visible (a ligature's spacer), or NaN
+        }
+        self.bitmap(bounds, false, |context, x, y| {
+            let mut position = CGPoint { x, y };
+            // SAFETY: one glyph at one position, drawn into the context's own bitmap.
+            unsafe {
+                font.draw_glyphs(
+                    NonNull::from(&mut glyph),
+                    NonNull::from(&mut position),
+                    1,
+                    context,
+                );
+            }
+        })
+    }
+}
+
+impl CoreTextSource {
+    /// Draws something with outline `bounds` (relative to its origin on the baseline, y up)
+    /// into a bitmap with a margin, `draw` getting the origin's place in the bitmap. Coverage
+    /// unless `colour`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "bitmap bounds are small, checked against max_side before converting"
+    )]
+    fn bitmap(
+        &self,
+        bounds: CGRect,
+        colour: bool,
+        draw: impl FnOnce(&CGContext, CGFloat, CGFloat),
+    ) -> Option<RasterGlyph> {
         let x0 = (bounds.origin.x - MARGIN).floor();
         let y0 = (bounds.origin.y - MARGIN).floor();
         let x1 = (bounds.origin.x + bounds.size.width + MARGIN).ceil();
@@ -100,8 +202,8 @@ impl GlyphSource for CoreTextSource {
             return None; // absurd (hostile or broken) bounds
         }
         let (width, height) = (width as u32, height as u32);
-        let mut pixels = draw(&line, width, height, -x0, -y0)?;
-        let format = if uses_colour_font(&line) {
+        let mut pixels = render(width, height, |context| draw(context, -x0, -y0))?;
+        let format = if colour {
             AtlasFormat::Bgra8
         } else {
             // Keep only the alpha (coverage), compacting in place.
@@ -169,15 +271,26 @@ fn uses_colour_font(line: &CTLine) -> bool {
     })
 }
 
-/// Draws `line` in white into a new `width` × `height` premultiplied BGRA bitmap, with the line
-/// origin at (`origin_x`, `origin_y`) from the bitmap's bottom-left. Rows come out top first.
-fn draw(
-    line: &CTLine,
-    width: u32,
-    height: u32,
-    origin_x: CGFloat,
-    origin_y: CGFloat,
-) -> Option<Vec<u8>> {
+/// Whether `run` is drawn with `font` (not a fallback font CoreText substituted).
+fn run_uses_font(run: &CTRun, font: &CTFont) -> bool {
+    // SAFETY: a CoreText-owned constant string, valid for the process lifetime.
+    let font_key = unsafe { kCTFontAttributeName };
+    // SAFETY: a run's attributes map CFString keys to CF objects (documented).
+    let attributes: CFRetained<CFDictionary<CFString, CFType>> =
+        unsafe { CFRetained::cast_unchecked(run.attributes()) };
+    attributes
+        .get(font_key)
+        .and_then(|value| value.downcast::<CTFont>().ok())
+        .is_some_and(|used| {
+            // SAFETY: valid fonts; read-only getters.
+            let (a, b) = unsafe { (used.post_script_name(), font.post_script_name()) };
+            a.to_string() == b.to_string()
+        })
+}
+
+/// Draws in white (with `draw`) into a new `width` × `height` premultiplied BGRA bitmap whose
+/// origin is its bottom-left. Rows come out top first.
+fn render(width: u32, height: u32, draw: impl FnOnce(&CGContext)) -> Option<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     // SAFETY: a CoreGraphics-owned constant string, valid for the process lifetime.
     let srgb = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
@@ -194,9 +307,7 @@ fn draw(
     CGContext::set_allows_font_smoothing(c, false);
     CGContext::set_should_smooth_fonts(c, false);
     CGContext::set_rgb_fill_color(c, 1.0, 1.0, 1.0, 1.0);
-    CGContext::set_text_position(c, origin_x, origin_y);
-    // SAFETY: valid line and context; drawing writes only into the context's own bitmap.
-    unsafe { line.draw(&context) };
+    draw(&context);
     let data = CGBitmapContextGetData(c).cast::<u8>().cast_const();
     let stride = CGBitmapContextGetBytesPerRow(c);
     if data.is_null() || stride < w * 4 {
@@ -419,6 +530,48 @@ mod tests {
         let mut junk = String::from("e");
         junk.extend(std::iter::repeat_n('\u{301}', 200));
         assert_eq!(source.rasterize(&junk, FontStyle::Regular), None);
+    }
+
+    #[test]
+    fn ascii_runs_shape_to_one_glyph_per_cell() {
+        let mut s = source();
+        let glyphs = s
+            .shape(&["a", "b", "a"], FontStyle::Regular)
+            .expect("shaped");
+        assert_eq!(glyphs.len(), 3);
+        assert_eq!(glyphs[0], glyphs[2], "the same letter, the same glyph");
+        assert_ne!(glyphs[0], glyphs[1]);
+        assert_eq!(
+            s.shape(&["\u{e9}", "x"], FontStyle::Regular),
+            None,
+            "ASCII only"
+        );
+        assert_eq!(s.shape(&[], FontStyle::Regular), None);
+    }
+
+    #[test]
+    fn a_shaped_glyph_draws_like_its_character() {
+        let mut s = source();
+        let id = s.shape(&["g", "x"], FontStyle::Regular).expect("shaped")[0];
+        let by_id = s.rasterize_glyph(id, FontStyle::Regular).expect("bitmap");
+        let by_char = s.rasterize("g", FontStyle::Regular).expect("bitmap");
+        assert_eq!(
+            (
+                by_id.width,
+                by_id.height,
+                by_id.left,
+                by_id.top,
+                by_id.format
+            ),
+            (
+                by_char.width,
+                by_char.height,
+                by_char.left,
+                by_char.top,
+                by_char.format
+            )
+        );
+        assert_eq!(by_id.pixels, by_char.pixels);
     }
 
     #[test]

@@ -449,6 +449,9 @@ impl TerminalSurface {
         running
             .sender
             .send(RenderMsg::Theme(crate::config::theme_overrides()));
+        running
+            .sender
+            .send(RenderMsg::Ligatures(crate::config::font_ligatures()));
         let (mut font, padding_pt) = configured_font();
         if let Some(points) = running.size_override {
             font.points = points;
@@ -712,6 +715,7 @@ fn start(
     )
     .map_err(|err| format!("can't start drawing: {err}"))?;
     sender.send(RenderMsg::Theme(crate::config::theme_overrides()));
+    sender.send(RenderMsg::Ligatures(crate::config::font_ligatures()));
     sender.send(RenderMsg::Resize {
         width: width_px,
         height: height_px,

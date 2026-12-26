@@ -287,6 +287,11 @@ pub fn background_rgb() -> u32 {
     u32::from(color.r) << 16 | u32::from(color.g) << 8 | u32::from(color.b)
 }
 
+/// `font-ligatures`.
+pub fn font_ligatures() -> bool {
+    current().font_ligatures
+}
+
 /// `copy-on-select`.
 pub fn copy_on_select() -> bool {
     current().copy_on_select

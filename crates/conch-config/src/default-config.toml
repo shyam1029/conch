@@ -13,6 +13,10 @@
 # for one terminal; Make Text Normal Size (⌘0) goes back to this.
 # font-size = 13
 
+# Draw the font's ligatures (such as -> or != as one symbol) in coding fonts that have them;
+# the cursor shows a ligature's characters separately.
+# font-ligatures = true
+
 # --- Look ---
 
 # The colour theme: one name, or a pair that follows the system's light/dark appearance,

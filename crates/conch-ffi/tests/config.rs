@@ -453,3 +453,16 @@ fn the_themes_background_reaches_the_app() {
     config::reload_from(&path);
     assert_eq!(config::background_rgb(), 0x19_1724);
 }
+
+#[test]
+fn font_ligatures_reach_the_renderer_setting() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(&path, "font-ligatures = false\n");
+    config::load_at_launch_from(&path);
+    assert!(!config::font_ligatures());
+    write(&path, "font-ligatures = true\n");
+    config::reload_from(&path);
+    assert!(config::font_ligatures());
+}

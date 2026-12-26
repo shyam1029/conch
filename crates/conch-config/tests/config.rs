@@ -52,6 +52,7 @@ copy-on-select = false
 option-as-alt = "left"
 confirm-paste = false
 unfocused-split-opacity = 0.6
+font-ligatures = false
 "#,
     );
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
@@ -74,6 +75,7 @@ unfocused-split-opacity = 0.6
     );
     assert_eq!((config.window_columns, config.window_rows), (120, 40));
     assert!((config.unfocused_split_opacity - 0.6).abs() < f64::EPSILON);
+    assert!(!config.font_ligatures);
     assert!(!config.copy_on_select);
     assert_eq!(config.option_as_alt, OptionAsAlt::Left);
     assert!(!config.confirm_paste);

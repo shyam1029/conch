@@ -27,6 +27,10 @@ pub const DEFAULT_FILE: &str = include_str!("default-config.toml");
 
 /// Every option, with its value (the defaults are in [`Config::default`]).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is an on/off option of the config file"
+)]
 pub struct Config {
     /// `font-family`: the font family name.
     pub font_family: String,
@@ -55,6 +59,9 @@ pub struct Config {
     /// `unfocused-split-opacity`: how visible the panes without focus are, when a tab is split
     /// (1 = not dimmed).
     pub unfocused_split_opacity: f64,
+    /// `font-ligatures`: draw the font's ligatures (such as `->` as an arrow) in coding fonts
+    /// that have them.
+    pub font_ligatures: bool,
 }
 
 impl Default for Config {
@@ -73,6 +80,7 @@ impl Default for Config {
             option_as_alt: OptionAsAlt::No,
             confirm_paste: true,
             unfocused_split_opacity: 0.85,
+            font_ligatures: true,
         }
     }
 }
@@ -171,7 +179,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 13] = [
+    pub const KEYS: [&str; 14] = [
         "font-family",
         "font-size",
         "theme",
@@ -185,6 +193,7 @@ impl Config {
         "option-as-alt",
         "confirm-paste",
         "unfocused-split-opacity",
+        "font-ligatures",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -289,6 +298,7 @@ impl Config {
             }
             "confirm-paste" => self.confirm_paste = boolean(item)?,
             "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
+            "font-ligatures" => self.font_ligatures = boolean(item)?,
             _ => return Ok(false),
         }
         Ok(true)
