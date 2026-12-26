@@ -25,6 +25,12 @@ public func configCreateIfMissing() -> Bool {
 public func configSetDarkAppearance(_ dark: Bool) {
     __swift_bridge__$config_set_dark_appearance(dark)
 }
+public func configWindowWidth(_ scale: Double) -> Double {
+    __swift_bridge__$config_window_width(scale)
+}
+public func configWindowHeight(_ scale: Double) -> Double {
+    __swift_bridge__$config_window_height(scale)
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double

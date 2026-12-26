@@ -377,3 +377,31 @@ fn theme_files_are_read_once_per_load() {
     let rgb = Some(conch_vt::Rgb { r: 2, g: 2, b: 2 });
     assert_eq!(config::terminal_settings().colors.background, rgb);
 }
+
+#[test]
+fn a_new_window_fits_the_configured_columns_and_rows() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(
+        &path,
+        "window-columns = 100\nwindow-rows = 30\nwindow-padding = 6\nfont-size = 14\n",
+    );
+    config::load_at_launch_from(&path);
+    for scale in [1.0, 2.0, 1.5] {
+        let (width, height) = config::window_content_size(scale);
+        // As the view measures itself: points to pixels, rounded.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (w_px, h_px) = (
+            (width * scale).round() as u32,
+            (height * scale).round() as u32,
+        );
+        let cell = conch_font::FontSet::new("Menlo", 14.0 * scale).metrics();
+        let grid = conch_render::grid_for(w_px, h_px, scale, 6.0, &cell);
+        assert_eq!(
+            (grid.cols, grid.rows),
+            (100, 30),
+            "at {scale}x: {width} x {height} pt"
+        );
+    }
+}

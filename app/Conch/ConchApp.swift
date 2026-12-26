@@ -2,7 +2,8 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// The app's entry point: one window with a terminal running the login shell.
+/// The app's entry point: menus and app-wide settings. Terminal windows are AppKit windows
+/// (`TerminalWindows`), opened at launch and with File > New Window.
 @main
 struct ConchApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
@@ -25,12 +26,17 @@ struct ConchApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Conch") {
-            ContentView()
+        // Terminal windows aren't SwiftUI scenes, but an App needs one: a settings scene opens
+        // only from its menu item, which the config items below replace (a settings window comes
+        // in M4).
+        Settings {
+            EmptyView()
         }
-        // About 80 x 24 cells of 13 pt Menlo.
-        .defaultSize(width: 660, height: 420)
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Window") { TerminalWindows.shared.newWindow() }
+                    .keyboardShortcut("n", modifiers: .command)
+            }
             CommandGroup(before: .toolbar) {
                 // Sent to the focused terminal (the first responder), so each terminal has its
                 // own size.
@@ -50,7 +56,7 @@ struct ConchApp: App {
                 .keyboardShortcut("0", modifiers: .command)
                 Divider()
             }
-            CommandGroup(after: .appSettings) {
+            CommandGroup(replacing: .appSettings) {
                 Button("Open Config File") { AppConfig.shared.openFile() }
                     .keyboardShortcut(",", modifiers: .command)
                 Button("Reload Config") { AppConfig.shared.reload(userInitiated: true) }
@@ -62,7 +68,8 @@ struct ConchApp: App {
     }
 }
 
-/// Quits when the last window closes (it closes when its shell exits).
+/// Opens the first window at launch; quits when the last window closes (a window closes when
+/// its last shell exits).
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Secure Keyboard Entry, switched on only while Conch is the active app.
@@ -74,6 +81,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             secureInput.appDidBecomeActive()
         }
         AppConfig.shared.start()
+        TerminalWindows.shared.newWindow()
+    }
+
+    /// Clicking the Dock icon with no window open opens one.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows && TerminalWindows.shared.count == 0 {
+            TerminalWindows.shared.newWindow()
+        }
+        return true
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

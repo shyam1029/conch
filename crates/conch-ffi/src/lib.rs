@@ -66,6 +66,10 @@ mod ffi {
         fn config_create_if_missing() -> bool;
         #[swift_bridge(swift_name = "configSetDarkAppearance")]
         fn config_set_dark_appearance(dark: bool);
+        #[swift_bridge(swift_name = "configWindowWidth")]
+        fn config_window_width(scale: f64) -> f64;
+        #[swift_bridge(swift_name = "configWindowHeight")]
+        fn config_window_height(scale: f64) -> f64;
     }
 
     extern "Rust" {
@@ -190,6 +194,17 @@ fn config_copy_on_select() -> bool {
 /// Swift: `configSetDarkAppearance(_:)`: which half of a `light:…,dark:…` theme applies.
 fn config_set_dark_appearance(dark: bool) {
     config::set_dark_appearance(dark);
+}
+
+/// Swift: `configWindowWidth(_:)`: a new window's content width in points (see
+/// [`config::window_content_size`]).
+fn config_window_width(scale: f64) -> f64 {
+    config::window_content_size(scale).0
+}
+
+/// Swift: `configWindowHeight(_:)`: a new window's content height in points.
+fn config_window_height(scale: f64) -> f64 {
+    config::window_content_size(scale).1
 }
 
 /// Swift: `configConfirmPaste()`.

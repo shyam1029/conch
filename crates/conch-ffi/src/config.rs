@@ -255,6 +255,25 @@ pub fn theme_overrides() -> conch_render::ThemeOverrides {
     }
 }
 
+/// The content size, in points, of a new window showing the config's `window-columns` by
+/// `window-rows` cells (with its font and padding) at `scale` pixels per point. Rounded up, so the
+/// view's pixel size fits exactly that many cells.
+pub fn window_content_size(scale: f64) -> (f64, f64) {
+    let config = current();
+    let scale = conch_render::sane_scale(scale);
+    let cell = conch_font::FontSet::new(&config.font_family, config.font_size * scale).metrics();
+    let padding = f64::from(conch_render::padding_px(config.window_padding, scale));
+    let points = |cells: u16, cell_px: u32| {
+        let px = f64::from(cells) * f64::from(cell_px) + 2.0 * padding;
+        // A hair under, so floating-point noise doesn't add a point.
+        ((px - 1e-6) / scale).ceil()
+    };
+    (
+        points(config.window_columns, cell.width),
+        points(config.window_rows, cell.height),
+    )
+}
+
 /// `copy-on-select`.
 pub fn copy_on_select() -> bool {
     current().copy_on_select
