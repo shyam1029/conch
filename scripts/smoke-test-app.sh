@@ -63,11 +63,12 @@ wait "${PID}" 2>/dev/null || true
 version="$(grep -E '^Conch [0-9.]+ \(libghostty-vt [0-9.]+\)$' "${OUT}" || true)"
 # The first window fits the config's window-columns x window-rows (the defaults: 80 x 24).
 frame="$(grep -E '^Conch: first frame presented \(80x24\)$' "${OUT}" || true)"
-notices="${APP}/Contents/Resources/ThirdPartyThemes.md"
-if [[ ! -s "${notices}" ]]; then
-    echo "smoke test failed: the app has no theme licence notices (${notices})" >&2
-    exit 1
-fi
+for notices in LICENSE.txt ThirdPartyNotices.md ThirdPartyThemes.md; do
+    if [[ ! -s "${APP}/Contents/Resources/${notices}" ]]; then
+        echo "smoke test failed: the app has no ${notices} (licence notices)" >&2
+        exit 1
+    fi
+done
 if [[ -n "${version}" && -n "${frame}" && -f "${CONFIG}" && "$(reloads)" -ge 2 ]]; then
     echo "smoke test passed: ${version}; ${frame#Conch: }; config created and reloaded"
 else

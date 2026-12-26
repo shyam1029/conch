@@ -16,7 +16,7 @@ crate-type = ["lib", "staticlib"]
 workspace = true
 
 [dependencies]
-conch-config = { version = "0.1.0", path = "../conch-config" }
+conch-config = { version = "0.2.0", path = "../conch-config" }
 conch-core = { path = "../conch-core" }
 conch-font = { path = "../conch-font" }
 conch-render = { path = "../conch-render" }

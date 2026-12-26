@@ -4,6 +4,50 @@ All notable changes to Conch are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+A daily driver: a config file, themes and fonts, tabs and splits, profiles, find, and windows that
+come back. The first public pre-release: an unsigned build for Apple Silicon, macOS 14 or later
+(see the README for opening it the first time).
+
+### Added
+
+- **Config file** `~/.config/conch/config.toml` (or under `$XDG_CONFIG_HOME`), created on first
+  launch with every option explained; mistakes are reported with their line and column, and the
+  rest still applies. **Saving applies it at once** to every terminal (Conch > Reload Config,
+  ⌘⇧, does too; Open Config File, ⌘,).
+- **Fonts:** `font-family`, `font-size`, `window-padding`; ⌘+ / ⌘− / ⌘0 change the text size in
+  one terminal. **Ligatures** for fonts that have them (`font-ligatures`).
+- **Themes:** 10 built in (Catppuccin Latte and Mocha, GitHub Light and Dark Default, One Half
+  Light and Dark, Rose Pine Dawn and Rose Pine, TokyoNight Day and TokyoNight), your own in
+  Ghostty's theme format, and a `light:…,dark:…` pair that follows the system appearance.
+- **Windows and tabs:** File > New Window (⌘N) sized by `window-columns` × `window-rows`, native
+  macOS tabs (⌘T, ⌘⇧[ / ⌘⇧], ⌘1–9); the title shows the running program; closing or quitting
+  asks first while programs are running.
+- **Splits:** Split Right (⌘D) and Split Down (⌘⇧D), draggable dividers, moving between panes
+  (⌘⌥ arrows), zoom (⌘⇧↵), dimmed unfocused panes (`unfocused-split-opacity`).
+- **Find** in the scrollback (⌘F, ⌘G / ⌘⇧G), with every match highlighted.
+- **Profiles:** `[profile.<name>]` sections with their own font, theme, command, folder and
+  environment; `default-profile`; File > New Tab / New Window with Profile.
+- **Restoring windows:** the windows, tabs and splits open when Conch quits come back at launch,
+  each terminal in the folder it was in, with a new shell (`restore-windows`).
+- **Selection and mouse:** Edit > Select All (⌘A); a right-click (or Control-click) menu with
+  Copy, Paste, Select All, Split and Find; dragging a selection past the edge scrolls; sideways
+  scrolling for programs that track the mouse.
+- **Keys:** with the kitty keyboard protocol, unused ⌘ combinations and lone modifier keys are
+  reported to programs that ask; Return after a Korean syllable commits it and sends Return.
+- **App icon.**
+
+### Changed
+
+- Input to the shell never blocks, and at most 4 MB waits for a program that isn't reading; a
+  paste past that is refused with a notice.
+- Bracketed paste a crashed program left on is turned off when the shell is back.
+
+### Fixed
+
+- A starting terminal no longer takes the focus from another one.
+
 ## [0.1.0] - 2026-12-25
 
 First pixels: a working terminal window on macOS. Source only; public pre-release builds start
@@ -39,4 +83,5 @@ with 0.2.0.
 - **Robustness:** a program that stops reading its input can't freeze the terminal (input goes
   through a writer thread with a bounded queue).
 
+[0.2.0]: https://github.com/shyam1029/conch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shyam1029/conch/releases/tag/v0.1.0
