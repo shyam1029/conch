@@ -439,7 +439,7 @@ fn a_surface_finds_text() {
         sh("printf 'abc\\nxyz abc\\nREADY'; sleep 5"),
     );
     assert!(eventually(|| surface.columns() > 0), "started");
-    surface.find("abc".to_owned());
+    surface.find("abc".to_owned(), false);
     assert!(
         eventually(|| surface.search_total() == 2),
         "{}",
@@ -448,6 +448,20 @@ fn a_surface_finds_text() {
     assert_eq!(surface.search_selected(), -1, "nothing selected yet");
     surface.find_next();
     assert!(eventually(|| surface.search_selected() == 0));
+    surface.find("a.c$".to_owned(), true);
+    assert!(eventually(|| surface.search_total() == 2));
+    let mut marks = None;
+    assert!(eventually(|| {
+        marks = surface
+            .search_marks(0)
+            .filter(|marks| marks.rows() == [0, 1]);
+        marks.is_some()
+    }));
+    let marks = marks.expect("marks");
+    assert!(surface.search_marks(marks.generation()).is_none(), "seen");
+    assert_eq!(marks.total(), surface.scroll_position().total);
+    surface.find("(".to_owned(), true);
+    assert!(eventually(|| surface.is_search_invalid()));
     surface.end_find();
     assert!(eventually(|| surface.search_total() == 0));
 }

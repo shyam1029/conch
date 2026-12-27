@@ -21,6 +21,10 @@ All notable changes to Conch are listed here. The format follows
   ⌘⇧W closes the window; ⌘Home, ⌘End, ⌘PgUp, ⌘PgDn, ⇧PgUp and ⇧PgDn scroll (full-screen programs
   still get ⇧PgUp / ⇧PgDn); ⌘E finds the selection; ⌘⇧↑ / ⌘⇧↓ jump between commands like
   ⌘↑ / ⌘↓. ⇧PgUp and ⇧PgDn used to reach programs outside full screen too.
+- **Regex find:** a `.*` button in the find bar (⌥⌘R) searches with a regular expression, across
+  wrapped lines.
+- **Scrollbar:** each pane has one, following macOS's "Show scroll bars" setting, with a mark for
+  every find match (click to go there). `scrollbar = "never"` turns it off.
 
 ## [0.3.0] - 2026-12-27
 

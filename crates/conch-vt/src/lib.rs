@@ -26,14 +26,14 @@ pub use block::{BlockStatus, CommandBlock};
 pub use clipboard::{ClipboardAnswer, ClipboardRead, ClipboardReader, MAX_CLIPBOARD_WRITE_BYTES};
 pub use error::Error;
 pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt, is_text_char};
-pub use link::Link;
+pub use link::{Link, Placed};
 pub use mouse::{MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry};
 pub use paste::{encode_focus, encode_paste, paste_is_safe};
 pub use render::{
     Cell, CellWidth, Cells, Colors, Cursor, CursorCell, CursorStyle, Dirty, MAX_CELL_CODEPOINTS,
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
-pub use search::{SearchMatch, SearchMut, SearchStatus};
+pub use search::{MatchRows, SearchMatch, SearchMut, SearchStatus};
 pub use semantic::{ScreenPoint, SemanticEvent, SemanticKind, TrackedRef};
 pub use terminal::{
     CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, DesktopNotification, GridSize,

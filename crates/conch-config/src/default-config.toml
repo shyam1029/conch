@@ -79,6 +79,11 @@
 # knowing; keep "ask" unless you trust everything you run.
 # clipboard-read = "ask"
 
+# The scrollbar at the right of each pane: "system" shows it as macOS's "Show scroll bars"
+# setting says (Appearance), "never" hides it. There's none without history or in full-screen
+# programs. While the find bar is open, it also marks where the matches are.
+# scrollbar = "system"
+
 # --- Commands and notifications ---
 
 # Mark each command in the terminal (needs shell integration): a line above its prompt, a bar

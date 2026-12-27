@@ -27,6 +27,7 @@ mod escape;
 mod finder;
 mod folder;
 mod notices;
+mod regex_search;
 mod scroll;
 mod session;
 mod shell;
@@ -35,7 +36,7 @@ mod shell_integration;
 pub use clipboard::{ClipboardAccess, ClipboardRequest};
 pub use commands::{CommandSnapshot, FinishedCommand, Which, format_duration};
 pub use error::SessionError;
-pub use finder::{HighlightSink, SearchState};
+pub use finder::{HighlightSink, MAX_MARK_ROWS, SearchMarks, SearchState};
 pub use scroll::ScrollAccumulator;
 pub use session::{
     BlockSink, Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session,

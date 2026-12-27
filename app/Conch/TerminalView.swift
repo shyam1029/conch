@@ -237,6 +237,7 @@ final class TerminalView: NSView {
             self.keyUpMonitor = nil
         }
         stopAutoscroll()
+        stopFollowingScroll()
         stopWatchingWindow()
         cancelComposition()
         denyClipboardPrompt()
@@ -358,6 +359,7 @@ final class TerminalView: NSView {
         }
         serveClipboardRequest()
         updateLinkHover()
+        onScrollbarUpdate?()
         if let code = surface?.pollExitCode() {
             end()
             onExit?(code)
@@ -431,19 +433,22 @@ final class TerminalView: NSView {
     /// The find bar's last text, so reopening it (or Find Next) searches for it again.
     var lastFindText = ""
 
-    /// Finds `text` on screen and in the scrollback, highlighting the matches.
+    /// Finds `text` on screen and in the scrollback, highlighting the matches (as a regular
+    /// expression while the find bar's `.*` is on).
     func find(_ text: String) {
-        surface?.find(text)
+        surface?.find(text, FindBar.regex)
     }
 
     /// Selects the next (older) match and scrolls to it.
     func findNext() {
         surface?.findNext()
+        followScroll()
     }
 
     /// Selects the previous (newer) match and scrolls to it.
     func findPrevious() {
         surface?.findPrevious()
+        followScroll()
     }
 
     /// Closes the search: no more highlights.
@@ -452,14 +457,68 @@ final class TerminalView: NSView {
     }
 
     /// The search's progress for the find bar: matches found, the selected one's place (newest
-    /// first, or nil), and whether it's still looking through the scrollback.
-    func searchStatus() -> (total: Int, selected: Int?, searching: Bool) {
-        guard let surface else { return (0, nil, false) }
+    /// first, or nil), whether it's still looking through the scrollback, and why the regular
+    /// expression can't be used, if it can't.
+    func searchStatus() -> (total: Int, selected: Int?, searching: Bool, problem: String?) {
+        guard let surface else { return (0, nil, false, nil) }
         let selected = surface.searchSelected()
         return (
             Int(clamping: surface.searchTotal()), selected < 0 ? nil : Int(clamping: selected),
-            surface.isSearching()
+            surface.isSearching(),
+            surface.isSearchInvalid()
+                ? "Invalid pattern" : surface.isSearchTooLarge() ? "Pattern too large" : nil
         )
+    }
+
+    // MARK: - Scrollbar (the pane's scroller drives these)
+
+    /// Called on every poll, and each screen refresh just after a scroll, for the pane's
+    /// scrollbar.
+    var onScrollbarUpdate: (() -> Void)?
+    /// Runs for a moment after the view was asked to scroll.
+    private var scrollLink: CADisplayLink?
+    private var followScrollUntil: CFTimeInterval = 0
+
+    /// The IO thread moves the view a moment after it's asked, and nothing tells the app when:
+    /// watches for a short while, so the scrollbar doesn't wait for the next poll.
+    private func followScroll() {
+        followScrollUntil = CACurrentMediaTime() + 0.25
+        guard scrollLink == nil else { return }
+        let link = displayLink(target: self, selector: #selector(scrollTick(_:)))
+        link.add(to: .main, forMode: .common)
+        scrollLink = link
+    }
+
+    @objc private func scrollTick(_ link: CADisplayLink) {
+        onScrollbarUpdate?()
+        if CACurrentMediaTime() > followScrollUntil {
+            stopFollowingScroll()
+        }
+    }
+
+    private func stopFollowingScroll() {
+        // The link holds on to this view until then.
+        scrollLink?.invalidate()
+        scrollLink = nil
+    }
+
+    var alternateScreen: Bool { surface?.alternateScreen() ?? false }
+
+    /// The view's place in the history.
+    func scrollPosition() -> ScrollbarMath.Position {
+        guard let position = surface?.scrollPosition() else { return .init() }
+        return .init(total: position.total, offset: position.offset, len: position.len)
+    }
+
+    /// Where the find matches are, if that changed since generation `seen`.
+    func searchMarks(seen: UInt64) -> MarkList? {
+        surface?.searchMarks(seen)
+    }
+
+    /// Scrolls so that `row` (counted from the oldest) is at the top.
+    func scroll(toRow row: UInt64) {
+        surface?.scrollToRow(row)
+        followScroll()
     }
 
     /// The selected text, or "" without a selection.
@@ -490,6 +549,7 @@ final class TerminalView: NSView {
         case "scroll-to-bottom": surface?.scrollToEnd(true)
         default: break
         }
+        followScroll()
     }
 
     /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
@@ -1142,11 +1202,13 @@ extension TerminalView {
     /// Edit > Jump to Previous Command (⌘↑).
     @objc func jumpToPreviousCommand(_ sender: Any?) {
         surface?.jumpToPrompt(-1)
+        followScroll()
     }
 
     /// Edit > Jump to Next Command (⌘↓).
     @objc func jumpToNextCommand(_ sender: Any?) {
         surface?.jumpToPrompt(1)
+        followScroll()
     }
 
     /// Edit > Select Output (⌘⇧A): what the last command printed.
@@ -1329,6 +1391,7 @@ extension TerminalView {
             surface.scrollSideways(dx, precise, momentum, false, flags, position.x, position.y)
         } else if dy != 0 {
             surface.scroll(dy, precise, momentum, false, flags, position.x, position.y)
+            followScroll()
         }
     }
 
@@ -1358,6 +1421,7 @@ extension TerminalView {
             return
         }
         surface?.autoscroll(point.x, point.y, point.flags)
+        followScroll()
     }
 
     private func stopAutoscroll() {

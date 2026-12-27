@@ -22,10 +22,11 @@ final class SplitContainerView: NSView {
     var unfocusedOpacity: Double = 0.85 {
         didSet { updateDimming() }
     }
-    /// Takes each pane's dimming colour from the config again (after a reload).
+    /// Takes each pane's colours and scrollbar from the config again (after a reload).
     func updateDimColors() {
         for pane in panes.values {
             pane.updateDimColor()
+            pane.tile()
         }
     }
 
@@ -202,6 +203,9 @@ private final class PaneView: NSView {
     private let overlay = DimOverlay()
     /// The find bar, while it's open.
     private(set) var findBar: FindBar?
+    /// Keeps the find bar clear of the scrollbar.
+    private var findBarTrailing: NSLayoutConstraint?
+    private let scroller: TerminalScroller
 
     /// Opens the find bar at the top right (or focuses it if it's open).
     func showFindBar() {
@@ -219,25 +223,64 @@ private final class PaneView: NSView {
             let margin: CGFloat = 10
             let width = bar.widthAnchor.constraint(equalToConstant: 360)
             width.priority = .defaultHigh
+            let trailing = bar.trailingAnchor.constraint(equalTo: trailingAnchor)
+            findBarTrailing = trailing
             NSLayoutConstraint.activate([
                 bar.topAnchor.constraint(equalTo: topAnchor, constant: margin),
-                bar.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -margin),
+                trailing,
                 bar.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: margin),
                 width,
             ])
             findBar = bar
+            tile()
         }
         findBar?.focus()
     }
 
-    /// Fades toward the background of the terminal's own theme (its profile's).
+    /// Takes the colours from the terminal's own theme (its profile's): the dimming fades
+    /// toward its background, which also fills the strip a legacy scrollbar takes.
     func updateDimColor() {
         let rgb = configBackgroundRgb(terminal.profile)
-        overlay.layer?.backgroundColor =
-            NSColor(
-                srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
-                blue: CGFloat(rgb & 0xFF) / 255, alpha: 1
-            ).cgColor
+        let channels = [16, 8, 0].map { CGFloat((rgb >> $0) & 0xFF) / 255 }
+        let background = NSColor(
+            srgbRed: channels[0], green: channels[1], blue: channels[2], alpha: 1
+        ).cgColor
+        overlay.layer?.backgroundColor = background
+        layer?.backgroundColor = background
+        let dark = 0.299 * channels[0] + 0.587 * channels[1] + 0.114 * channels[2] < 0.5
+        scroller.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    }
+
+    /// Places the terminal and the scrollbar: a legacy one gets its own strip, so the grid is
+    /// that much narrower; an overlay one lies over the text.
+    func tile() {
+        let reserved = TerminalScroller.reservedWidth
+        let width = TerminalScroller.width
+        scroller.scrollerStyle = NSScroller.preferredScrollerStyle
+        terminal.frame = NSRect(
+            x: 0, y: 0, width: max(bounds.width - reserved, 0), height: bounds.height)
+        scroller.frame = NSRect(x: bounds.width - width, y: 0, width: width, height: bounds.height)
+        scroller.strip.frame = NSRect(
+            x: bounds.width - TerminalScroller.stripWidth, y: 0,
+            width: TerminalScroller.stripWidth, height: bounds.height)
+        findBarTrailing?.constant = -(10 + (AppConfig.shared.showScrollbar ? width : 0))
+        updateScroller()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        tile()
+    }
+
+    private func updateScroller() {
+        if let marks = terminal.searchMarks(seen: scroller.markGeneration) {
+            scroller.setMarks(marks)
+        }
+        scroller.update(terminal.scrollPosition(), alternateScreen: terminal.alternateScreen)
+    }
+
+    @objc private func scrollerStyleChanged(_ notification: Notification) {
+        tile()
     }
 
     /// How much the pane is dimmed: 0 (not at all) to 1 (hidden).
@@ -250,10 +293,17 @@ private final class PaneView: NSView {
 
     init(terminal: TerminalView) {
         self.terminal = terminal
+        scroller = TerminalScroller(terminal: terminal)
         super.init(frame: .zero)
-        terminal.frame = bounds
-        terminal.autoresizingMask = [.width, .height]
+        wantsLayer = true
         addSubview(terminal)
+        // Under the scroller, which draws over it while it shows.
+        addSubview(scroller.strip)
+        addSubview(scroller)
+        terminal.onScrollbarUpdate = { [weak self] in self?.updateScroller() }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(scrollerStyleChanged(_:)),
+            name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
         overlay.frame = bounds
         overlay.autoresizingMask = [.width, .height]
         overlay.wantsLayer = true

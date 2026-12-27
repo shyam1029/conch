@@ -91,6 +91,8 @@ mod ffi {
         fn config_notify_after() -> f64;
         #[swift_bridge(swift_name = "configProgramNotifications")]
         fn config_program_notifications() -> bool;
+        #[swift_bridge(swift_name = "configShowScrollbar")]
+        fn config_show_scrollbar() -> bool;
     }
 
     extern "Rust" {
@@ -142,6 +144,22 @@ mod ffi {
         fn shown(&self) -> Option<String>;
     }
 
+    #[swift_bridge(swift_repr = "struct")]
+    struct ScrollPosition {
+        total: u64,
+        offset: u64,
+        len: u64,
+    }
+
+    extern "Rust" {
+        type MarkList;
+
+        fn generation(&self) -> u64;
+        fn total(&self) -> u64;
+        fn selected(&self) -> i64;
+        fn rows(&self) -> Vec<u32>;
+    }
+
     extern "Rust" {
         type TerminalSurface;
 
@@ -175,7 +193,7 @@ mod ffi {
         #[swift_bridge(swift_name = "takeNotification")]
         fn take_notification(&mut self) -> Option<ProgramNotification>;
         fn title(&self) -> String;
-        fn find(&self, text: String);
+        fn find(&self, text: String, regex: bool);
         #[swift_bridge(swift_name = "findNext")]
         fn find_next(&self);
         #[swift_bridge(swift_name = "findPrevious")]
@@ -188,6 +206,16 @@ mod ffi {
         fn search_selected(&self) -> i64;
         #[swift_bridge(swift_name = "isSearching")]
         fn is_searching(&self) -> bool;
+        #[swift_bridge(swift_name = "isSearchInvalid")]
+        fn is_search_invalid(&self) -> bool;
+        #[swift_bridge(swift_name = "isSearchTooLarge")]
+        fn is_search_too_large(&self) -> bool;
+        #[swift_bridge(swift_name = "searchMarks")]
+        fn search_marks(&self, seen: u64) -> Option<MarkList>;
+        #[swift_bridge(swift_name = "scrollPosition")]
+        fn scroll_position(&self) -> ScrollPosition;
+        #[swift_bridge(swift_name = "scrollToRow")]
+        fn scroll_to_row(&self, row: u64);
         #[swift_bridge(swift_name = "foregroundProgram")]
         fn foreground_program(&self) -> String;
         #[swift_bridge(swift_name = "adjustFontSize")]
@@ -300,9 +328,9 @@ pub mod config;
 mod surface;
 
 pub use config::{ConfigReport, KeyEntry};
-pub use ffi::{CursorRect, WindowSize};
+pub use ffi::{CursorRect, ScrollPosition, WindowSize};
 pub use surface::{
-    ClipboardPrompt, FinishedNotice, LinkTarget, ProgramNotification, TerminalSurface,
+    ClipboardPrompt, FinishedNotice, LinkTarget, MarkList, ProgramNotification, TerminalSurface,
 };
 
 impl TerminalSurface {
@@ -425,6 +453,11 @@ fn config_notify_after() -> f64 {
 /// Swift: `configProgramNotifications()`.
 fn config_program_notifications() -> bool {
     config::current().program_notifications
+}
+
+/// Swift: `configShowScrollbar()`: whether `scrollbar` allows one.
+fn config_show_scrollbar() -> bool {
+    config::current().scrollbar == conch_config::ScrollbarVisibility::System
 }
 
 /// Swift: `configConfirmPaste()`.

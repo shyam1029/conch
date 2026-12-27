@@ -9,6 +9,12 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     private let field = FindField()
     private let status = NSTextField(labelWithString: "")
     private var pollTimer: Timer?
+    /// The `.*` button.
+    private var regexButton = NSButton()
+
+    /// Whether the bars search with regular expressions: every pane's, until Conch quits.
+    static var regex = false
+    private static let regexChanged = Notification.Name("ConchFindRegexChanged")
     /// Called when the bar closes (Esc, Done).
     var onClose: (() -> Void)?
 
@@ -37,7 +43,17 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         done.bezelStyle = .rounded
         done.controlSize = .small
 
-        let stack = NSStackView(views: [field, status, previous, next, done])
+        regexButton = NSButton(title: ".*", target: self, action: #selector(toggleRegex(_:)))
+        regexButton.setButtonType(.pushOnPushOff)
+        regexButton.bezelStyle = .texturedRounded
+        regexButton.controlSize = .small
+        regexButton.toolTip = "Regular expression (\u{2325}\u{2318}R)"
+        regexButton.setAccessibilityLabel("Regular Expression")
+        regexButton.state = Self.regex ? .on : .off
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(regexDidChange(_:)), name: Self.regexChanged, object: nil)
+
+        let stack = NSStackView(views: [field, regexButton, status, previous, next, done])
         stack.orientation = .horizontal
         stack.spacing = 6
         // In a narrow pane the status goes first, then the field shrinks.
@@ -78,6 +94,15 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     /// ⌘↑ / ⌘↓ move the cursor in the field: the Edit menu's command items would otherwise
     /// take them, even while disabled.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // ⌥⌘R in the field: the `.*` button. The character is the one the layout gives with ⌘.
+        if let editor = field.currentEditor(), window?.firstResponder === editor,
+            event.modifierFlags.intersection([.command, .shift, .option, .control])
+                == [.command, .option],
+            event.characters(byApplyingModifiers: .command)?.lowercased() == "r"
+        {
+            toggleRegex(nil)
+            return true
+        }
         if let editor = field.currentEditor(), window?.firstResponder === editor,
             event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
             event.keyCode == 126 || event.keyCode == 125
@@ -129,9 +154,11 @@ final class FindBar: NSView, NSSearchFieldDelegate {
 
     private func updateStatus() {
         guard let terminal else { return }
-        let (total, selected, searching) = terminal.searchStatus()
+        let (total, selected, searching, problem) = terminal.searchStatus()
         if field.stringValue.isEmpty {
             status.stringValue = ""
+        } else if let problem {
+            status.stringValue = problem
         } else if total == 0 {
             status.stringValue = searching ? "Searching…" : "No matches"
         } else if let selected {
@@ -147,6 +174,26 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         terminal?.lastFindText = field.stringValue
         // The status follows on the next poll, once the search has caught up.
         terminal?.find(field.stringValue)
+    }
+
+    @objc func toggleRegex(_ sender: Any?) {
+        Self.setRegex(!Self.regex)
+    }
+
+    /// Changes the mode of every bar.
+    static func setRegex(_ regex: Bool) {
+        guard regex != Self.regex else { return }
+        Self.regex = regex
+        NotificationCenter.default.post(name: regexChanged, object: nil)
+    }
+
+    /// Every open bar shows the new mode and searches again.
+    @objc private func regexDidChange(_ notification: Notification) {
+        regexButton.state = Self.regex ? .on : .off
+        if !field.stringValue.isEmpty {
+            terminal?.find(field.stringValue)
+        }
+        updateStatus()
     }
 
     @objc func nextMatch(_ sender: Any?) {

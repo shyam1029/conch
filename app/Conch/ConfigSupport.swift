@@ -14,6 +14,9 @@ final class AppConfig {
 
     static let shared = AppConfig()
 
+    /// `scrollbar` allows one. Kept here: the panes ask on every update.
+    private(set) var showScrollbar = true
+
     private var watcher: ConfigWatcher?
     /// Problems found at launch, shown once the app is running.
     private var launchReport: ConfigReport?
@@ -41,6 +44,7 @@ final class AppConfig {
         dark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
         configSetDarkAppearance(dark)
         let report = configLoadAtLaunch()
+        showScrollbar = configShowScrollbar()
         if !report.messages().toString().isEmpty {
             launchReport = report
         }
@@ -82,6 +86,7 @@ final class AppConfig {
     func reload(userInitiated: Bool = false) {
         let report = configReload()
         if report.applied() {
+            showScrollbar = configShowScrollbar()
             TerminalViews.shared.applyConfig()
             TerminalWindows.shared.applyConfig()
             profiles.update()

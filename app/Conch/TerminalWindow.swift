@@ -223,6 +223,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         guard let current = focusedTerminal else { return }
         let text = KeyTable.findText(from: current.selectedText())
         guard !text.isEmpty else { return }
+        // The selection is looked for as it is, not as a pattern: `.*` goes off.
+        FindBar.setRegex(false)
         current.lastFindText = text
         showFind(sender)
     }
@@ -609,7 +611,9 @@ final class TerminalWindows {
         let screen = previous?.screen ?? NSScreen.main
         let scale = Double(screen?.backingScaleFactor ?? 2)
         let requested = configWindowSize(scale, profile)
-        var size = NSSize(width: requested.width, height: requested.height)
+        // A legacy scrollbar is beside the columns, not over them.
+        var size = NSSize(
+            width: requested.width + TerminalScroller.reservedWidth, height: requested.height)
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         if let visible = screen?.visibleFrame {
             let limit = NSWindow.contentRect(forFrameRect: visible, styleMask: styleMask).size

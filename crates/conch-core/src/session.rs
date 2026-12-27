@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use conch_pty::{ForegroundProbe, Pty, WindowSize};
 
-use crate::finder::{Finder, HighlightSink, SearchState};
+use crate::finder::{Finder, HighlightSink, SearchMarks, SearchState};
 use conch_vt::{
     ClipboardAnswer, CommandBlock, CursorStyle, DesktopNotification, GridSize, Key, KeyAction,
     KeyEncoder, KeyEvent, Link, Mods, MouseAction, MouseButton, MouseEncoder, MouseEvent,
@@ -148,6 +148,8 @@ pub struct ScrollEvent {
 /// Scrolling asked for by a key or menu (see [`Session::scroll_view`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewScroll {
+    /// So that this row (counted from the oldest) is the top one.
+    Row(u64),
     /// The oldest history.
     Top,
     /// The live screen.
@@ -251,8 +253,8 @@ enum Message {
     HighlightSink(HighlightSink),
     /// Where to send command blocks.
     BlockSink(BlockSink),
-    /// Find this text (the find bar's field changed).
-    Find(String),
+    /// Find this (the find bar's field changed); `true` reads it as a regular expression.
+    Find(String, bool),
     /// Select the next (older) match.
     FindNext,
     /// Select the previous (newer) match.
@@ -302,6 +304,10 @@ pub struct Session {
     pwd: Arc<Mutex<Option<String>>>,
     /// The find bar's state, kept current by the IO thread.
     search: Arc<Mutex<SearchState>>,
+    /// Where all the matches are, kept current by the IO thread.
+    marks: Arc<Mutex<SearchMarks>>,
+    /// The viewport's place in the history, kept current by the IO thread.
+    position: Arc<Mutex<Scrollbar>>,
     /// Finished commands and notifications, filled by the IO thread.
     notices: Arc<Mutex<Notices>>,
     /// Programs' clipboard writes and reads, shared with the IO and reader threads.
@@ -373,6 +379,8 @@ impl Session {
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
+        let marks = Arc::new(Mutex::new(SearchMarks::default()));
+        let position = Arc::new(Mutex::new(Scrollbar::default()));
         let notices = Arc::new(Mutex::new(Notices::default()));
         let foreground = Some(pty.foreground_probe()?);
 
@@ -396,6 +404,8 @@ impl Session {
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
+                marks: Arc::clone(&marks),
+                position: Arc::clone(&position),
                 notices: Arc::clone(&notices),
                 clipboard: Arc::clone(&clipboard),
             };
@@ -425,6 +435,8 @@ impl Session {
             title,
             pwd,
             search,
+            marks,
+            position,
             notices,
             clipboard,
             foreground,
@@ -899,7 +911,32 @@ impl Session {
     ///
     /// [`SessionError::Closed`] if the session has stopped.
     pub fn find(&self, text: impl Into<String>) -> Result<(), SessionError> {
-        self.send(Message::Find(text.into()))
+        self.send(Message::Find(text.into(), false))
+    }
+
+    /// [`find`](Self::find) with a regular expression (the `regex` crate's syntax), matched
+    /// against each line with wrapped rows joined; case is ignored unless the pattern says
+    /// `(?-i)`. An invalid one finds nothing and is reported
+    /// ([`SearchState::invalid`]).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn find_regex(&self, pattern: impl Into<String>) -> Result<(), SessionError> {
+        self.send(Message::Find(pattern.into(), true))
+    }
+
+    /// Where the matches are, as of the IO thread's last look (read without waiting).
+    pub fn search_marks(&self) -> SearchMarks {
+        self.marks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// [`scrollbar`](Self::scrollbar) as of the IO thread's last pass, without waiting.
+    pub fn scroll_position(&self) -> Scrollbar {
+        *self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Selects the next match, toward older output (wrapping), and scrolls to it.
@@ -1586,6 +1623,8 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
+    marks: Arc<Mutex<SearchMarks>>,
+    position: Arc<Mutex<Scrollbar>>,
     notices: Arc<Mutex<Notices>>,
     clipboard: Arc<Clipboard>,
 }
@@ -1648,6 +1687,12 @@ fn scroll_view(terminal: &mut Terminal, scroll: ViewScroll) {
         ViewScroll::Bottom => ScrollTo::Bottom,
         ViewScroll::Lines(by) => rows(by, 1),
         ViewScroll::Pages(by) => rows(by, page),
+        ViewScroll::Row(row) => {
+            let offset = terminal.scrollbar().offset;
+            let delta = i128::from(row) - i128::from(offset);
+            let delta = isize::try_from(delta).unwrap_or(0).clamp(-total, total);
+            ScrollTo::Delta(delta)
+        }
     });
 }
 
@@ -1687,6 +1732,9 @@ fn publish_search(
         && let Some(matches) = finder.changed_highlights(terminal)
     {
         sink(matches);
+    }
+    if let Some(marks) = finder.changed_marks(terminal) {
+        *shared.marks.lock().unwrap_or_else(PoisonError::into_inner) = marks;
     }
 }
 
@@ -1785,6 +1833,10 @@ fn io_loop(
             finder.work(&mut terminal);
             publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
         }
+        *shared
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = terminal.scrollbar();
         // Normally wait for the next message; while a frame waits only for time (a render hold to
         // time out, a retry) or a search has work left, wake up then.
         let deadline = [
@@ -1826,7 +1878,7 @@ fn io_loop(
                 | Message::Focus(_)
                 | Message::HighlightSink(_)
                 | Message::BlockSink(_)
-                | Message::Find(_)
+                | Message::Find(..)
                 | Message::FindNext
                 | Message::FindPrevious
                 | Message::EndFind
@@ -2069,13 +2121,16 @@ fn io_loop(
                     renderer.changed(&mut terminal, &commands, events);
                 }
             }
-            Message::Find(text) => {
+            Message::Find(text, regex) => {
                 if finder.is_none() {
+                    let marks = shared.marks.lock().unwrap_or_else(PoisonError::into_inner);
+                    let generation = marks.generation;
+                    drop(marks);
                     // Fails only on out-of-memory: then there's no search.
-                    finder = Finder::new(&mut terminal).ok();
+                    finder = Finder::new(&mut terminal, generation).ok();
                 }
                 if let Some(finder) = finder.as_mut() {
-                    finder.find(&mut terminal, &text);
+                    finder.find(&mut terminal, &text, regex);
                 }
             }
             Message::FindNext | Message::FindPrevious => {
@@ -2095,6 +2150,12 @@ fn io_loop(
                 terminal.end_search();
                 *shared.search.lock().unwrap_or_else(PoisonError::into_inner) =
                     SearchState::default();
+                let mut marks = shared.marks.lock().unwrap_or_else(PoisonError::into_inner);
+                *marks = SearchMarks {
+                    generation: marks.generation + 1,
+                    ..SearchMarks::default()
+                };
+                drop(marks);
                 if let Some(sink) = highlight_sink.as_mut() {
                     sink(Vec::new());
                 }
@@ -2984,6 +3045,38 @@ mod key_tests {
         );
         until(&session, "primary screen", || !session.alternate_screen());
         assert_eq!(history(&session), 0);
+    }
+
+    #[test]
+    fn a_regex_find_publishes_marks_and_the_view_scrolls_to_a_row() {
+        let session = Session::spawn(sh("seq 1 200; printf ready; sleep 5"), SIZE).expect("spawn");
+        wait_for_screen(&session, "ready");
+        session.find_regex("^1(0|9)0$").expect("find");
+        until(&session, "matches", || {
+            session.search_marks().rows.len() == 2
+        });
+        let marks = session.search_marks();
+        assert_eq!((&*marks.rows, marks.total_rows), (&vec![99, 189], 201));
+        assert_eq!(session.search_state().total, 2);
+        session.scroll_view(ViewScroll::Row(99)).expect("scroll");
+        until(&session, "row 99 at the top", || {
+            session.scroll_position().offset == 99
+        });
+        session.find_regex("(").expect("find");
+        until(&session, "invalid", || session.search_state().invalid);
+        until(&session, "no marks", || {
+            session.search_marks().rows.is_empty()
+        });
+        session.find("19").expect("find");
+        until(&session, "literal marks", || {
+            !session.search_marks().rows.is_empty()
+        });
+        let before = session.search_marks().generation;
+        session.end_find().expect("end");
+        until(&session, "cleared", || {
+            let marks = session.search_marks();
+            marks.rows.is_empty() && marks.generation > before
+        });
     }
 
     #[test]
