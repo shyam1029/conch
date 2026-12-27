@@ -6,6 +6,13 @@ All notable changes to Conch are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-27
+
+Keyboard shortcuts and find: every shortcut can be changed in the config file, iTerm2's Natural
+Text Editing keys are on by default, iTerm2's shortcuts Conch lacked are in (⌘K, ⌘↩, ⌘[ / ⌘],
+⌘⇧W, scrolling, ⌘E), find searches with regular expressions, and each pane has a scrollbar that
+marks every match.
+
 ### Added
 
 - **Keyboard:** every shortcut can be changed with `[keybind]` in the config file, and iTerm2's
@@ -139,6 +146,7 @@ with 0.2.0.
 - **Robustness:** a program that stops reading its input can't freeze the terminal (input goes
   through a writer thread with a bounded queue).
 
+[0.3.1]: https://github.com/shyam1029/conch/releases/tag/v0.3.1
 [0.3.0]: https://github.com/shyam1029/conch/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shyam1029/conch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shyam1029/conch/releases/tag/v0.1.0
