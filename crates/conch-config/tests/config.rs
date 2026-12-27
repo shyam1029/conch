@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use conch_config::{
-    Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt, Severity, Theme, config_path, load,
-    load_or_create,
+    Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt, Severity, ShellIntegration, Theme,
+    config_path, load, load_or_create,
 };
 
 fn parse(text: &str) -> Loaded {
@@ -548,4 +548,20 @@ fn windows_are_restored_unless_turned_off() {
     let loaded = parse("restore-windows = false\n");
     assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
     assert!(!loaded.config.restore_windows);
+}
+
+#[test]
+fn shell_integration_is_automatic_unless_turned_off() {
+    assert_eq!(Config::default().shell_integration, ShellIntegration::Auto);
+    let loaded = parse("shell-integration = \"none\"\n");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config.shell_integration, ShellIntegration::Disabled);
+    let loaded = parse("shell-integration = \"zsh\"\n");
+    assert!(loaded.has_errors());
+    let message = &loaded.diagnostics[0].message;
+    assert!(
+        message.contains("\"auto\"") && message.contains("\"none\""),
+        "{message}"
+    );
+    assert_eq!(loaded.config.shell_integration, ShellIntegration::Auto);
 }

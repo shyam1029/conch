@@ -66,6 +66,21 @@ env = { AWS_PROFILE = "work" }
 
 Mistakes are reported where they are (line and column), and the rest of the file still applies.
 
+### Shell integration
+
+Conch has your login shell report where each prompt, command and output starts (OSC 133) and
+which folder it's in (OSC 7). It's automatic for zsh, fish and bash 4 or later: there's nothing
+to install, and your own startup files run as usual. `shell-integration = "none"` turns it off.
+Profiles with their own `command` aren't changed. (zsh is left as it is on systems whose
+`/etc/zshenv` sets `ZDOTDIR`; macOS has no such file.)
+
+macOS's built-in `/bin/bash` (3.2) can't be set up automatically. Add this line at the end of
+`~/.bash_profile`:
+
+```sh
+[ -r "${CONCH_SHELL_INTEGRATION_DIR-}/bash/conch.bash" ] && . "$CONCH_SHELL_INTEGRATION_DIR/bash/conch.bash"
+```
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use conch_config::theme::{Color, ThemeColors, find_theme};
-use conch_config::{Config, Loaded, Theme, load, load_or_create};
+use conch_config::{Config, Loaded, ShellIntegration, Theme, load, load_or_create};
 use conch_core::TerminalSettings;
 
 /// The config in effect; `None` until the first load (the defaults apply then).
@@ -454,10 +454,11 @@ pub fn profile_program(profile: &str) -> String {
 pub fn profile_command(profile: &str) -> std::process::Command {
     let config = current();
     let chosen = config.profile(profile);
-    let mut command = chosen
+    let program = chosen
         .and_then(profile_words)
-        .and_then(|words| conch_core::program_with(&words, std::env::vars_os()))
-        .unwrap_or_else(conch_core::login_shell);
+        .and_then(|words| conch_core::program_with(&words, std::env::vars_os()));
+    let is_login_shell = program.is_none();
+    let mut command = program.unwrap_or_else(conch_core::login_shell);
     if let Some(folder) = chosen
         .and_then(|p| p.working_directory.as_deref())
         .and_then(expand_home)
@@ -468,7 +469,40 @@ pub fn profile_command(profile: &str) -> std::process::Command {
     for (name, value) in chosen.map_or(&[][..], |p| p.env.as_slice()) {
         command.env(name, value);
     }
+    // After the profile's `env`: what it sets is what the shell's own files should see.
+    if is_login_shell {
+        integrate(&mut command, &config);
+    }
     command
+}
+
+/// The login shell, with shell integration unless the config turns it off.
+pub fn login_shell() -> std::process::Command {
+    let mut command = conch_core::login_shell();
+    integrate(&mut command, &current());
+    command
+}
+
+/// Has `command`, a login shell, load Conch's scripts (see `conch_core::inject`), if the config
+/// says so and this is the app (not a test or another program without the scripts).
+fn integrate(command: &mut std::process::Command, config: &Config) {
+    if config.shell_integration == ShellIntegration::Auto
+        && let Some(scripts) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| bundled_scripts(&exe))
+    {
+        conch_core::inject(command, &scripts, std::env::vars_os());
+    }
+}
+
+/// The scripts folder of the app bundle `exe` is in (`Contents/Resources/shell-integration`
+/// for `Contents/MacOS/<exe>`).
+fn bundled_scripts(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent().filter(|folder| folder.ends_with("MacOS"))?;
+    let contents = macos
+        .parent()
+        .filter(|folder| folder.ends_with("Contents"))?;
+    Some(contents.join("Resources/shell-integration")).filter(|folder| folder.is_dir())
 }
 
 /// `folder` with a leading `~` (alone or followed by `/`) replaced by the home folder.
@@ -524,5 +558,22 @@ pub fn terminal_settings(profile: &str) -> TerminalSettings {
             conch_config::OptionAsAlt::Both => conch_vt::OptionAsAlt::Both,
         },
         colors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_scripts_are_found_only_inside_the_app_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contents = dir.path().join("Conch.app/Contents");
+        let scripts = contents.join("Resources/shell-integration");
+        let exe = contents.join("MacOS/Conch");
+        assert_eq!(bundled_scripts(&exe), None, "no scripts folder");
+        std::fs::create_dir_all(&scripts).expect("folder");
+        assert_eq!(bundled_scripts(&exe), Some(scripts));
+        assert_eq!(bundled_scripts(&contents.join("debug/conch-test")), None);
     }
 }

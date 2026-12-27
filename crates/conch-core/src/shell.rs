@@ -36,6 +36,7 @@ const REMOVED: &[&str] = &[
     "TERMINFO",
     "TERMINFO_DIRS",
     "VTE_VERSION",
+    crate::shell_integration::DIR_VAR,
     "WT_SESSION",
     "COLUMNS",
     "LINES",

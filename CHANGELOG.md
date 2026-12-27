@@ -4,6 +4,14 @@ All notable changes to Conch are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Shell integration:** the login shell reports where each prompt, command and output starts
+  (OSC 133) and which folder it's in (OSC 7), with nothing to set up for zsh, fish and bash 4+
+  (macOS's `/bin/bash` needs one line, see the README). `shell-integration = "none"` turns it off.
+
 ## [0.2.0] - 2026-12-26
 
 A daily driver: a config file, themes and fonts, tabs and splits, profiles, find, and windows that

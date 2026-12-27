@@ -267,9 +267,9 @@ impl TerminalSurface {
             return first; // the login shell itself didn't start: nothing to fall back to
         }
         let notice = format!("{problem}; the login shell is used instead");
-        let mut fallback = start(conch_core::login_shell(), usable);
+        let mut fallback = start(crate::config::login_shell(), usable);
         if fallback.running.is_err() && usable {
-            fallback = start(conch_core::login_shell(), false);
+            fallback = start(crate::config::login_shell(), false);
         }
         fallback.notice = notice;
         fallback

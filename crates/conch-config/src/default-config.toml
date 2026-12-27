@@ -61,6 +61,12 @@
 # Ask before pasting several lines into a program that would run each one as a command.
 # confirm-paste = true
 
+# Have the login shell report where each prompt, command and output is, and which folder it's
+# in: "auto" (zsh, fish and bash 4 or later, with nothing to set up) or "none". macOS's own
+# /bin/bash also needs one line in ~/.bash_profile (see "Shell integration" in Conch's README).
+# It applies to terminals opened afterwards.
+# shell-integration = "auto"
+
 # --- Windows ---
 
 # Reopen the windows, tabs and splits that were open when Conch quit, each terminal in the
