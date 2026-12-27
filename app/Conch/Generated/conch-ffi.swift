@@ -33,8 +33,10 @@ public func configWindowSize<GenericToRustStr: ToRustStr>(_ scale: Double, _ pro
 public func configUnfocusedSplitOpacity() -> Double {
     __swift_bridge__$config_unfocused_split_opacity()
 }
-public func configBackgroundRgb() -> UInt32 {
-    __swift_bridge__$config_background_rgb()
+public func configBackgroundRgb<GenericToRustStr: ToRustStr>(_ profile: GenericToRustStr) -> UInt32 {
+    return profile.toRustStr({ profileAsRustStr in
+        __swift_bridge__$config_background_rgb(profileAsRustStr)
+    })
 }
 public func configProfileNames() -> RustString {
     RustString(ptr: __swift_bridge__$config_profile_names())

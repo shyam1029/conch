@@ -574,6 +574,71 @@ mod tests {
         shell.expect("shopt -q login_shell && echo \"[$MINE]\"", "[from-profile]");
     }
 
+    /// Copy Command of a typed multi-line command, when the shell didn't send it (here with
+    /// history off): the `> ` of the continuation lines isn't part.
+    #[test]
+    fn a_bash_command_read_from_the_screen_has_no_continuation_prompts() {
+        for bash in ["/bin/bash", "/opt/homebrew/bin/bash"] {
+            let Some(bash) = installed(&[bash]) else {
+                continue;
+            };
+            let profile = "PS1='X> '\nset +o history\n\
+                [ -r \"${CONCH_SHELL_INTEGRATION_DIR-}/bash/conch.bash\" ] && . \"$CONCH_SHELL_INTEGRATION_DIR/bash/conch.bash\"\n";
+            let (home, command) = shell_command(
+                "ps2",
+                bash,
+                &[(".bash_profile", profile)],
+                &[("BASH_SILENCE_DEPRECATION_WARNING", "1")],
+            );
+            let session =
+                Session::spawn(command, GridSize { cols: 80, rows: 24 }).expect("session");
+            let finished = |count: usize| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let commands = session.commands().expect("commands");
+                    if commands.iter().filter(|c| c.finished.is_some()).count() >= count
+                        && commands.last().is_some_and(|c| c.output_row.is_none())
+                    {
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{}",
+                        session.screen_text().expect("screen")
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            finished(0);
+            session
+                .write_input("echo 'one\rtwo > three'\r")
+                .expect("input");
+            finished(1);
+            let text = session.command_text(Which::Last).expect("command");
+            assert_eq!(text.as_deref(), Some("echo 'one\ntwo > three'"), "{bash}");
+            drop(session);
+            let _ = std::fs::remove_dir_all(home);
+        }
+    }
+
+    /// With prompt expansion turned off, nothing of the marks shows as text.
+    #[test]
+    fn prompts_that_are_not_expanded_show_no_wrappers() {
+        let zshrc = "PS1='X> '\nsetopt no_prompt_percent\n";
+        if let Some(zsh) = installed(&["/bin/zsh"]) {
+            let mut shell = Shell::start("nopercent", zsh, &[(".zshrc", zshrc)], &[]);
+            shell.check_marks();
+            assert!(!shell.text().contains("%{"), "{:?}", shell.text());
+        }
+        if let Some(bash) = installed(&["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]) {
+            let profile = "PS1='X> '\nshopt -u promptvars\n";
+            let mut shell = Shell::start("novars", bash, &[(".bash_profile", profile)], &[]);
+            shell.expect("echo hi", "hi");
+            shell.wait("\x1b]133;B");
+            assert!(!shell.text().contains("__conch"), "{:?}", shell.text());
+        }
+    }
+
     #[test]
     fn fish_marks_prompts_commands_and_folders() {
         let Some(fish) = installed(&["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]) else {
@@ -620,6 +685,14 @@ mod tests {
         shell.check_marks();
         shell.run("false", "false", 1);
         shell.wait("X1> \x1b]133;B\x07");
+        // A prompt defined again during the session keeps the mark, as does one that calls the
+        // function it replaces.
+        shell.send("function fish_prompt; echo -n 'N> '; end");
+        shell.wait("N> \x1b]133;B\x07");
+        shell.send(
+            "functions -c fish_prompt theirs; function fish_prompt; theirs; echo -n '+ '; end",
+        );
+        shell.wait("+ \x1b]133;B\x07");
         shell.send("string replace $HOME '' \"[$XDG_DATA_DIRS]\"");
         shell.wait("[/data]");
     }

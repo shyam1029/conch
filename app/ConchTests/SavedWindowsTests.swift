@@ -21,6 +21,53 @@ struct SavedWindowsTests {
         #expect(SavedWindows.decode(data) == saved)
     }
 
+    @Test func fullScreenAndMinimisedAreKept() throws {
+        var full = window()
+        full.fullScreen = true
+        var small = window()
+        small.minimised = true
+        let saved = SavedWindows(windows: [full, small])
+        let data = try #require(saved.encoded())
+        let read = try #require(SavedWindows.decode(data))
+        #expect(read == saved)
+        #expect(read.windows.map(\.fullScreen) == [true, false])
+        #expect(read.windows.map(\.minimised) == [false, true])
+    }
+
+    @Test func aFileSavedBeforeThoseStatesReadsAsNeither() throws {
+        let old = """
+            {"version":1,"windows":[{"frame":[[100,100],[800,600]],"selected":0,\
+            "tabs":[{"focused":0,"layout":LAYOUT}]}]}
+            """
+        let layout = try #require(
+            String(data: JSONEncoder().encode(SplitTree.leaf(terminal)), encoding: .utf8))
+        let read = try #require(
+            SavedWindows.decode(Data(old.replacingOccurrences(of: "LAYOUT", with: layout).utf8)))
+        #expect(read.windows == [window()])
+        #expect(!read.windows[0].fullScreen && !read.windows[0].minimised)
+    }
+
+    @MainActor @Test func aSettledWaitContinuesOnce() async throws {
+        var runs = 0
+        let wait = SettleOnce(timeout: .milliseconds(20)) { runs += 1 }
+        wait.settle()
+        wait.settle()
+        #expect(runs == 1)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(runs == 1, "the timeout does nothing after it")
+    }
+
+    @MainActor @Test func aWaitNobodySettlesContinuesByItself() async throws {
+        var runs = 0
+        // Not kept: the timeout alone must still continue.
+        _ = SettleOnce(timeout: .milliseconds(20)) { runs += 1 }
+        let deadline = ContinuousClock.now + .seconds(10)
+        while runs == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(runs == 1)
+    }
+
     @Test func unusableFilesAreIgnored() throws {
         #expect(SavedWindows.decode(Data("not json".utf8)) == nil)
         var future = SavedWindows(windows: [window()])

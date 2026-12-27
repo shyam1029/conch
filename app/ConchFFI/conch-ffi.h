@@ -92,7 +92,7 @@ bool __swift_bridge__$config_create_if_missing(void);
 void __swift_bridge__$config_set_dark_appearance(bool dark);
 struct __swift_bridge__$WindowSize __swift_bridge__$config_window_size(double scale, struct RustStr profile);
 double __swift_bridge__$config_unfocused_split_opacity(void);
-uint32_t __swift_bridge__$config_background_rgb(void);
+uint32_t __swift_bridge__$config_background_rgb(struct RustStr profile);
 void* __swift_bridge__$config_profile_names(void);
 void* __swift_bridge__$config_default_profile(void);
 void* __swift_bridge__$config_profile_program(struct RustStr profile);

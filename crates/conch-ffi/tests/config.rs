@@ -449,10 +449,25 @@ fn the_themes_background_reaches_the_app() {
     let path = dir.path().join("config.toml");
     write(&path, "theme = \"default\"\n");
     config::load_at_launch_from(&path);
-    assert_eq!(config::background_rgb(), 0x00_0000);
+    assert_eq!(config::background_rgb(""), 0x00_0000);
     write(&path, "theme = \"Rose Pine\"\n");
     config::reload_from(&path);
-    assert_eq!(config::background_rgb(), 0x19_1724);
+    assert_eq!(config::background_rgb(""), 0x19_1724);
+}
+
+#[test]
+fn each_profiles_background_is_its_themes() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(
+        &path,
+        "theme = \"default\"\n[profile.work]\ntheme = \"Rose Pine\"\n[profile.plain]\n",
+    );
+    config::load_at_launch_from(&path);
+    assert_eq!(config::background_rgb("work"), 0x19_1724);
+    assert_eq!(config::background_rgb("plain"), 0x00_0000);
+    assert_eq!(config::background_rgb("gone"), 0x00_0000);
 }
 
 #[test]

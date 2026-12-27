@@ -123,6 +123,18 @@ __conch_precmd() {
 __conch_prompt_end() {
   local mark='\[\e]133;B\a\]'
   [[ ${PS1-} == *"$mark"* ]] || PS1="${PS1-}$mark"
+  # The continuation prompt is marked as a prompt too, so it isn't read as typed text.
+  local more='\[\e]133;P;k=s\a\]'
+  [[ ${PS2-} == *"$more"* ]] || PS2="$more${PS2-}$mark"
+  # PS0 is only expanded with promptvars on: without it, it would show as text (and there are no
+  # C and D marks).
+  if [ -n "${__conch_ps0-}" ]; then
+    if ! shopt -q promptvars; then
+      PS0=${PS0//"$__conch_ps0"/}
+    elif [[ ${PS0-} != *"$__conch_ps0"* ]]; then
+      PS0="$__conch_ps0${PS0-}"
+    fi
+  fi
   __conch_history=$(__conch_last_history)
   __conch_at_prompt=1
 }
@@ -150,7 +162,8 @@ fi
 # by other tools. Its first part prints nothing: it sets __conch_ran in this shell (the $( ) is
 # a subshell).
 if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4))); then
-  PS0='${__conch_ran:0:$((__conch_ran = 1, 0))}$(__conch_preexec)'"${PS0-}"
+  # Put into PS0 before each prompt (__conch_prompt_end).
+  __conch_ps0='${__conch_ran:0:$((__conch_ran = 1, 0))}$(__conch_preexec)'
 elif [ -z "$(trap -p DEBUG)" ]; then
   # shortcut: with a DEBUG trap already set, or for a line that is only a ( subshell ), there
   # are no C and D marks on old bash.

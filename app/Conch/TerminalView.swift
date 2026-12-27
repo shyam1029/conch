@@ -540,9 +540,20 @@ extension TerminalView {
     /// program that asked the kitty keyboard protocol for all keys.
     override func flagsChanged(with event: NSEvent) {
         updateLinkHover()
-        guard let surface, surface.kittyKeyboardFlags() & 8 != 0,
-            let mask = Self.modifierKeyMasks[event.keyCode]
-        else {
+        guard let surface, surface.kittyKeyboardFlags() & 8 != 0 else {
+            super.flagsChanged(with: event)
+            return
+        }
+        // macOS reports Caps Lock once per press, as the lock turning on or off, never its
+        // release: sent as a press and a release together.
+        if event.keyCode == Self.capsLockKey {
+            for action: UInt8 in [0, 2] {
+                surface.keyEvent(
+                    action, event.keyCode, UInt64(event.modifierFlags.rawValue), "", 0, false)
+            }
+            return
+        }
+        guard let mask = Self.modifierKeyMasks[event.keyCode] else {
             super.flagsChanged(with: event)
             return
         }
@@ -559,6 +570,9 @@ extension TerminalView {
         surface.keyEvent(
             down ? 0 : 2, event.keyCode, UInt64(event.modifierFlags.rawValue), "", 0, false)
     }
+
+    /// Caps Lock's virtual key code (kVK_CapsLock).
+    private static let capsLockKey: UInt16 = 0x39
 
     /// Modifier keys' virtual key codes and their device-dependent flag bits (IOKit's
     /// `NX_DEVICE…KEYMASK`).
@@ -923,7 +937,7 @@ extension TerminalView {
             linkLabel = label
             addSubview(label)
         }
-        let rgb = configBackgroundRgb()
+        let rgb = configBackgroundRgb(profile)
         let channels = [16, 8, 0].map { CGFloat((rgb >> $0) & 0xFF) / 255 }
         let dark = 0.299 * channels[0] + 0.587 * channels[1] + 0.114 * channels[2] < 0.5
         label.drawsBackground = true

@@ -41,6 +41,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
     /// Called once the window has closed (to forget it).
     var onClose: ((TerminalWindowController) -> Void)?
+    /// Where the window was before it went full screen (saved instead of the screen-sized frame).
+    private(set) var frameBeforeFullScreen: CGRect?
+    /// While restoring: waiting for the window to enter full screen, or fail to.
+    var fullScreenWait: SettleOnce?
 
     init(contentSize: NSSize, styleMask: NSWindow.StyleMask) {
         let window = TerminalWindow(
@@ -60,7 +64,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window.tabbingIdentifier = "conch-terminal"
         container = SplitContainerView(frame: NSRect(origin: .zero, size: contentSize))
         container.unfocusedOpacity = configUnfocusedSplitOpacity()
-        container.dimColor = Self.themeBackground()
         window.contentView = container
         super.init(window: window)
         window.delegate = self
@@ -267,18 +270,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    /// Picks up a reloaded config's pane dimming (and the theme's background to dim toward).
+    /// Picks up a reloaded config's pane dimming (and the themes' backgrounds to dim toward).
     func applyConfig() {
         container.unfocusedOpacity = configUnfocusedSplitOpacity()
-        container.dimColor = Self.themeBackground()
-    }
-
-    /// The theme's background colour.
-    private static func themeBackground() -> NSColor {
-        let rgb = configBackgroundRgb()
-        return NSColor(
-            srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
-            blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)
+        container.updateDimColors()
     }
 
     /// The programs running in this window's terminals (other than their shells).
@@ -324,7 +319,39 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         TerminalWindows.shared.newTab()
     }
 
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        guard let window else { return }
+        // Every tab: any of them may be in front when the windows are saved.
+        for tab in window.tabbedWindows ?? [window] {
+            (tab.windowController as? TerminalWindowController)?.frameBeforeFullScreen = tab.frame
+        }
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        settleFullScreen()
+    }
+
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        settleFullScreen()
+    }
+
+    private func settleFullScreen() {
+        let wait = fullScreenWait
+        fullScreenWait = nil
+        wait?.settle()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        guard let window else { return }
+        // So a tab moved to another full-screen window doesn't bring this frame with it.
+        for tab in window.tabbedWindows ?? [window] {
+            (tab.windowController as? TerminalWindowController)?.frameBeforeFullScreen = nil
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
+        // The wait's timeout still moves the restore on to the next window.
+        fullScreenWait = nil
         // Every terminal in the window ends with it (their shells get SIGHUP).
         for view in terminals {
             view.onExit = nil
@@ -393,7 +420,15 @@ final class TerminalWindows {
                 tabs.append(tab)
             }
             if !tabs.isEmpty {
-                windows.append(SavedWindow(frame: front.frame, tabs: tabs, selected: selected))
+                let fullScreen = group.contains { $0.styleMask.contains(.fullScreen) }
+                let before = ([front] + group).lazy.compactMap {
+                    ($0.windowController as? TerminalWindowController)?.frameBeforeFullScreen
+                }.first
+                windows.append(
+                    SavedWindow(
+                        frame: (fullScreen ? before : nil) ?? front.frame, tabs: tabs,
+                        selected: selected, fullScreen: fullScreen,
+                        minimised: group.contains(where: \.isMiniaturized)))
             }
         }
         return SavedWindows(windows: windows)
@@ -405,7 +440,7 @@ final class TerminalWindows {
     func restore(_ saved: SavedWindows) -> Bool {
         let screens = NSScreen.screens.map(\.visibleFrame)
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-        var fronts: [(window: NSWindow, frame: CGRect)] = []
+        var fronts: [(window: NSWindow, frame: CGRect, saved: SavedWindow)] = []
         for savedWindow in saved.windows.reversed() {
             let frame = SavedWindows.placed(savedWindow.frame, on: screens)
             let content = NSWindow.contentRect(forFrameRect: frame, styleMask: styleMask).size
@@ -436,17 +471,56 @@ final class TerminalWindows {
             first?.tabbingMode = .automatic
             if let window = front ?? first {
                 window.tabGroup?.selectedWindow = window
-                fronts.append((window, frame))
+                fronts.append((window, frame, savedWindow))
             }
         }
         // Stacked back to front once all exist (the order they were made in isn't kept), and put
         // back where they were: showing a window can move it off another window's title bar.
-        for (window, frame) in fronts {
+        for (window, frame, _) in fronts {
             window.orderFront(nil)
             window.setFrame(frame, display: true)
         }
-        fronts.last?.window.makeKeyAndOrderFront(nil)
+        let key = fronts.last { !$0.saved.minimised }?.window
+        key?.makeKeyAndOrderFront(nil)
+        let minimised = fronts.filter { $0.saved.minimised }.map(\.window)
+        // From their normal frames, set above, so leaving full screen returns there.
+        let fullScreen = fronts.filter { $0.saved.fullScreen && !$0.saved.minimised }.map(\.window)
+        // After launching has finished, which AppKit needs for either.
+        DispatchQueue.main.async {
+            self.enterFullScreen(fullScreen[...]) {
+                // Last: a window minimised while another goes full screen stays on screen.
+                // Not one closed in the meantime.
+                minimised.filter { $0.windowController != nil }.forEach { $0.miniaturize(nil) }
+                if !fullScreen.isEmpty {
+                    key?.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
         return !fronts.isEmpty
+    }
+
+    /// Puts `windows` in full screen one at a time (macOS refuses one while another is still on
+    /// its way), then calls `done`. A window that doesn't report back (the app is hidden, say, or
+    /// it was closed) is given up on after a few seconds.
+    private func enterFullScreen(
+        _ windows: ArraySlice<NSWindow>, then done: @escaping @MainActor () -> Void
+    ) {
+        guard let window = windows.first else {
+            done()
+            return
+        }
+        // Closed since it was restored.
+        guard let controller = window.windowController as? TerminalWindowController else {
+            enterFullScreen(windows.dropFirst(), then: done)
+            return
+        }
+        controller.fullScreenWait = SettleOnce(timeout: .seconds(3)) { [weak self] in
+            // After the notification has been handled, so AppKit has finished the transition.
+            Task { @MainActor in
+                self?.enterFullScreen(windows.dropFirst(), then: done)
+            }
+        }
+        window.toggleFullScreen(nil)
     }
 
     /// Picks up a reloaded config in every window.

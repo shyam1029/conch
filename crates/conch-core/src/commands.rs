@@ -470,7 +470,7 @@ fn command_line(
     if end.y.saturating_sub(start.y) > MAX_TYPED_ROWS {
         return None;
     }
-    let typed = clean(&terminal.text_between(start, end)?);
+    let typed = clean(&terminal.typed_between(start, end)?);
     let typed = typed.trim();
     if typed.is_empty() {
         return None;
@@ -478,8 +478,6 @@ fn command_line(
     let reported = reported
         .map(|line| clean(&line))
         .filter(|line| shows(typed, line));
-    // shortcut: without a usable report, continuation and right-hand prompts come along;
-    // filter by each cell's semantic content if a shell without `cmdline_url` needs it.
     reported.or_else(|| Some(typed.to_owned()))
 }
 
