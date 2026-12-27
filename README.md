@@ -20,6 +20,9 @@ emulation library).
   Profile.
 - **Themes:** 10 built in (Catppuccin, GitHub, One Half, Rose Pine, TokyoNight, light and dark),
   your own in Ghostty's theme format, and a light/dark pair that follows the system.
+- **Commands:** zsh, bash and fish tell Conch where each command and its output are, with
+  nothing to set up (shell integration). ⌘↑ / ⌘↓ jump between commands, ⌘⇧A selects the last
+  command's output, and Copy Command / Copy Output are in the Edit and right-click menus.
 - **Command blocks and notifications:** with shell integration, each command has a separator,
   a status bar (green, red if it failed) and its duration; a long command that finishes out of
   sight, or a program's notification (OSC 9 / 777), reaches Notification Centre.

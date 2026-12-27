@@ -6,6 +6,13 @@ All notable changes to Conch are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
+Command blocks: Conch knows where each command, its output and its exit status are. Jump between
+commands, copy a command or its output, see failures and durations at a glance, get notified when
+a long command finishes out of sight, ⌘-click links, and let programs use the clipboard (reads
+ask first).
+
 ### Added
 
 - **Shell integration:** the login shell reports where each prompt, command and output starts
@@ -112,5 +119,6 @@ with 0.2.0.
 - **Robustness:** a program that stops reading its input can't freeze the terminal (input goes
   through a writer thread with a bounded queue).
 
+[0.3.0]: https://github.com/shyam1029/conch/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shyam1029/conch/releases/tag/v0.2.0
 [0.1.0]: https://github.com/shyam1029/conch/releases/tag/v0.1.0
