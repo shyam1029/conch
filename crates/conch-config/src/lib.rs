@@ -64,6 +64,9 @@ pub struct Config {
     pub font_ligatures: bool,
     /// `restore-windows`: reopen the windows, tabs and splits (in their folders) at launch.
     pub restore_windows: bool,
+    /// `shell-integration`: whether the login shell loads Conch's scripts. It applies to
+    /// terminals started afterwards.
+    pub shell_integration: ShellIntegration,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -115,6 +118,7 @@ impl Default for Config {
             unfocused_split_opacity: 0.85,
             font_ligatures: true,
             restore_windows: true,
+            shell_integration: ShellIntegration::Auto,
             default_profile: None,
             profiles: Vec::new(),
         }
@@ -144,6 +148,15 @@ pub enum CursorStyle {
     Bar,
     /// A line under the character.
     Underline,
+}
+
+/// Whether shells report where prompts and commands are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellIntegration {
+    /// The login shell loads Conch's script (`"auto"`).
+    Auto,
+    /// Shells start as they are (`"none"`).
+    Disabled,
 }
 
 /// Which Option keys act as Alt (Meta) instead of typing special characters.
@@ -215,7 +228,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 16] = [
+    pub const KEYS: [&str; 17] = [
         "font-family",
         "font-size",
         "theme",
@@ -232,6 +245,7 @@ impl Config {
         "font-ligatures",
         "default-profile",
         "restore-windows",
+        "shell-integration",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -367,6 +381,15 @@ impl Config {
             "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
             "font-ligatures" => self.font_ligatures = boolean(item)?,
             "restore-windows" => self.restore_windows = boolean(item)?,
+            "shell-integration" => {
+                self.shell_integration = choice(
+                    item,
+                    &[
+                        ("auto", ShellIntegration::Auto),
+                        ("none", ShellIntegration::Disabled),
+                    ],
+                )?;
+            }
             "default-profile" => {
                 self.default_profile = match item.as_str() {
                     Some("") => None,

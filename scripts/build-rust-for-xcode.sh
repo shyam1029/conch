@@ -17,6 +17,10 @@ if [ -n "${TARGET_BUILD_DIR:-}" ] && [ -n "${UNLOCALIZED_RESOURCES_FOLDER_PATH:-
     cp LICENSE "${resources}/LICENSE.txt"
     cp THIRD_PARTY_NOTICES.md "${resources}/ThirdPartyNotices.md"
     cp crates/conch-config/themes/THIRD_PARTY.md "${resources}/ThirdPartyThemes.md"
+    # The shell-integration scripts, which Conch points the login shell at. Removed first so
+    # a script that's gone from the repository doesn't stay in the app.
+    rm -rf "${resources}/shell-integration"
+    cp -R shell-integration "${resources}/shell-integration"
 fi
 
 if [ "${CONFIGURATION:-Debug}" = "Release" ]; then
