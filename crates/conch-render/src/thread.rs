@@ -130,6 +130,8 @@ pub enum RenderMsg {
     Highlights(Vec<conch_vt::SearchMatch>),
     /// Ligatures on or off (`font-ligatures`).
     Ligatures(bool),
+    /// The command blocks on screen (empty: none), sent ahead of the frame they belong to.
+    CommandBlocks(Vec<conch_vt::CommandBlock>),
     /// Draw anything pending, then reply with how many terminal updates the thread has handled
     /// so far (tests, screenshots). For a window layer, "drawn" means committed to the GPU.
     Flush(Sender<u64>),
@@ -154,6 +156,16 @@ impl RenderSender {
         move |matches| {
             // A stopped thread has nothing left to highlight.
             sender.send(RenderMsg::Highlights(matches));
+        }
+    }
+
+    /// A function that sends command blocks to the render thread (for the session, which knows
+    /// them), through the same channel as frames so they stay in order.
+    pub fn block_sink(&self) -> impl FnMut(Vec<conch_vt::CommandBlock>) + Send + 'static {
+        let sender = self.clone();
+        move |blocks| {
+            // A stopped thread has nothing left to mark.
+            sender.send(RenderMsg::CommandBlocks(blocks));
         }
     }
 
@@ -311,6 +323,10 @@ struct Loop<P, S> {
     highlights: Vec<conch_vt::SearchMatch>,
     /// Ligatures on (`font-ligatures`), kept for a builder made later.
     ligatures: bool,
+    /// The command blocks of the text on screen, kept for a builder made later.
+    blocks: Vec<conch_vt::CommandBlock>,
+    /// Blocks waiting for the frame they belong to.
+    next_blocks: Option<Vec<conch_vt::CommandBlock>>,
     blink: BlinkTimer,
     /// Something changed since the last frame.
     dirty: bool,
@@ -341,6 +357,8 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             theme: crate::ThemeOverrides::default(),
             highlights: Vec::new(),
             ligatures: true,
+            blocks: Vec::new(),
+            next_blocks: None,
             blink,
             dirty: false,
             retry_at: None,
@@ -406,6 +424,12 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 self.grid.update(&mut state);
                 // Returned before any drawing, so the IO thread can prepare the next update.
                 (self.config.give_back)(state);
+                if let Some(blocks) = self.next_blocks.take() {
+                    if let Some(builder) = &mut self.builder {
+                        builder.set_command_blocks(blocks.clone());
+                    }
+                    self.blocks = blocks;
+                }
                 if self.grid.cursor() != cursor_before {
                     self.blink.restart(Instant::now());
                 }
@@ -463,6 +487,9 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 self.highlights = matches;
                 self.dirty = true;
             }
+            // Held until that frame, which marks the thread dirty: a frame drawn meanwhile (a
+            // blink) must not put them on the old text.
+            RenderMsg::CommandBlocks(blocks) => self.next_blocks = Some(blocks),
             RenderMsg::Flush(done) => flushes.push(done),
             RenderMsg::Shutdown => return false,
         }
@@ -483,6 +510,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 builder.set_theme(self.theme);
                 builder.set_search_matches(self.highlights.clone());
                 builder.set_ligatures(self.ligatures);
+                builder.set_command_blocks(self.blocks.clone());
                 self.builder = Some(builder);
             }
             self.scale = Some(scale);
@@ -537,6 +565,16 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             cursor_blink_on: !self.blinking() || self.blink.is_on(Instant::now()),
             focused: self.focused,
             origin,
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a drawable side is at most 16384"
+            )]
+            width: self.surface_size.map_or(0.0, |(width, _)| width as f32),
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a scale factor, at most 16"
+            )]
+            scale: self.scale.unwrap_or(1.0) as f32,
         };
         let (Some(builder), Some(glyphs)) = (&mut self.builder, &mut self.glyphs) else {
             return;

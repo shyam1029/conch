@@ -229,6 +229,10 @@ pub struct Colors {
     pub foreground: Rgb,
     /// Explicit cursor colour, if a program set one.
     pub cursor: Option<Rgb>,
+    /// ANSI red (palette 1), as the theme and programs have it.
+    pub red: Rgb,
+    /// ANSI green (palette 2).
+    pub green: Rgb,
 }
 
 /// A terminal's render state: the snapshot a renderer reads to draw a frame.
@@ -271,6 +275,8 @@ struct TerminalColors {
     foreground: Option<Rgb>,
     background: Option<Rgb>,
     cursor: Option<Rgb>,
+    red: Rgb,
+    green: Rgb,
 }
 
 impl TerminalColors {
@@ -289,7 +295,20 @@ impl TerminalColors {
                 Err(err) => panic!("libghostty-vt rejected terminal colour query {key}: {err}"),
             }
         };
+        let mut palette = [sys::GhosttyColorRgb { r: 0, g: 0, b: 0 }; 256];
+        // SAFETY: COLOR_PALETTE is documented with output type `GhosttyColorRgb[256]`, which
+        // `palette` is; the terminal is live and borrowed as above.
+        let code = unsafe {
+            sys::ghostty_terminal_get(
+                terminal.raw(),
+                sys::GHOSTTY_TERMINAL_DATA_COLOR_PALETTE,
+                palette.as_mut_ptr().cast(),
+            )
+        };
+        debug_assert!(Error::check(code).is_ok(), "palette query rejected");
         TerminalColors {
+            red: Rgb::from(palette[1]),
+            green: Rgb::from(palette[2]),
             foreground: color(sys::GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND),
             background: color(sys::GHOSTTY_TERMINAL_DATA_COLOR_BACKGROUND),
             cursor: color(sys::GHOSTTY_TERMINAL_DATA_COLOR_CURSOR),
@@ -481,6 +500,8 @@ impl RenderState {
             background: from_terminal.background.unwrap_or(background),
             foreground: from_terminal.foreground.unwrap_or(foreground),
             cursor: from_terminal.cursor.or(cursor),
+            red: from_terminal.red,
+            green: from_terminal.green,
         }
     }
 

@@ -20,6 +20,9 @@ emulation library).
   Profile.
 - **Themes:** 10 built in (Catppuccin, GitHub, One Half, Rose Pine, TokyoNight, light and dark),
   your own in Ghostty's theme format, and a light/dark pair that follows the system.
+- **Command blocks and notifications:** with shell integration, each command has a separator,
+  a status bar (green, red if it failed) and its duration; a long command that finishes out of
+  sight, or a program's notification (OSC 9 / 777), reaches Notification Centre.
 - **Find** in the scrollback (⌘F), **Select All**, a right-click menu, copy-on-select.
 - **Input done right:** input methods (Japanese, Chinese, Korean…) drawn in place, the kitty
   keyboard protocol, Option as Alt, bracketed paste with a confirmation before multi-line pastes
@@ -65,6 +68,11 @@ env = { AWS_PROFILE = "work" }
 ```
 
 Mistakes are reported where they are (line and column), and the rest of the file still applies.
+
+`command-blocks = false` hides the marks around commands. `notify-after` (seconds, 10 by default,
+0 is off) sets how long a command must take to notify you, and `program-notifications = false`
+ignores programs' own notifications (at most
+three a minute from each terminal). Neither notifies about the terminal you're looking at.
 
 ### Shell integration
 

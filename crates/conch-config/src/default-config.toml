@@ -67,6 +67,20 @@
 # It applies to terminals opened afterwards.
 # shell-integration = "auto"
 
+# --- Commands and notifications ---
+
+# Mark each command in the terminal (needs shell integration): a line above its prompt, a bar
+# beside it (green, red if it failed) and how long it took.
+# command-blocks = true
+
+# Notify when a command that took at least this many seconds finishes while you're not looking
+# at its terminal (0 to 86400; 0 turns it off).
+# notify-after = 10
+
+# Show the notifications programs ask for (OSC 9 and OSC 777), when you're not looking at
+# their terminal: at most three a minute from each.
+# program-notifications = true
+
 # --- Windows ---
 
 # Reopen the windows, tabs and splits that were open when Conch quit, each terminal in the

@@ -17,6 +17,30 @@ void* __swift_bridge__$Vec_ConfigReport$get_mut(void* vec_ptr, uintptr_t index);
 uintptr_t __swift_bridge__$Vec_ConfigReport$len(void* vec_ptr);
 void* __swift_bridge__$Vec_ConfigReport$as_ptr(void* vec_ptr);
 
+typedef struct FinishedNotice FinishedNotice;
+void __swift_bridge__$FinishedNotice$_free(void* self);
+
+void* __swift_bridge__$Vec_FinishedNotice$new(void);
+void __swift_bridge__$Vec_FinishedNotice$drop(void* vec_ptr);
+void __swift_bridge__$Vec_FinishedNotice$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_FinishedNotice$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_FinishedNotice$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_FinishedNotice$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_FinishedNotice$len(void* vec_ptr);
+void* __swift_bridge__$Vec_FinishedNotice$as_ptr(void* vec_ptr);
+
+typedef struct ProgramNotification ProgramNotification;
+void __swift_bridge__$ProgramNotification$_free(void* self);
+
+void* __swift_bridge__$Vec_ProgramNotification$new(void);
+void __swift_bridge__$Vec_ProgramNotification$drop(void* vec_ptr);
+void __swift_bridge__$Vec_ProgramNotification$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_ProgramNotification$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_ProgramNotification$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_ProgramNotification$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_ProgramNotification$len(void* vec_ptr);
+void* __swift_bridge__$Vec_ProgramNotification$as_ptr(void* vec_ptr);
+
 typedef struct TerminalSurface TerminalSurface;
 void __swift_bridge__$TerminalSurface$_free(void* self);
 
@@ -49,6 +73,14 @@ void* __swift_bridge__$config_profile_names(void);
 void* __swift_bridge__$config_default_profile(void);
 void* __swift_bridge__$config_profile_program(struct RustStr profile);
 bool __swift_bridge__$config_restore_windows(void);
+double __swift_bridge__$config_notify_after(void);
+bool __swift_bridge__$config_program_notifications(void);
+void* __swift_bridge__$FinishedNotice$command(void* self);
+struct __private__OptionI32 __swift_bridge__$FinishedNotice$exit_code(void* self);
+double __swift_bridge__$FinishedNotice$seconds(void* self);
+void* __swift_bridge__$FinishedNotice$duration_text(void* self);
+void* __swift_bridge__$ProgramNotification$title(void* self);
+void* __swift_bridge__$ProgramNotification$body(void* self);
 void* __swift_bridge__$TerminalSurface$new(uintptr_t layer_ptr, uint32_t width_px, uint32_t height_px, double scale, void* profile, void* folder);
 void* __swift_bridge__$TerminalSurface$start_notice(void* self);
 void* __swift_bridge__$TerminalSurface$working_directory(void* self);
@@ -58,6 +90,8 @@ void __swift_bridge__$TerminalSurface$set_visible(void* self, bool visible);
 void __swift_bridge__$TerminalSurface$set_focused(void* self, bool focused);
 struct __private__OptionI32 __swift_bridge__$TerminalSurface$poll_exit_code(void* self);
 void __swift_bridge__$TerminalSurface$apply_config(void* self);
+void* __swift_bridge__$TerminalSurface$take_finished_command(void* self);
+void* __swift_bridge__$TerminalSurface$take_notification(void* self);
 void* __swift_bridge__$TerminalSurface$title(void* self);
 void __swift_bridge__$TerminalSurface$find(void* self, void* text);
 void __swift_bridge__$TerminalSurface$find_next(void* self);

@@ -50,6 +50,12 @@ public func configProfileProgram<GenericToRustStr: ToRustStr>(_ profile: Generic
 public func configRestoreWindows() -> Bool {
     __swift_bridge__$config_restore_windows()
 }
+public func configNotifyAfter() -> Double {
+    __swift_bridge__$config_notify_after()
+}
+public func configProgramNotifications() -> Bool {
+    __swift_bridge__$config_program_notifications()
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -225,6 +231,182 @@ extension ConfigReport: Vectorizable {
 }
 
 
+public class FinishedNotice: FinishedNoticeRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$FinishedNotice$_free(ptr)
+        }
+    }
+}
+public class FinishedNoticeRefMut: FinishedNoticeRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class FinishedNoticeRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension FinishedNoticeRef {
+    public func command() -> RustString {
+        RustString(ptr: __swift_bridge__$FinishedNotice$command(ptr))
+    }
+
+    public func exitCode() -> Optional<Int32> {
+        __swift_bridge__$FinishedNotice$exit_code(ptr).intoSwiftRepr()
+    }
+
+    public func seconds() -> Double {
+        __swift_bridge__$FinishedNotice$seconds(ptr)
+    }
+
+    public func durationText() -> RustString {
+        RustString(ptr: __swift_bridge__$FinishedNotice$duration_text(ptr))
+    }
+}
+extension FinishedNotice: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_FinishedNotice$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_FinishedNotice$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: FinishedNotice) {
+        __swift_bridge__$Vec_FinishedNotice$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_FinishedNotice$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (FinishedNotice(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<FinishedNoticeRef> {
+        let pointer = __swift_bridge__$Vec_FinishedNotice$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return FinishedNoticeRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<FinishedNoticeRefMut> {
+        let pointer = __swift_bridge__$Vec_FinishedNotice$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return FinishedNoticeRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<FinishedNoticeRef> {
+        UnsafePointer<FinishedNoticeRef>(OpaquePointer(__swift_bridge__$Vec_FinishedNotice$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_FinishedNotice$len(vecPtr)
+    }
+}
+
+
+public class ProgramNotification: ProgramNotificationRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$ProgramNotification$_free(ptr)
+        }
+    }
+}
+public class ProgramNotificationRefMut: ProgramNotificationRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class ProgramNotificationRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension ProgramNotificationRef {
+    public func title() -> RustString {
+        RustString(ptr: __swift_bridge__$ProgramNotification$title(ptr))
+    }
+
+    public func body() -> RustString {
+        RustString(ptr: __swift_bridge__$ProgramNotification$body(ptr))
+    }
+}
+extension ProgramNotification: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_ProgramNotification$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_ProgramNotification$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: ProgramNotification) {
+        __swift_bridge__$Vec_ProgramNotification$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_ProgramNotification$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (ProgramNotification(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ProgramNotificationRef> {
+        let pointer = __swift_bridge__$Vec_ProgramNotification$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ProgramNotificationRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ProgramNotificationRefMut> {
+        let pointer = __swift_bridge__$Vec_ProgramNotification$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ProgramNotificationRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<ProgramNotificationRef> {
+        UnsafePointer<ProgramNotificationRef>(OpaquePointer(__swift_bridge__$Vec_ProgramNotification$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_ProgramNotification$len(vecPtr)
+    }
+}
+
+
 public class TerminalSurface: TerminalSurfaceRefMut {
     var isOwned: Bool = true
 
@@ -255,6 +437,14 @@ extension TerminalSurfaceRefMut {
 
     public func applyConfig() {
         __swift_bridge__$TerminalSurface$apply_config(ptr)
+    }
+
+    public func takeFinishedCommand() -> Optional<FinishedNotice> {
+        { let val = __swift_bridge__$TerminalSurface$take_finished_command(ptr); if val != nil { return FinishedNotice(ptr: val!) } else { return nil } }()
+    }
+
+    public func takeNotification() -> Optional<ProgramNotification> {
+        { let val = __swift_bridge__$TerminalSurface$take_notification(ptr); if val != nil { return ProgramNotification(ptr: val!) } else { return nil } }()
     }
 
     public func adjustFontSize(_ steps: Int32) {

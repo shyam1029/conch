@@ -51,6 +51,8 @@ final class TerminalView: NSView {
     }()
 
     private var surface: TerminalSurface?
+    /// Names this terminal in its notifications, so a click finds it again.
+    let notificationID = UUID()
 
     /// Applies the reloaded config: terminal settings (scrollback, default cursor,
     /// Option-as-Alt), font and padding.
@@ -343,9 +345,39 @@ final class TerminalView: NSView {
         // No local reference to the surface is kept past this point, so `stop()` really
         // releases it (stopping the render thread) before the window closes.
         updateTitle()
+        postNotifications()
         if let code = surface?.pollExitCode() {
             end()
             onExit?(code)
+        }
+    }
+
+    /// Tells the person about long commands that finished, and passes on programs' notifications,
+    /// unless they're looking at this terminal. Both are taken either way.
+    private func postNotifications() {
+        guard let surface, let window else { return }
+        let lookedAt = NotificationRules.isLookedAt(
+            appActive: NSApp.isActive,
+            windowKey: window.isKeyWindow || window.attachedSheet?.isKeyWindow == true,
+            tabSelected: (window.tabGroup?.selectedWindow ?? window) === window,
+            paneVisible: !isHiddenOrHasHiddenAncestor)
+        while let finished = surface.takeFinishedCommand() {
+            guard !lookedAt,
+                NotificationRules.notifies(seconds: finished.seconds(), after: configNotifyAfter())
+            else { continue }
+            TerminalNotifications.post(
+                title: NotificationRules.title(command: finished.command().toString()),
+                body: NotificationRules.body(
+                    exitCode: finished.exitCode(), duration: finished.durationText().toString()),
+                terminal: notificationID, identifier: UUID().uuidString)
+        }
+        while let notification = surface.takeNotification() {
+            guard !lookedAt, configProgramNotifications() else { continue }
+            let given = notification.title().toString()
+            TerminalNotifications.post(
+                title: given.isEmpty ? title : given, body: notification.body().toString(),
+                terminal: notificationID,
+                identifier: NotificationRules.programIdentifier(terminal: notificationID))
         }
     }
 
@@ -1065,6 +1097,14 @@ final class TerminalViews {
 
     func add(_ view: TerminalView) {
         views.add(view)
+    }
+
+    /// Brings the terminal a notification was about to the front, if it's still there.
+    func reveal(_ id: UUID) {
+        guard let view = views.allObjects.first(where: { $0.notificationID == id }),
+            let controller = view.window?.windowController as? TerminalWindowController
+        else { return }
+        controller.reveal(view)
     }
 
     /// Applies the reloaded config to every terminal.

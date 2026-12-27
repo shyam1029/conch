@@ -63,6 +63,8 @@ impl CellGrid {
                     b: 255,
                 },
                 cursor: None,
+                red: Rgb::default(),
+                green: Rgb::default(),
             },
         }
     }

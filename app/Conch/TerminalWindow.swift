@@ -111,6 +111,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         window?.makeFirstResponder(view)
     }
 
+    /// Brings this window (or tab) to the front with `view`'s pane shown and focused.
+    func reveal(_ view: TerminalView) {
+        NSApp.activate()
+        window?.deminiaturize(nil)
+        window?.makeKeyAndOrderFront(nil)
+        container.unzoom(unless: view)
+        focus(view)
+    }
+
     /// A terminal goes (its program ended, or its pane was closed): its neighbour gets the space
     /// and the focus, and the window closes with its last terminal.
     private func remove(_ view: TerminalView) {

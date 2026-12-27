@@ -3,19 +3,23 @@
 //! layer, and the view forwards size, visibility and focus changes to it. All its methods are
 //! called on the main thread; the work happens on the session's and render thread's own threads.
 
+use std::collections::VecDeque;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use conch_core::{Event, PasteOutcome, ScrollAccumulator, ScrollEvent, Session, Which};
+use conch_core::{
+    Event, FinishedCommand, PasteOutcome, ScrollAccumulator, ScrollEvent, Session, Which,
+    format_duration,
+};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
     RenderThread, Surface, grid_for, padding_px, render_channel, sane_scale,
 };
 use conch_vt::{
-    Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent, MouseGeometry,
-    is_text_char,
+    DesktopNotification, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent,
+    MouseGeometry, is_text_char,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -113,6 +117,48 @@ impl Surface for CountingSurface {
     }
 }
 
+/// A command that finished, for the app to tell the person about.
+#[derive(Debug)]
+pub struct FinishedNotice(FinishedCommand);
+
+impl FinishedNotice {
+    /// Its command line, or "" if it couldn't be read.
+    pub fn command(&self) -> String {
+        self.0.command.clone().unwrap_or_default()
+    }
+
+    /// Its exit status, if the shell sent one.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.0.exit_code
+    }
+
+    /// How long it ran, in seconds.
+    pub fn seconds(&self) -> f64 {
+        self.0.duration.as_secs_f64()
+    }
+
+    /// How long it ran, as shown beside it.
+    pub fn duration_text(&self) -> String {
+        format_duration(self.0.duration)
+    }
+}
+
+/// A notification a program asked for.
+#[derive(Debug)]
+pub struct ProgramNotification(DesktopNotification);
+
+impl ProgramNotification {
+    /// Its title, or "".
+    pub fn title(&self) -> String {
+        self.0.title.clone()
+    }
+
+    /// Its message.
+    pub fn body(&self) -> String {
+        self.0.body.clone()
+    }
+}
+
 /// A running terminal.
 struct Running {
     // Order matters: fields drop in order, so the render thread stops before the session (which
@@ -132,6 +178,9 @@ struct Running {
     padding_pt: f64,
     /// The profile this terminal started with ("" for the top-level settings).
     profile: String,
+    /// Taken from the session, not yet handed to the app.
+    finished: VecDeque<FinishedCommand>,
+    notifications: VecDeque<DesktopNotification>,
 }
 
 /// One terminal drawn into a view's `CAMetalLayer`.
@@ -334,6 +383,28 @@ impl TerminalSurface {
             }
         }
         running.exit_code
+    }
+
+    /// The next command that finished, oldest first; call until `None`.
+    pub fn take_finished_command(&mut self) -> Option<FinishedNotice> {
+        let running = self.running.as_mut().ok()?;
+        if running.finished.is_empty() {
+            running
+                .finished
+                .extend(running.session.take_finished_commands());
+        }
+        running.finished.pop_front().map(FinishedNotice)
+    }
+
+    /// The next notification a program asked for; call until `None`.
+    pub fn take_notification(&mut self) -> Option<ProgramNotification> {
+        let running = self.running.as_mut().ok()?;
+        if running.notifications.is_empty() {
+            running
+                .notifications
+                .extend(running.session.take_notifications());
+        }
+        running.notifications.pop_front().map(ProgramNotification)
     }
 
     /// A key press, repeat or release from the view, with `AppKit`'s raw values: `action` 0 press,
@@ -911,6 +982,8 @@ fn start(
     let _ = session.configure(crate::config::terminal_settings(profile));
     // Search matches are drawn by the render thread. Fails only if the session has stopped.
     let _ = session.set_highlight_sink(Box::new(sender.highlight_sink()));
+    // So are the command blocks.
+    let _ = session.set_block_sink(Box::new(sender.block_sink()));
     stats.scale.store(scale.to_bits(), Ordering::Relaxed);
     let resizer = session.resizer();
     let grid_stats = Arc::clone(stats);
@@ -958,6 +1031,8 @@ fn start(
         size_override: None,
         padding_pt,
         profile: profile.to_owned(),
+        finished: VecDeque::new(),
+        notifications: VecDeque::new(),
     })
 }
 

@@ -7,6 +7,7 @@
 //! The API grows feature by feature: M0 covers creating a terminal, feeding it bytes, resizing,
 //! and reading basic state. Rendering, input encoding, search and selection come later.
 
+mod block;
 mod error;
 mod key;
 mod mouse;
@@ -19,6 +20,7 @@ mod semantic;
 mod terminal;
 pub mod unicode;
 
+pub use block::{BlockStatus, CommandBlock};
 pub use error::Error;
 pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt, is_text_char};
 pub use mouse::{MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry};
@@ -30,8 +32,9 @@ pub use render::{
 pub use search::{SearchMatch, SearchMut, SearchStatus};
 pub use semantic::{ScreenPoint, SemanticEvent, SemanticKind, TrackedRef};
 pub use terminal::{
-    CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, MAX_TITLE_BYTES,
-    SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal, TerminalColors,
+    CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, DesktopNotification, GridSize,
+    MAX_NOTIFICATIONS, MAX_TITLE_BYTES, SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal,
+    TerminalColors,
 };
 
 /// The libghostty-vt version Conch is built against.

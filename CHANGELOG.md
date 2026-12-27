@@ -13,6 +13,9 @@ All notable changes to Conch are listed here. The format follows
   (macOS's `/bin/bash` needs one line, see the README). `shell-integration = "none"` turns it off.
 - **Commands:** ⌘↑ / ⌘↓ jump between prompts, Select Output (⌘⇧A) selects the last command's
   output, and Copy Command / Copy Output are in the Edit and right-click menus.
+- **Command blocks and notifications:** a separator, status bar and duration for each command
+  (`command-blocks`); macOS notifications for long commands that finish out of sight
+  (`notify-after`) and for programs that ask (OSC 9 / 777, `program-notifications`).
 
 ## [0.2.0] - 2026-12-26
 

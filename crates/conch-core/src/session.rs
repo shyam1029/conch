@@ -15,13 +15,15 @@ use conch_pty::{ForegroundProbe, Pty, WindowSize};
 
 use crate::finder::{Finder, HighlightSink, SearchState};
 use conch_vt::{
-    CursorStyle, GridSize, Key, KeyAction, KeyEncoder, KeyEvent, Mods, MouseAction, MouseButton,
-    MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar,
-    Terminal, TerminalColors, UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
+    CommandBlock, CursorStyle, DesktopNotification, GridSize, Key, KeyAction, KeyEncoder, KeyEvent,
+    Mods, MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt,
+    RenderState, ScrollTo, Scrollbar, Terminal, TerminalColors, UpdatingRenderState, encode_focus,
+    encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
-use crate::commands::{CommandLog, CommandSnapshot, Which};
+use crate::commands::{CommandLog, CommandSnapshot, FinishedCommand, Layout, Which};
+use crate::notices::Notices;
 
 /// Cell size in pixels passed to libghostty-vt on resize. Placeholder until the renderer (M1)
 /// knows the real font metrics; it only matters for image protocols and pixel size reports.
@@ -50,6 +52,11 @@ const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// no further frames are published; the session itself keeps working. If the renderer drops a
 /// state instead of giving it back, the session takes a new one at the next change.
 pub type FrameSink = Box<dyn FnMut(UpdatingRenderState) + Send>;
+
+/// Receives the command blocks in the viewport whenever they change: called **on the session's
+/// IO thread**, before the frame they belong to is handed to the [`FrameSink`]. It must not
+/// block or panic.
+pub type BlockSink = Box<dyn FnMut(Vec<CommandBlock>) + Send>;
 
 /// Resizes a session from any thread. Cheap to clone; see [`Session::resizer`].
 #[derive(Clone)]
@@ -92,6 +99,9 @@ pub struct TerminalSettings {
     pub option_as_alt: OptionAsAlt,
     /// The theme's colours (default foreground, background, cursor, palette).
     pub colors: TerminalColors,
+    /// Whether command blocks are worked out for the renderer (see
+    /// [`Session::set_block_sink`]).
+    pub command_blocks: bool,
 }
 
 /// What happened to a paste (see [`Session::paste`]).
@@ -213,6 +223,8 @@ enum Message {
     ScreenText(Sender<Result<String, conch_vt::Error>>),
     /// Where to send search highlights.
     HighlightSink(HighlightSink),
+    /// Where to send command blocks.
+    BlockSink(BlockSink),
     /// Find this text (the find bar's field changed).
     Find(String),
     /// Select the next (older) match.
@@ -262,6 +274,8 @@ pub struct Session {
     pwd: Arc<Mutex<Option<String>>>,
     /// The find bar's state, kept current by the IO thread.
     search: Arc<Mutex<SearchState>>,
+    /// Finished commands and notifications, filled by the IO thread.
+    notices: Arc<Mutex<Notices>>,
     /// Tells which program is in the foreground, without the IO thread (dropped before the
     /// pseudo-terminal, so the program still gets its hang-up signal right away).
     foreground: Option<ForegroundProbe>,
@@ -323,6 +337,7 @@ impl Session {
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
+        let notices = Arc::new(Mutex::new(Notices::default()));
         let foreground = Some(pty.foreground_probe()?);
 
         let reader_messages = messages.clone();
@@ -343,6 +358,7 @@ impl Session {
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
+                notices: Arc::clone(&notices),
             };
             move || {
                 io_loop(
@@ -369,6 +385,7 @@ impl Session {
             title,
             pwd,
             search,
+            notices,
             foreground,
         })
     }
@@ -729,6 +746,30 @@ impl Session {
         self.send(Message::HighlightSink(sink))
     }
 
+    /// Where to send the command blocks on screen (from the shell's marks) whenever they change.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the session has stopped.
+    pub fn set_block_sink(&self, sink: BlockSink) -> Result<(), SessionError> {
+        self.send(Message::BlockSink(sink))
+    }
+
+    /// The commands that finished since the last call (at most the 10 newest), without waiting.
+    pub fn take_finished_commands(&self) -> Vec<FinishedCommand> {
+        self.notices().take_finished()
+    }
+
+    /// The notifications programs asked for since the last call (at most one a second and 10
+    /// waiting), without waiting.
+    pub fn take_notifications(&self) -> Vec<DesktopNotification> {
+        self.notices().take_notifications()
+    }
+
+    fn notices(&self) -> std::sync::MutexGuard<'_, Notices> {
+        self.notices.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Finds `text` on screen and in the scrollback (ASCII letters in any case), opening the
     /// search if needed; matches are counted ([`search_state`](Self::search_state)) and
     /// highlighted. Empty text finds nothing but keeps the search open.
@@ -1013,6 +1054,12 @@ struct Renderer {
     retry_at: Option<Instant>,
     /// The sink panicked; it isn't called again.
     sink_failed: bool,
+    /// Where command blocks go, and what was last sent there.
+    block_sink: Option<BlockSink>,
+    blocks: Vec<CommandBlock>,
+    /// Whether to work them out (`command-blocks`), and what they were last worked out from.
+    show_blocks: bool,
+    block_layout: Option<Layout>,
 }
 
 impl Renderer {
@@ -1026,18 +1073,27 @@ impl Renderer {
             last_published: None,
             retry_at: None,
             sink_failed: false,
+            block_sink: None,
+            blocks: Vec::new(),
+            show_blocks: true,
+            block_layout: None,
         }
     }
 
     /// The screen changed: publish a frame if possible.
-    fn changed(&mut self, terminal: &mut Terminal, events: &Sender<Event>) {
+    fn changed(&mut self, terminal: &mut Terminal, commands: &CommandLog, events: &Sender<Event>) {
         self.needs_update = true;
-        self.publish_if_due(terminal, events);
+        self.publish_if_due(terminal, commands, events);
     }
 
     /// Starts an update and hands the state to the sink if the screen changed, the state is
     /// available, no render hold is active (or it has timed out), and no retry is pending.
-    fn publish_if_due(&mut self, terminal: &mut Terminal, events: &Sender<Event>) {
+    fn publish_if_due(
+        &mut self,
+        terminal: &mut Terminal,
+        commands: &CommandLog,
+        events: &Sender<Event>,
+    ) {
         self.track_hold(terminal);
         if self.state.is_none() {
             // Normally the renderer still has it and this returns `None`. If the renderer dropped
@@ -1057,6 +1113,8 @@ impl Renderer {
                 self.needs_update = false;
                 self.retry_at = None;
                 self.last_published = Some(Instant::now());
+                // Before the frame, so both are drawn together.
+                self.publish_blocks(terminal, commands);
                 let sink = &mut self.sink;
                 // A panicking sink must not take the IO thread (and the session) down with it.
                 if panic::catch_unwind(AssertUnwindSafe(|| sink(updating))).is_err() {
@@ -1074,8 +1132,36 @@ impl Renderer {
         }
     }
 
+    /// Sends the command blocks in the viewport (none when turned off) if they changed.
+    fn publish_blocks(&mut self, terminal: &Terminal, commands: &CommandLog) {
+        let Some(sink) = &mut self.block_sink else {
+            return;
+        };
+        let layout = self.show_blocks.then(|| commands.layout(terminal));
+        // Turned off: `None` both times once the empty list has gone.
+        if layout == self.block_layout && (layout.is_some() || self.blocks.is_empty()) {
+            return;
+        }
+        self.block_layout = layout;
+        let blocks = if layout.is_some() {
+            commands.blocks(terminal)
+        } else {
+            Vec::new()
+        };
+        if blocks != self.blocks {
+            self.blocks.clone_from(&blocks);
+            sink(blocks);
+        }
+    }
+
     /// The renderer gave a render state back.
-    fn returned(&mut self, state: RenderState, terminal: &mut Terminal, events: &Sender<Event>) {
+    fn returned(
+        &mut self,
+        state: RenderState,
+        terminal: &mut Terminal,
+        commands: &CommandLog,
+        events: &Sender<Event>,
+    ) {
         if !state.is_from(terminal) {
             // Only possible by misusing `RenderStateReturn` across sessions; installing it would
             // make every update fail.
@@ -1085,7 +1171,7 @@ impl Renderer {
             return;
         }
         self.state = Some(state);
-        self.publish_if_due(terminal, events);
+        self.publish_if_due(terminal, commands, events);
     }
 
     /// Updates `hold_since` from the terminal.
@@ -1125,9 +1211,14 @@ impl Renderer {
 }
 
 /// Marks the screen as changed for the renderer, if there is one.
-fn changed(renderer: &mut Option<Renderer>, terminal: &mut Terminal, events: &Sender<Event>) {
+fn changed(
+    renderer: &mut Option<Renderer>,
+    terminal: &mut Terminal,
+    commands: &CommandLog,
+    events: &Sender<Event>,
+) {
     if let Some(renderer) = renderer {
-        renderer.changed(terminal, events);
+        renderer.changed(terminal, commands, events);
     }
 }
 
@@ -1226,6 +1317,7 @@ fn paste(
 fn scroll_to_bottom(
     terminal: &mut Terminal,
     renderer: &mut Option<Renderer>,
+    commands: &CommandLog,
     events: &Sender<Event>,
 ) {
     let bar = terminal.scrollbar();
@@ -1238,7 +1330,7 @@ fn scroll_to_bottom(
         terminal.clear_selection();
     }
     if scrolled || selected {
-        changed(renderer, terminal, events);
+        changed(renderer, terminal, commands, events);
     }
 }
 
@@ -1316,13 +1408,14 @@ fn apply_scroll(
     terminal: &mut Terminal,
     writer: &Writer,
     renderer: &mut Option<Renderer>,
+    commands: &CommandLog,
     events: &Sender<Event>,
 ) {
     match target {
         Scrolled::ToProgram => writer.send_droppable(bytes),
         Scrolled::Viewport(rows) => {
             terminal.scroll_viewport(ScrollTo::Delta(rows));
-            changed(renderer, terminal, events);
+            changed(renderer, terminal, commands, events);
         }
     }
 }
@@ -1337,6 +1430,26 @@ struct Shared {
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
+    notices: Arc<Mutex<Notices>>,
+}
+
+/// Moves what the last output finished or asked to notify into the queues the app takes from.
+fn collect_notices(terminal: &mut Terminal, commands: &mut CommandLog, shared: &Shared) {
+    let finished = commands.take_finished();
+    let notifications = terminal.take_notifications();
+    if finished.is_empty() && notifications.is_empty() {
+        return;
+    }
+    let mut notices = shared
+        .notices
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for command in finished {
+        notices.finished(command);
+    }
+    for notification in notifications {
+        notices.notify(notification, Instant::now());
+    }
 }
 
 /// Publishes a search's state and highlights if they changed.
@@ -1394,7 +1507,7 @@ fn io_loop(
     let mut finder: Option<Finder> = None;
     let mut highlight_sink: Option<HighlightSink> = None;
     if let Some(renderer) = renderer.as_mut() {
-        renderer.publish_if_due(&mut terminal, events); // the first frame
+        renderer.publish_if_due(&mut terminal, &commands, events); // the first frame
     }
     loop {
         shared
@@ -1445,7 +1558,7 @@ fn io_loop(
                     Ok(message) => message,
                     Err(RecvTimeoutError::Timeout) => {
                         if let Some(renderer) = renderer.as_mut() {
-                            renderer.publish_if_due(&mut terminal, events);
+                            renderer.publish_if_due(&mut terminal, &commands, events);
                         }
                         continue;
                     }
@@ -1467,6 +1580,7 @@ fn io_loop(
                 | Message::ScreenText(_)
                 | Message::Focus(_)
                 | Message::HighlightSink(_)
+                | Message::BlockSink(_)
                 | Message::Find(_)
                 | Message::FindNext
                 | Message::FindPrevious
@@ -1498,8 +1612,9 @@ fn io_loop(
                 }
                 shell_was_in_front = shell_in_front;
                 commands.write(&mut terminal, &bytes);
+                collect_notices(&mut terminal, &mut commands, shared);
                 send_replies(&mut terminal, writer, events);
-                changed(&mut renderer, &mut terminal, events);
+                changed(&mut renderer, &mut terminal, &commands, events);
                 let _ = events.send(Event::Output);
             }
             Message::OutputClosed => {
@@ -1514,7 +1629,7 @@ fn io_loop(
             }
             Message::Input(bytes) => {
                 if !bytes.is_empty() {
-                    scroll_to_bottom(&mut terminal, &mut renderer, events);
+                    scroll_to_bottom(&mut terminal, &mut renderer, &commands, events);
                 }
                 let _ = writer.send(&bytes, events);
             }
@@ -1525,7 +1640,7 @@ fn io_loop(
                 // shortcuts the program never sees, or modifiers alone, even when a program
                 // asked the kitty protocol for them).
                 if !key_bytes.is_empty() && !event.key.is_modifier() {
-                    scroll_to_bottom(&mut terminal, &mut renderer, events);
+                    scroll_to_bottom(&mut terminal, &mut renderer, &commands, events);
                 }
                 let _ = writer.send(&key_bytes, events);
             }
@@ -1536,7 +1651,7 @@ fn io_loop(
                     // an old one again).
                     if event.action == MouseAction::Press && terminal.has_selection() {
                         terminal.clear_selection();
-                        changed(&mut renderer, &mut terminal, events);
+                        changed(&mut renderer, &mut terminal, &commands, events);
                     }
                     key_bytes.clear();
                     mouse.encode(&terminal, geometry, &event, &mut key_bytes);
@@ -1544,21 +1659,21 @@ fn io_loop(
                 }
                 Route::Select => {
                     select(&mut terminal, &event, geometry, started);
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
                 Route::Nowhere => {}
             },
             Message::SelectAll => {
                 terminal.select_all();
-                changed(&mut renderer, &mut terminal, events);
+                changed(&mut renderer, &mut terminal, &commands, events);
             }
             Message::JumpToPrompt(by) => {
                 terminal.scroll_viewport(ScrollTo::Prompt(by));
-                changed(&mut renderer, &mut terminal, events);
+                changed(&mut renderer, &mut terminal, &commands, events);
             }
             Message::SelectOutput(which) => {
                 if commands.select_output(&mut terminal, which) {
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
             }
             Message::ReadCommands(ask) => ask(&commands, &terminal),
@@ -1567,7 +1682,7 @@ fn io_loop(
                     let rows = isize::try_from(lines).unwrap_or(0);
                     terminal.scroll_viewport(ScrollTo::Delta(rows));
                     terminal.select_drag(geometry, event.x, event.y);
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
             }
             Message::ScrollSideways(event, geometry) => {
@@ -1603,17 +1718,23 @@ fn io_loop(
                 if before.is_none_or(|b| b.scrollback_lines != settings.scrollback_lines) {
                     terminal.set_scrollback_lines(settings.scrollback_lines);
                     // A lower limit drops history at once: a scrolled-up view must redraw.
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
                 let cursor = (settings.cursor_style, settings.cursor_blink);
                 if before.is_none_or(|b| (b.cursor_style, b.cursor_blink) != cursor) {
                     terminal.set_default_cursor(settings.cursor_style, settings.cursor_blink);
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
                 keys.set_option_as_alt(settings.option_as_alt);
+                if let Some(renderer) = renderer.as_mut()
+                    && renderer.show_blocks != settings.command_blocks
+                {
+                    renderer.show_blocks = settings.command_blocks;
+                    renderer.changed(&mut terminal, &commands, events);
+                }
                 if before.is_none_or(|b| b.colors != settings.colors) {
                     terminal.set_colors(&settings.colors);
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
             }
             Message::SelectionText(reply) => {
@@ -1623,7 +1744,7 @@ fn io_loop(
             Message::Paste(text, allow_unsafe, reply) => {
                 let outcome = paste(&mut terminal, writer, &text, allow_unsafe, events);
                 if outcome == PasteOutcome::Pasted {
-                    scroll_to_bottom(&mut terminal, &mut renderer, events);
+                    scroll_to_bottom(&mut terminal, &mut renderer, &commands, events);
                 }
                 // The requester may have given up waiting; then the answer is simply dropped.
                 let _ = reply.send(outcome);
@@ -1653,6 +1774,7 @@ fn io_loop(
                     &mut terminal,
                     writer,
                     &mut renderer,
+                    &commands,
                     events,
                 );
             }
@@ -1669,10 +1791,19 @@ fn io_loop(
                 if let Err(err) = pty.resize(window_size(size)) {
                     let _ = events.send(Event::Error(err));
                 }
-                changed(&mut renderer, &mut terminal, events);
+                changed(&mut renderer, &mut terminal, &commands, events);
             }
             Message::HighlightSink(sink) => {
                 highlight_sink = Some(sink);
+            }
+            Message::BlockSink(sink) => {
+                if let Some(renderer) = renderer.as_mut() {
+                    renderer.block_sink = Some(sink);
+                    renderer.blocks = Vec::new();
+                    renderer.block_layout = None;
+                    // Anything already marked shows right away.
+                    renderer.changed(&mut terminal, &commands, events);
+                }
             }
             Message::Find(text) => {
                 if finder.is_none() {
@@ -1692,7 +1823,7 @@ fn io_loop(
                     }
                     // It may have scrolled to the match: the highlights go before that frame.
                     publish_search(finder, &mut terminal, shared, highlight_sink.as_mut());
-                    changed(&mut renderer, &mut terminal, events);
+                    changed(&mut renderer, &mut terminal, &commands, events);
                 }
             }
             Message::EndFind => {
@@ -1710,7 +1841,7 @@ fn io_loop(
             }
             Message::RenderStateReturned(state) => {
                 if let Some(renderer) = renderer.as_mut() {
-                    renderer.returned(state, &mut terminal, events);
+                    renderer.returned(state, &mut terminal, &commands, events);
                 }
             }
             Message::Shutdown => break,
@@ -2098,6 +2229,7 @@ mod renderer_tests {
     use conch_vt::{GridSize, Terminal};
 
     use super::{Event, FrameSink, RENDER_HOLD_TIMEOUT, RETRY_DELAY, Renderer, Session};
+    use crate::commands::CommandLog;
 
     /// A sink that counts frames and drops each state (like a renderer that has gone away).
     fn dropping_sink() -> (FrameSink, Arc<AtomicUsize>) {
@@ -2124,9 +2256,9 @@ mod renderer_tests {
         // A render state from another terminal: every update fails.
         let mut renderer = Renderer::new(sink, &mut other);
         let (events, received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events);
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events);
         assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
-        renderer.publish_if_due(&mut terminal, &events);
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events);
         assert!(received.try_recv().is_err(), "retried at once");
         let wake = renderer.deadline().expect("wakes up later to retry");
         assert!(wake > Instant::now() + RETRY_DELAY / 2);
@@ -2139,16 +2271,16 @@ mod renderer_tests {
         let (sink, frames) = dropping_sink();
         let mut renderer = Renderer::new(sink, &mut terminal);
         let (events, _received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events); // first frame
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events); // first frame
         renderer.last_published = Some(long_ago()); // then the screen was idle for a while
 
         terminal.write(b"\x1b[?2026hA");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(frames.load(Ordering::SeqCst), 1, "a fresh hold is honoured");
 
         renderer.hold_since = Some(long_ago()); // the hold has now lasted too long
         terminal.write(b"B");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(frames.load(Ordering::SeqCst), 2, "a hold times out");
     }
 
@@ -2158,9 +2290,9 @@ mod renderer_tests {
         let (sink, frames) = dropping_sink();
         let mut renderer = Renderer::new(sink, &mut terminal);
         let (events, _received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events); // first frame
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events); // first frame
         terminal.write(b"\x1b[?2026hA");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(frames.load(Ordering::SeqCst), 1);
 
         // A program that ends and restarts its hold inside every chunk is never seen unheld.
@@ -2168,7 +2300,7 @@ mod renderer_tests {
         renderer.last_published = Some(long_ago());
         renderer.hold_since = Some(long_ago());
         terminal.write(b"\x1b[?2026l\x1b[?2026hB");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(
             frames.load(Ordering::SeqCst),
             2,
@@ -2177,7 +2309,7 @@ mod renderer_tests {
 
         // ...but then it's held again for another timeout: at most one torn frame per second.
         terminal.write(b"\x1b[?2026l\x1b[?2026hC");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(frames.load(Ordering::SeqCst), 2);
         assert!(renderer.deadline().is_some_and(|at| at > Instant::now()));
     }
@@ -2189,9 +2321,9 @@ mod renderer_tests {
         let (sink, _frames) = dropping_sink();
         let mut renderer = Renderer::new(sink, &mut terminal);
         let (events, received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events); // our state is now out (and dropped)
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events); // our state is now out (and dropped)
         let foreign = other.take_render_state().expect("other state");
-        renderer.returned(foreign, &mut terminal, &events);
+        renderer.returned(foreign, &mut terminal, &CommandLog::default(), &events);
         assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
         assert!(renderer.state.is_none(), "foreign state not installed");
     }
@@ -2202,9 +2334,9 @@ mod renderer_tests {
         let (sink, frames) = dropping_sink();
         let mut renderer = Renderer::new(sink, &mut terminal);
         let (events, _received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events);
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events);
         terminal.write(b"x");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(
             frames.load(Ordering::SeqCst),
             2,
@@ -2223,10 +2355,10 @@ mod renderer_tests {
         });
         let mut renderer = Renderer::new(sink, &mut terminal);
         let (events, received) = mpsc::channel();
-        renderer.publish_if_due(&mut terminal, &events);
+        renderer.publish_if_due(&mut terminal, &CommandLog::default(), &events);
         assert!(matches!(received.try_recv(), Ok(Event::Error(_))));
         terminal.write(b"x");
-        renderer.changed(&mut terminal, &events);
+        renderer.changed(&mut terminal, &CommandLog::default(), &events);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -3075,6 +3207,7 @@ mod key_tests {
                 cursor_blink: false,
                 option_as_alt: conch_vt::OptionAsAlt::Both,
                 colors: conch_vt::TerminalColors::default(),
+                command_blocks: true,
             })
             .expect("configure");
         session.write_input(b"\r".to_vec()).expect("input");
@@ -3214,10 +3347,112 @@ mod key_tests {
                 cursor_blink: false,
                 option_as_alt: conch_vt::OptionAsAlt::No,
                 colors,
+                command_blocks: true,
             })
             .expect("configure");
         session.write_input(b"x".to_vec()).expect("input");
         let screen = wait_for_screen(&session, "END");
         assert!(screen.contains("rgb:1212/3434/5656"), "{screen}");
+    }
+
+    #[test]
+    fn finished_commands_and_notifications_can_be_taken() {
+        let session = Session::spawn(
+            sh("printf '\\033]133;A\\007$ \\033]133;B\\007false\\r\\n\\033]133;C\\007\\033]133;D;1\\007\
+                \\033]9;one\\007\\033]9;two\\007READY'; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait_for_screen(&session, "READY");
+        let finished = session.take_finished_commands();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].command.as_deref(), Some("false"));
+        assert_eq!(finished[0].exit_code, Some(1));
+        assert_eq!(session.take_finished_commands().len(), 0);
+        let bodies: Vec<_> = session
+            .take_notifications()
+            .into_iter()
+            .map(|n| n.body)
+            .collect();
+        assert_eq!(bodies, ["one"], "the second came within a second");
+    }
+
+    #[test]
+    fn command_blocks_reach_their_sink_with_the_frames() {
+        let (sink, frames) = mpsc::channel();
+        let (session, give_back) = Session::spawn_with_renderer(
+            sh("printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 5"),
+            SIZE,
+            Box::new(move |state| {
+                let _ = sink.send(state);
+            }),
+        )
+        .expect("spawn");
+        let (blocks_sink, blocks) = mpsc::channel();
+        session
+            .set_block_sink(Box::new(move |blocks| {
+                let _ = blocks_sink.send(blocks);
+            }))
+            .expect("sink");
+        let deadline = Instant::now() + TIMEOUT;
+        let mut last = Vec::new();
+        while last.is_empty() && Instant::now() < deadline {
+            if let Ok(frame) = frames.recv_timeout(Duration::from_millis(20)) {
+                give_back.give_back(frame.end_update());
+            }
+            if let Ok(found) = blocks.try_recv() {
+                last = found;
+            }
+        }
+        assert_eq!(last.len(), 1, "the waiting prompt");
+        assert_eq!((last[0].top, last[0].status), (0, None));
+    }
+
+    #[test]
+    fn command_blocks_can_be_turned_off_and_on_again() {
+        let (session, give_back, frames) = {
+            let (sink, frames) = mpsc::channel();
+            let (session, give_back) = Session::spawn_with_renderer(
+                sh("printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 5"),
+                SIZE,
+                Box::new(move |state| {
+                    let _ = sink.send(state);
+                }),
+            )
+            .expect("spawn");
+            (session, give_back, frames)
+        };
+        let (blocks_sink, blocks) = mpsc::channel();
+        session
+            .set_block_sink(Box::new(move |blocks| {
+                let _ = blocks_sink.send(blocks);
+            }))
+            .expect("sink");
+        let next = || {
+            let deadline = Instant::now() + TIMEOUT;
+            while Instant::now() < deadline {
+                if let Ok(frame) = frames.recv_timeout(Duration::from_millis(20)) {
+                    give_back.give_back(frame.end_update());
+                }
+                if let Ok(found) = blocks.try_recv() {
+                    return found.len();
+                }
+            }
+            panic!("no blocks were sent");
+        };
+        assert_eq!(next(), 1);
+        let mut settings = TerminalSettings {
+            scrollback_lines: 1000,
+            cursor_style: conch_vt::CursorStyle::Block,
+            cursor_blink: false,
+            option_as_alt: conch_vt::OptionAsAlt::No,
+            colors: conch_vt::TerminalColors::default(),
+            command_blocks: false,
+        };
+        session.configure(settings).expect("configure");
+        assert_eq!(next(), 0, "the marks are taken away");
+        settings.command_blocks = true;
+        session.configure(settings).expect("configure");
+        assert_eq!(next(), 1);
     }
 }

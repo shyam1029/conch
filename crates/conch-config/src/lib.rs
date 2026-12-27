@@ -67,6 +67,13 @@ pub struct Config {
     /// `shell-integration`: whether the login shell loads Conch's scripts. It applies to
     /// terminals started afterwards.
     pub shell_integration: ShellIntegration,
+    /// `command-blocks`: draw separators, status marks and durations for the shell's commands.
+    pub command_blocks: bool,
+    /// `notify-after`: notify about a command that took at least this many seconds and
+    /// finished out of sight (0 = never).
+    pub notify_after: f64,
+    /// `program-notifications`: show the notifications programs ask for (OSC 9 / 777).
+    pub program_notifications: bool,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -119,6 +126,9 @@ impl Default for Config {
             font_ligatures: true,
             restore_windows: true,
             shell_integration: ShellIntegration::Auto,
+            command_blocks: true,
+            notify_after: 10.0,
+            program_notifications: true,
             default_profile: None,
             profiles: Vec::new(),
         }
@@ -228,7 +238,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 17] = [
+    pub const KEYS: [&str; 20] = [
         "font-family",
         "font-size",
         "theme",
@@ -246,6 +256,9 @@ impl Config {
         "default-profile",
         "restore-windows",
         "shell-integration",
+        "command-blocks",
+        "notify-after",
+        "program-notifications",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -381,6 +394,9 @@ impl Config {
             "unfocused-split-opacity" => self.unfocused_split_opacity = number(item, 0.0, 1.0)?,
             "font-ligatures" => self.font_ligatures = boolean(item)?,
             "restore-windows" => self.restore_windows = boolean(item)?,
+            "command-blocks" => self.command_blocks = boolean(item)?,
+            "notify-after" => self.notify_after = number(item, 0.0, 86_400.0)?,
+            "program-notifications" => self.program_notifications = boolean(item)?,
             "shell-integration" => {
                 self.shell_integration = choice(
                     item,

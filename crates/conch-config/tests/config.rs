@@ -565,3 +565,17 @@ fn shell_integration_is_automatic_unless_turned_off() {
     );
     assert_eq!(loaded.config.shell_integration, ShellIntegration::Auto);
 }
+
+#[test]
+fn command_blocks_and_notifications_have_their_options() {
+    let defaults = Config::default();
+    assert!(defaults.command_blocks && defaults.program_notifications);
+    assert!((defaults.notify_after - 10.0).abs() < f64::EPSILON);
+    let loaded = parse("command-blocks = false\nprogram-notifications = false\nnotify-after = 0\n");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert!(!loaded.config.command_blocks && !loaded.config.program_notifications);
+    assert!(loaded.config.notify_after.abs() < f64::EPSILON);
+    let loaded = parse("notify-after = -1\n");
+    assert!(loaded.has_errors());
+    assert!((loaded.config.notify_after - 10.0).abs() < f64::EPSILON);
+}

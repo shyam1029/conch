@@ -106,6 +106,22 @@ pub struct Scrollbar {
     pub len: u64,
 }
 
+/// The longest title and body kept of a program's notification, in bytes.
+const MAX_NOTIFICATION_TITLE_BYTES: usize = 256;
+const MAX_NOTIFICATION_BODY_BYTES: usize = 1024;
+
+/// The most notifications kept until they're taken; later ones are dropped.
+pub const MAX_NOTIFICATIONS: usize = 10;
+
+/// A program's request to notify the person (OSC 9 or OSC 777), without control characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopNotification {
+    /// Empty when the sequence has none (OSC 9).
+    pub title: String,
+    /// The message.
+    pub body: String,
+}
+
 /// A libghostty-vt terminal: it parses a stream of VT bytes (text and escape sequences, as a
 /// shell or program writes them) and keeps the resulting screen state.
 ///
@@ -196,6 +212,8 @@ struct Callbacks {
     render_hold: bool,
     /// Command steps reported by the shell ([`on_semantic_prompt`]) and resets ([`on_reset`]).
     events: Vec<SemanticEvent>,
+    /// Programs' notifications not yet taken ([`on_desktop_notification`]).
+    notifications: Vec<DesktopNotification>,
 }
 
 /// Compile-time checks that the callbacks have exactly the signatures libghostty-vt expects.
@@ -203,6 +221,7 @@ const _: sys::GhosttyTerminalWritePtyFn = Some(on_write_pty);
 const _: sys::GhosttyTerminalRenderHoldFn = Some(on_render_hold);
 const _: sys::GhosttyTerminalResetFn = Some(on_reset);
 const _: sys::GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
+const _: sys::GhosttyTerminalDesktopNotificationFn = Some(on_desktop_notification);
 
 impl Terminal {
     /// Creates a terminal of `cols` × `rows` cells with libghostty-vt's default settings.
@@ -359,6 +378,13 @@ impl Terminal {
         std::mem::take(unsafe { &mut (*self.callbacks.as_ptr()).replies })
     }
 
+    /// Takes the programs' notifications collected so far (at most [`MAX_NOTIFICATIONS`]).
+    pub fn take_notifications(&mut self) -> Vec<DesktopNotification> {
+        // SAFETY: as in `take_replies`: the pointer is live, and `&mut self` means no callback
+        // is running.
+        std::mem::take(unsafe { &mut (*self.callbacks.as_ptr()).notifications })
+    }
+
     /// Whether the program has asked the terminal not to draw right now: it's in the middle of a
     /// *synchronized update* (mode 2026), used by full-screen programs to avoid showing half-drawn
     /// frames. Renderers should keep showing the previous frame until the hold ends.
@@ -379,7 +405,7 @@ impl Terminal {
         // USERDATA stores the `Callbacks` pointer, valid until `drop`, which frees the terminal
         // *before* the callback state. WRITE_PTY and RENDER_HOLD store functions whose signatures
         // match `GhosttyTerminalWritePtyFn` / `GhosttyTerminalRenderHoldFn` (checked at compile
-        // time above); SEMANTIC_PROMPT and RESET likewise. `self.raw` is a live handle and
+        // time above); SEMANTIC_PROMPT, RESET and DESKTOP_NOTIFICATION likewise. `self.raw` is a live handle and
         // `&mut self` makes this the only call on it.
         unsafe {
             Error::check(sys::ghostty_terminal_set(
@@ -391,6 +417,11 @@ impl Terminal {
                 self.raw.as_ptr(),
                 sys::GHOSTTY_TERMINAL_OPT_RESET,
                 on_reset as *const c_void,
+            ))?;
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                on_desktop_notification as *const c_void,
             ))?;
             Error::check(sys::ghostty_terminal_set(
                 self.raw.as_ptr(),
@@ -878,6 +909,62 @@ impl Drop for Terminal {
     }
 }
 
+/// A copy of the library's `text` without control characters, at most `max` bytes, cut on a
+/// character boundary.
+///
+/// # Safety
+///
+/// `text.ptr` must be readable for `text.len` bytes, or `text.len` zero.
+unsafe fn notification_text(text: sys::GhosttyString, max: usize) -> String {
+    if text.ptr.is_null() || text.len == 0 {
+        return String::new();
+    }
+    // Only the start is read, however much was sent (a character is at most 4 bytes).
+    // SAFETY: by this function's contract, and the length is no more than `text.len`.
+    let bytes = unsafe { std::slice::from_raw_parts(text.ptr, text.len.min(4 * max)) };
+    let mut clean = String::new();
+    for c in String::from_utf8_lossy(bytes).chars() {
+        if c.is_control() {
+            continue;
+        }
+        if clean.len() + c.len_utf8() > max {
+            break;
+        }
+        clean.push(c);
+    }
+    clean
+}
+
+/// Queues a program's notification.
+///
+/// # Safety
+///
+/// Called by libghostty-vt only, with the userdata installed by `install_callbacks`.
+unsafe extern "C" fn on_desktop_notification(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    notification: *const sys::GhosttyTerminalDesktopNotification,
+) {
+    // SAFETY: `userdata` is the live `Callbacks` pointer; callbacks run on the calling thread
+    // during a `&mut Terminal` call, so nothing else accesses it.
+    let callbacks = unsafe { &mut *userdata.cast::<Callbacks>() };
+    if callbacks.notifications.len() >= MAX_NOTIFICATIONS {
+        return;
+    }
+    // SAFETY: the library passes a valid struct, and both strings are readable until this
+    // returns (terminal.h); they're copied here.
+    let (title, body) = unsafe {
+        let notification = &*notification;
+        (
+            notification_text(notification.title, MAX_NOTIFICATION_TITLE_BYTES),
+            notification_text(notification.body, MAX_NOTIFICATION_BODY_BYTES),
+        )
+    };
+    callbacks
+        .notifications
+        .push(DesktopNotification { title, body });
+}
+
 /// libghostty-vt's write-back callback: it runs *during* a `Terminal` call (such as `write`)
 /// whenever the terminal has an answer for the program, and appends the bytes to the replies in
 /// [`Callbacks`]. It must not call back into the terminal (the C API forbids it), and it doesn't.
@@ -1349,5 +1436,43 @@ mod tests {
         none.set_scrollback_lines(0);
         write_lines(&mut none, 500);
         assert_eq!(none.scrollbar().total, 5, "no history at all");
+    }
+
+    #[test]
+    fn desktop_notifications_are_collected_from_osc_9_and_777() {
+        let mut term = terminal();
+        term.write(b"\x1b]9;hello\x07\x1b]777;notify;Title;Body\x07");
+        let got: Vec<_> = term
+            .take_notifications()
+            .into_iter()
+            .map(|n| (n.title, n.body))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (String::new(), "hello".to_owned()),
+                ("Title".to_owned(), "Body".to_owned()),
+            ]
+        );
+        assert_eq!(term.take_notifications().len(), 0);
+    }
+
+    #[test]
+    fn desktop_notifications_are_cleaned_and_bounded() {
+        let mut term = terminal();
+        // Both over their limits, yet short enough together for the library to accept.
+        let (title, body) = ("\u{e9}".repeat(200), "\u{e9}".repeat(600));
+        term.write(format!("\x1b]777;notify;{title};a\tb\u{9b}{body}\x07").as_bytes());
+        let notification = term.take_notifications().remove(0);
+        assert_eq!(notification.title.len(), 256, "cut on a character boundary");
+        assert_eq!(notification.body.len(), 1024);
+        assert!(
+            notification.body.starts_with("ab\u{e9}"),
+            "no control characters"
+        );
+        for n in 0..30 {
+            term.write(format!("\x1b]9;n{n}\x07").as_bytes());
+        }
+        assert_eq!(term.take_notifications().len(), 10);
     }
 }
