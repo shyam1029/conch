@@ -117,6 +117,14 @@ macOS's built-in `/bin/bash` (3.2) can't be set up automatically. Add this line 
 | ⌘C / ⌘V / ⌘A | Copy / paste / select all |
 | ⌘↑ / ⌘↓ | Previous / next command (with shell integration) |
 | ⌘⇧A | Select the last command's output |
+| ⌘⇧↑ / ⌘⇧↓ | Same as ⌘↑ / ⌘↓ |
+| ⌘K | Clear: keeps the line you're on (or the whole prompt) and erases everything above it, including the scrollback; in vim or less it clears the scrollback |
+| ⌘↩ | Toggle full screen (⌃⌘F works too) |
+| ⌘[ / ⌘] | Previous / next pane |
+| ⌘⇧W | Close the window with all its tabs |
+| ⌘Home / ⌘End | Scroll to the top / bottom (with `terminal-app`, ⌃Home / ⌃End too) |
+| ⌘PgUp / ⌘PgDn, ⇧PgUp / ⇧PgDn | Scroll a page (in full-screen programs, ⇧PgUp / ⇧PgDn go to the program) |
+| ⌘E | Find the selected text |
 | ⌘+ / ⌘− / ⌘0 | Bigger / smaller / normal text (this terminal) |
 | ⌘, / ⌘⇧, | Open / reload the config file |
 | ⌥← / ⌥→ | Move by word (Natural Text Editing, see below) |
@@ -131,11 +139,12 @@ The Natural Text Editing keys work inside full-screen programs too, as in iTerm2
 keyboard protocol get the raw keys instead. `keybind-preset = "none"` turns them off, for
 everything or for one profile.
 
-`keybind-preset` picks iTerm2's keys that send text to the program:
+`keybind-preset` picks iTerm2's keys, most of which send text to the program:
 
 - `"natural-text-editing"` (the default): the ⌥ and ⌘ editing keys above.
 - `"terminal-app"`: Terminal.app's keys for arrows with ⇧, ⌃ or ⌥, ⇧Home / ⇧End and ⇧F5–F8 (for
-  example ⇧↑ sends a plain ↑), with ⌥← / ⌥→ moving by word.
+  example ⇧↑ sends a plain ↑), with ⌥← / ⌥→ moving by word and ⌃Home / ⌃End scrolling to the top or
+  bottom.
 - `"none"`: neither.
 
 `[keybind]` sets your own, one `"key" = value` per line. The value is an action, `{ text = "…" }`
@@ -175,16 +184,27 @@ setting any of them replaces all three. The named keys are `left`, `right`, `up`
 
 | Group | Actions |
 |---|---|
-| Windows and tabs | `new-window`, `new-tab`, `close` (pane or tab), `previous-tab`, `next-tab`, `select-tab-1` … `select-tab-8`, `select-last-tab` |
-| Splits | `split-right`, `split-down`, `select-pane-left`, `select-pane-right`, `select-pane-up`, `select-pane-down`, `zoom-pane` |
-| Text | `copy`, `paste`, `select-all`, `find`, `find-next`, `find-previous`, `font-bigger`, `font-smaller`, `font-reset` |
+| Windows and tabs | `new-window`, `new-tab`, `close` (pane or tab), `close-window`, `previous-tab`, `next-tab`, `select-tab-1` … `select-tab-8`, `select-last-tab`, `toggle-full-screen` |
+| Splits | `split-right`, `split-down`, `select-pane-left`, `select-pane-right`, `select-pane-up`, `select-pane-down`, `previous-pane`, `next-pane`, `zoom-pane` |
+| Text | `copy`, `paste`, `select-all`, `find`, `find-next`, `find-previous`, `use-selection-for-find`, `font-bigger`, `font-smaller`, `font-reset` |
 | Commands | `previous-command`, `next-command`, `select-output`, `copy-output`, `copy-command` |
+| Scrolling | `scroll-line-up`, `scroll-line-down`, `scroll-page-up`, `scroll-page-down`, `scroll-to-top`, `scroll-to-bottom` |
+| Clearing | `clear-buffer`, `clear-scrollback` |
 | Config | `open-config`, `reload-config` |
 
 A program using the kitty keyboard protocol (Neovim, Helix) gets the keys that send text,
-`previous-command`, `next-command`, `select-output`, and any key without ⌘, unless the shell is
-at its prompt; other actions on ⌘ keys, such as `new-tab`, always go to Conch. While an input
+`previous-command`, `next-command`, `select-output`, the scrolling actions, and any key without
+⌘, unless the shell is at its prompt; other actions on ⌘ keys, such as `new-tab`, always go to
+Conch. While an input
 method is composing, only actions on ⌘ keys apply. A bound key wins over `option-as-alt`.
+Full-screen programs (the alternate screen) have no history, so scrolling keys go to them.
+
+`clear-buffer` keeps the line you're on (or the whole prompt, with shell integration) and erases
+everything above it, including the scrollback; nothing is sent to the program. In vim or less, and
+in a program that keeps part of the screen still (scroll margins), it clears the scrollback only.
+`clear-scrollback` (no key by default) always erases just the scrollback. `toggle-full-screen`
+has no menu item of its own: the View menu's Enter Full Screen (⌃⌘F) does the same.
+`use-selection-for-find` searches for the selection's first line.
 
 Rebinding `copy`, `paste` or `select-all` moves them in the find field too. The Edit menu no longer
 has "Paste and Match Style" (a terminal pastes plain text anyway).

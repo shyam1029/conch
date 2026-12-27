@@ -24,6 +24,7 @@ use conch_vt::{
 use crate::SessionError;
 use crate::clipboard::{Clipboard, ClipboardAccess, ClipboardRequest};
 use crate::commands::{CommandLog, CommandSnapshot, FinishedCommand, Layout, Which};
+use crate::escape::Tail;
 use crate::notices::Notices;
 
 /// Cell size in pixels passed to libghostty-vt on resize. Placeholder until the renderer (M1)
@@ -144,6 +145,19 @@ pub struct ScrollEvent {
     pub momentum: bool,
 }
 
+/// Scrolling asked for by a key or menu (see [`Session::scroll_view`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewScroll {
+    /// The oldest history.
+    Top,
+    /// The live screen.
+    Bottom,
+    /// Rows: negative up (towards older output), positive down.
+    Lines(i32),
+    /// Screens less one row, so a line stays for the eye to follow: negative up.
+    Pages(i32),
+}
+
 /// Hands a render state back to its session's IO thread, so the next frame can be prepared.
 /// Cheap to clone; giving a state back after the session has stopped does nothing.
 #[derive(Clone)]
@@ -199,6 +213,10 @@ enum Message {
     Mouse(MouseEvent, MouseGeometry),
     /// Select everything (Edit > Select All).
     SelectAll,
+    /// Erase the history, and with `true` the screen above the line being typed too.
+    Clear(bool),
+    /// Scroll the view from a key or menu.
+    ScrollView(ViewScroll),
     /// The pointer is held past the top or bottom while selecting: scroll by this many rows
     /// and extend the selection to the (clamped) position.
     Autoscroll(i32, MouseEvent, MouseGeometry),
@@ -276,6 +294,8 @@ pub struct Session {
     at_prompt: Arc<AtomicBool>,
     /// The kitty keyboard protocol flags the program set, kept current by the IO thread.
     kitty_flags: Arc<AtomicU8>,
+    /// Whether the alternate screen is showing, kept current by the IO thread.
+    alternate_screen: Arc<AtomicBool>,
     /// The title a program set, kept current by the IO thread (read without waiting).
     title: Arc<Mutex<Option<String>>>,
     /// The working folder the shell last reported, kept current by the IO thread.
@@ -349,6 +369,7 @@ impl Session {
         let has_commands = Arc::new(AtomicBool::new(false));
         let at_prompt = Arc::new(AtomicBool::new(false));
         let kitty_flags = Arc::new(AtomicU8::new(0));
+        let alternate_screen = Arc::new(AtomicBool::new(false));
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
         let search = Arc::new(Mutex::new(SearchState::default()));
@@ -371,6 +392,7 @@ impl Session {
                 has_commands: Arc::clone(&has_commands),
                 at_prompt: Arc::clone(&at_prompt),
                 kitty_flags: Arc::clone(&kitty_flags),
+                alternate_screen: Arc::clone(&alternate_screen),
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
@@ -399,6 +421,7 @@ impl Session {
             has_commands,
             at_prompt,
             kitty_flags,
+            alternate_screen,
             title,
             pwd,
             search,
@@ -477,6 +500,41 @@ impl Session {
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn select_all(&self) -> Result<(), SessionError> {
         self.send(Message::SelectAll)
+    }
+
+    /// Edit > Clear Buffer: keeps the line being typed (the whole prompt, if the shell marked
+    /// it) at the top and erases everything above, history included. Nothing is sent to the
+    /// program. On the alternate screen, or with scroll margins set, only the history goes.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn clear_buffer(&self) -> Result<(), SessionError> {
+        self.send(Message::Clear(true))
+    }
+
+    /// Erases the history; the screen stays.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn clear_scrollback(&self) -> Result<(), SessionError> {
+        self.send(Message::Clear(false))
+    }
+
+    /// Scrolls the view through the history. Nothing moves on the alternate screen, which has
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn scroll_view(&self, scroll: ViewScroll) -> Result<(), SessionError> {
+        self.send(Message::ScrollView(scroll))
+    }
+
+    /// Whether the alternate screen (vim, less…) is showing, as of the output processed so far.
+    pub fn alternate_screen(&self) -> bool {
+        self.alternate_screen.load(Ordering::Relaxed)
     }
 
     /// Scrolls up to the previous prompt (`by` -1) or down to the next (1), as far as the shell
@@ -1524,11 +1582,73 @@ struct Shared {
     has_commands: Arc<AtomicBool>,
     at_prompt: Arc<AtomicBool>,
     kitty_flags: Arc<AtomicU8>,
+    alternate_screen: Arc<AtomicBool>,
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
     notices: Arc<Mutex<Notices>>,
     clipboard: Arc<Clipboard>,
+}
+
+/// How long output has to stop before a clear goes ahead although it ends inside an escape
+/// sequence. Longer in tests, so a busy machine can't be slower than it with the rest.
+const CLEAR_QUIET: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 50 });
+
+/// Whether scrolling moves the whole screen: no program set margins. libghostty-vt has no getter
+/// for them, so it's asked as a program would ask (DECRQSS), and the answer taken back.
+fn scrolls_whole_screen(terminal: &mut Terminal) -> bool {
+    terminal.write(b"\x1bP$qr\x1b\\");
+    let whole = format!("\x1bP1$r1;{}r\x1b\\", terminal.size().rows);
+    // 69: left and right margins.
+    terminal.take_replies() == whole.as_bytes() && !terminal.dec_mode(69)
+}
+
+/// Erases the history, and with `screen` also the rows above the line being typed (the whole
+/// prompt, if the shell marked it), as iTerm2 and Terminal.app do: that moves to the top and
+/// nothing is sent to the program. On the alternate screen, or with scroll margins set, what's
+/// on screen is the program's and stays.
+///
+/// libghostty-vt has no call for this, so the terminal (not the program) is fed the escape
+/// sequences, between two chunks of output.
+fn clear(terminal: &mut Terminal, commands: &mut CommandLog, screen: bool) {
+    terminal.clear_selection();
+    if terminal.alternate_screen() {
+        // Each screen erases only its own history: switch to the primary one (mode 47 keeps
+        // both screens' contents) and back.
+        terminal.write(b"\x1b[?47l\x1b[3J\x1b[?47h");
+    } else {
+        if screen && scrolls_whole_screen(terminal) {
+            let cursor = terminal.cursor().y;
+            let above = commands
+                .prompt_row(terminal)
+                .filter(|_| terminal.cursor_at_prompt())
+                .map_or(cursor, |prompt| prompt.min(cursor));
+            // A count of 0 would mean 1.
+            if above > 0 {
+                // Scrolls the rows above into the history, and the cursor up with the rest.
+                terminal.write(format!("\x1b[{above}S\x1b[{above}A").as_bytes());
+            }
+        }
+        terminal.write(b"\x1b[3J");
+    }
+    commands.drop_cleared(terminal);
+}
+
+/// Moves the view as a key or menu asked.
+fn scroll_view(terminal: &mut Terminal, scroll: ViewScroll) {
+    let page = isize::try_from(terminal.size().rows.saturating_sub(1).max(1)).unwrap_or(1);
+    // No further than the history reaches, however large the request.
+    let total = isize::try_from(terminal.scrollbar().total).unwrap_or(isize::MAX);
+    let rows = |by: i32, each: isize| {
+        let by = isize::try_from(by).unwrap_or(0);
+        ScrollTo::Delta(by.saturating_mul(each).clamp(-total, total))
+    };
+    terminal.scroll_viewport(match scroll {
+        ViewScroll::Top => ScrollTo::Top,
+        ViewScroll::Bottom => ScrollTo::Bottom,
+        ViewScroll::Lines(by) => rows(by, 1),
+        ViewScroll::Pages(by) => rows(by, page),
+    });
 }
 
 /// Moves what the last output finished or asked to notify into the queues the app takes from.
@@ -1604,6 +1724,10 @@ fn io_loop(
     let mut grab = Grab::None;
     // The commands the shell ran.
     let mut commands = CommandLog::default();
+    // Where the output so far stops, and a clear waiting for it to finish a sequence (with
+    // `true` for the screen too, and when it goes ahead regardless).
+    let mut tail = Tail::default();
+    let mut clear_due: Option<(bool, Instant)> = None;
     // The clock for telling double and triple clicks apart.
     let started = Instant::now();
     let mut key_bytes = Vec::new();
@@ -1614,6 +1738,19 @@ fn io_loop(
         renderer.publish_if_due(&mut terminal, &commands, events); // the first frame
     }
     loop {
+        if let Some((screen, by)) = clear_due
+            && (tail == Tail::Clean || Instant::now() >= by)
+        {
+            clear_due = None;
+            // The program's own answers go out first: the clear asks the terminal a question of
+            // its own and takes that answer back.
+            send_replies(&mut terminal, writer, events);
+            clear(&mut terminal, &mut commands, screen);
+            if let Some(finder) = finder.as_mut() {
+                finder.mark_dirty();
+            }
+            changed(&mut renderer, &mut terminal, &commands, events);
+        }
         shared
             .selected
             .store(terminal.has_selection(), Ordering::Relaxed);
@@ -1629,6 +1766,9 @@ fn io_loop(
         shared
             .kitty_flags
             .store(terminal.kitty_keyboard_flags(), Ordering::Relaxed);
+        shared
+            .alternate_screen
+            .store(terminal.alternate_screen(), Ordering::Relaxed);
         let title = terminal.title();
         let mut shared_title = shared.title.lock().unwrap_or_else(PoisonError::into_inner);
         if *shared_title != title {
@@ -1652,6 +1792,7 @@ fn io_loop(
             finder
                 .as_ref()
                 .and_then(|finder| finder.deadline(&mut terminal)),
+            clear_due.map(|(_, by)| by),
         ]
         .into_iter()
         .flatten()
@@ -1716,6 +1857,10 @@ fn io_loop(
                 }
                 shell_was_in_front = shell_in_front;
                 commands.write(&mut terminal, &bytes);
+                tail = tail.after(&bytes);
+                if let Some((_, by)) = &mut clear_due {
+                    *by = Instant::now() + CLEAR_QUIET;
+                }
                 collect_notices(&mut terminal, &mut commands, shared);
                 send_replies(&mut terminal, writer, events);
                 changed(&mut renderer, &mut terminal, &commands, events);
@@ -1769,6 +1914,15 @@ fn io_loop(
             },
             Message::SelectAll => {
                 terminal.select_all();
+                changed(&mut renderer, &mut terminal, &commands, events);
+            }
+            // Done at the top of the loop.
+            Message::Clear(screen) => {
+                let screen = screen || clear_due.is_some_and(|(screen, _)| screen);
+                clear_due = Some((screen, Instant::now() + CLEAR_QUIET));
+            }
+            Message::ScrollView(scroll) => {
+                scroll_view(&mut terminal, scroll);
                 changed(&mut renderer, &mut terminal, &commands, events);
             }
             Message::JumpToPrompt(by) => {
@@ -2616,6 +2770,7 @@ mod key_tests {
     use std::fs::File;
     use std::sync::mpsc;
 
+    use super::ViewScroll;
     use super::{
         PasteOutcome, ScrollEvent, TerminalSettings, WRITE_QUEUE_BYTES, WRITE_QUEUE_CHUNKS, Writer,
     };
@@ -2651,6 +2806,204 @@ mod key_tests {
                 return screen;
             }
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until `ready`, else fails with the screen.
+    fn until(session: &Session, what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + TIMEOUT;
+        while !ready() {
+            assert!(
+                Instant::now() < deadline,
+                "no {what}:\n{}",
+                session.screen_text().expect("screen")
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Rows of history above the screen.
+    fn history(session: &Session) -> u64 {
+        let bar = session.scrollbar().expect("scrollbar");
+        bar.total - bar.len
+    }
+
+    /// A command and its 100 lines of output, marked as a shell's integration does.
+    const RAN: &str = "printf '\\033]133;A\\007$ \\033]133;B\\007seq\\r\\n\\033]133;C\\007'; \
+        seq 1 100; printf '\\033]133;D;0\\007'; ";
+
+    #[test]
+    fn clearing_keeps_the_line_being_typed_and_sends_the_program_nothing() {
+        // No shell integration (ssh, plain sh): the first byte the program gets is shown.
+        let script = "stty raw -echo; seq 1 100 | sed 's/$/\\r/'; printf '$ typed'; \\
+            dd bs=1 count=1 2>/dev/null | od -An -tx1; sleep 5";
+        let session = Session::spawn(sh(script), SIZE).expect("spawn");
+        wait_for_screen(&session, "typed");
+        until(&session, "history", || history(&session) > 0);
+        session.find("100").expect("find");
+        until(&session, "match", || session.search_state().total == 1);
+        session.clear_buffer().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+        until(&session, "no match", || session.search_state().total == 0);
+        assert_eq!(session.screen_text().expect("screen").trim_end(), "$ typed");
+        session.write_input("x").expect("input");
+        // Right after the typed text, so the cursor moved with it.
+        let screen = wait_for_screen(&session, "78");
+        let line = screen.trim_end();
+        assert_eq!(line.lines().count(), 1, "{screen:?}");
+        assert!(line.starts_with("$ typed "), "{screen:?}");
+        assert_eq!(line.split_whitespace().last(), Some("78"), "{screen:?}");
+    }
+
+    #[test]
+    fn clearing_keeps_a_prompt_of_two_lines_whole() {
+        let script = format!(
+            "stty -echo; {RAN} printf '\\033]133;A\\007top\\r\\n$ \\033]133;B\\007typed'; cat"
+        );
+        let session = Session::spawn(sh(&script), SIZE).expect("spawn");
+        wait_for_screen(&session, "typed");
+        until(&session, "prompt", || session.at_prompt());
+        session.clear_buffer().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+        assert_eq!(
+            session.screen_text().expect("screen").trim_end(),
+            "top\n$ typed"
+        );
+        assert!(session.at_prompt());
+        let commands = session.commands().expect("commands");
+        assert_eq!(commands.len(), 1, "the prompt being typed at: {commands:?}");
+        assert_eq!((commands[0].prompt_row, commands[0].output_row), (0, None));
+        assert!(!session.has_commands());
+    }
+
+    #[test]
+    fn clearing_while_a_program_runs_keeps_the_cursors_line() {
+        // Not at the prompt: the command is still running.
+        let script = "stty -echo; printf '\\033]133;A\\007$ \\033]133;B\\007\\r\\n\\033]133;C\\007'; \\
+            seq 1 100; printf 'working'; read go; printf '\\033]133;D;0\\007'; sleep 5";
+        let session = Session::spawn(sh(script), SIZE).expect("spawn");
+        wait_for_screen(&session, "working");
+        session.clear_buffer().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+        assert_eq!(session.screen_text().expect("screen").trim_end(), "working");
+        assert_eq!(
+            session.commands().expect("commands"),
+            [],
+            "its prompt is gone"
+        );
+        // It still finishes: the app hears about it.
+        session.write_input("\n").expect("input");
+        until(&session, "finished", || {
+            !session.take_finished_commands().is_empty()
+        });
+    }
+
+    #[test]
+    fn clearing_leaves_a_screen_with_scroll_margins_alone() {
+        // A status line kept below the scrolling part: moving rows would tear it apart.
+        let script =
+            "stty -echo; seq 1 100; printf '\\033[1;20r\\033[24;1Hstatus\\033[5;1H'; sleep 5";
+        let session = Session::spawn(sh(script), SIZE).expect("spawn");
+        let screen = wait_for_screen(&session, "status");
+        until(&session, "history", || history(&session) > 0);
+        session.clear_buffer().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+        assert_eq!(session.screen_text().expect("screen"), screen);
+    }
+
+    /// A command still running whose output stops inside its end mark, then `rest`.
+    fn half_a_mark(rest: &str) -> Command {
+        sh(&format!(
+            "stty -echo; printf '\\033]133;A\\007$ \\033]133;B\\007\\r\\n\\033]133;C\\007'; \
+             seq 1 100; printf 'working\\033]133;D'; {rest}; sleep 5"
+        ))
+    }
+
+    #[test]
+    fn a_clear_waits_for_the_end_of_an_escape_sequence() {
+        let session =
+            Session::spawn(half_a_mark("read go; printf ';0\\007'"), SIZE).expect("spawn");
+        wait_for_screen(&session, "working");
+        session.clear_buffer().expect("clear");
+        session.write_input("\n").expect("input");
+        until(&session, "finished", || {
+            !session.take_finished_commands().is_empty()
+        });
+        until(&session, "no history", || history(&session) == 0);
+        assert_eq!(session.screen_text().expect("screen").trim_end(), "working");
+    }
+
+    #[test]
+    fn a_clear_happens_once_output_goes_quiet_even_inside_a_sequence() {
+        let session = Session::spawn(half_a_mark("true"), SIZE).expect("spawn");
+        wait_for_screen(&session, "working");
+        session.clear_buffer().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+    }
+
+    #[test]
+    fn clearing_the_scrollback_keeps_the_screen_and_the_commands_on_it() {
+        let script = format!(
+            "stty -echo; {RAN} printf '\\033]133;A\\007$ \\033]133;B\\007true\\r\\n\\033]133;C\\007\\033]133;D;0\\007'; \
+             printf '\\033]133;A\\007$ \\033]133;B\\007'; cat"
+        );
+        let session = Session::spawn(sh(&script), SIZE).expect("spawn");
+        until(&session, "prompt", || {
+            session.at_prompt() && session.commands().expect("commands").len() == 3
+        });
+        session.clear_scrollback().expect("clear");
+        until(&session, "no history", || history(&session) == 0);
+        assert!(
+            session
+                .screen_text()
+                .expect("screen")
+                .contains("100\n$ true")
+        );
+        let commands = session.commands().expect("commands");
+        assert_eq!(commands.len(), 2, "`seq` scrolled off: {commands:?}");
+        // Nothing was typed at the program: `cat` would have echoed it.
+        session.write_input("x\n").expect("input");
+        assert!(wait_for_screen(&session, "$ x").trim_end().ends_with("$ x"));
+    }
+
+    #[test]
+    fn clearing_on_the_alternate_screen_drops_the_history_behind_it() {
+        let script = "stty -echo; seq 1 100; printf '\\033[?1049h\\033[2J\\033[HFULL SCREEN'; \
+            read go; printf '\\033[?1049lback'; sleep 5";
+        let session = Session::spawn(sh(script), SIZE).expect("spawn");
+        wait_for_screen(&session, "FULL SCREEN");
+        until(&session, "alternate screen", || session.alternate_screen());
+        session.clear_buffer().expect("clear");
+        session.clear_scrollback().expect("clear");
+        assert_eq!(session.screen_text().expect("screen").trim(), "FULL SCREEN");
+        session.write_input("\n").expect("input");
+        let screen = wait_for_screen(&session, "back");
+        assert!(
+            screen.contains("100\nback"),
+            "the primary screen is as it was: {screen}"
+        );
+        until(&session, "primary screen", || !session.alternate_screen());
+        assert_eq!(history(&session), 0);
+    }
+
+    #[test]
+    fn keys_can_scroll_by_lines_pages_and_to_either_end() {
+        let session = Session::spawn(sh("seq 1 100; cat >/dev/null"), SIZE).expect("spawn");
+        wait_for_screen(&session, "100");
+        let offset = || session.scrollbar().expect("scrollbar").offset;
+        until(&session, "history", || offset() > 0);
+        let bottom = offset();
+        for (scroll, expected) in [
+            (ViewScroll::Lines(-1), bottom - 1),
+            (ViewScroll::Pages(-1), bottom - 24),
+            (ViewScroll::Pages(1), bottom - 1),
+            (ViewScroll::Lines(1), bottom),
+            (ViewScroll::Top, 0),
+            (ViewScroll::Pages(i32::MIN), 0),
+            (ViewScroll::Bottom, bottom),
+        ] {
+            session.scroll_view(scroll).expect("scroll");
+            assert_eq!(offset(), expected, "{scroll:?}");
         }
     }
 

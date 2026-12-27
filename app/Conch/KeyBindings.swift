@@ -76,8 +76,14 @@ struct KeyTable {
     }
 
     /// Actions that act on what the terminal shows, so a full-screen program may want the key.
-    private static let terminalActions: Set<String> = [
+    private static let terminalActions: Set<String> = scrollActions.union([
         "previous-command", "next-command", "select-output",
+    ])
+
+    /// Actions that move through the history, which the alternate screen doesn't have.
+    private static let scrollActions: Set<String> = [
+        "scroll-line-up", "scroll-line-down", "scroll-page-up", "scroll-page-down",
+        "scroll-to-top", "scroll-to-bottom",
     ]
 
     /// The digit row's key codes (kVK_ANSI_0 to kVK_ANSI_9) and their digits.
@@ -115,11 +121,18 @@ struct KeyTable {
     /// What to do with a key press. `kittyKeyboard`: the program uses the kitty keyboard
     /// protocol; unless the shell is `atPrompt` (fish turns it on there), such a program gets
     /// keys that send text or act on the terminal, and every key without ⌘. While the input
-    /// method is `composing`, only ⌘ actions apply: nothing is sent into the middle of it.
-    func resolve(_ press: KeyPress, kittyKeyboard: Bool, atPrompt: Bool, composing: Bool)
-        -> KeyResolution
-    {
+    /// method is `composing`, only ⌘ actions apply: nothing is sent into the middle of it. On
+    /// the `alternateScreen` there's no history, so scrolling keys are the program's.
+    func resolve(
+        _ press: KeyPress, kittyKeyboard: Bool, atPrompt: Bool, composing: Bool,
+        alternateScreen: Bool = false
+    ) -> KeyResolution {
         guard let found = binding(for: press) else { return .unbound }
+        if alternateScreen, case .action(let name) = found.effect,
+            Self.scrollActions.contains(name)
+        {
+            return .program
+        }
         let command = press.modifiers.contains(.command)
         if composing {
             if case .action = found.effect, command {
@@ -141,6 +154,19 @@ struct KeyTable {
     /// The key a menu shows for `action`; `nil` if it has none.
     func shortcut(for action: String) -> KeyBinding? {
         bindings.first { $0.effect == .action(action) }
+    }
+
+    /// What `use-selection-for-find` searches for: the selection's first line, up to about 1 KB
+    /// (a find field holds one line, and Select All can be megabytes).
+    static func findText(from selection: String) -> String {
+        var text = ""
+        var bytes = 0
+        for character in selection.prefix(while: { !$0.isNewline }) {
+            bytes += character.utf8.count
+            if bytes > 1024 { break }
+            text.append(character)
+        }
+        return text
     }
 
     /// The position of the tab a `select-tab-N` or `select-last-tab` action picks among `tabs`

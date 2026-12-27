@@ -455,6 +455,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(home);
     }
 
+    /// Edit > Clear Buffer at a real shell's prompt: the prompt and the typed text move to the
+    /// top, nothing is sent to the shell, and the command then runs and is logged as usual.
+    /// `prompt` is what the shell's prompt and the typed text look like.
+    fn check_clear_buffer(name: &str, shell: &str, files: &[(&str, &str)], prompt: &str) {
+        let (home, command) = shell_command(
+            name,
+            shell,
+            files,
+            &[("BASH_SILENCE_DEPRECATION_WARNING", "1")],
+        );
+        let session = Session::spawn(command, GridSize { cols: 80, rows: 24 }).expect("session");
+        let until = |what: &str, ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(
+                    Instant::now() < deadline,
+                    "no {what} in {name}: {:?}\n{:?}",
+                    session.screen_text(),
+                    session.commands()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let screen = || session.screen_text().expect("screen");
+        let history = || {
+            let bar = session.scrollbar().expect("scrollbar");
+            bar.total - bar.len
+        };
+        until("prompt", &|| session.at_prompt() && screen().contains("X>"));
+        session.write_input("seq 1 200\r").expect("input");
+        until("output", &|| {
+            let commands = session.commands().expect("commands");
+            commands.iter().any(|c| c.finished.is_some()) && session.at_prompt()
+        });
+        assert!(history() > 100);
+        session.write_input("echo typed").expect("input");
+        until("typed", &|| screen().contains("X> echo typed"));
+        // Twice: the second time finds the moved prompt still known to be one.
+        for _ in 0..2 {
+            session.clear_buffer().expect("clear");
+            until("clear", &|| history() == 0);
+            assert_eq!(screen().trim_end(), prompt, "{name}");
+            assert!(session.at_prompt(), "{name}");
+            assert!(!session.has_commands(), "{name}");
+            let commands = session.commands().expect("commands");
+            assert_eq!(commands.len(), 1, "{name}: {commands:?}");
+            assert_eq!(commands[0].prompt_row, 0, "{name}");
+        }
+        session.write_input("\r").expect("input");
+        until("finished command", &|| {
+            let commands = session.commands().expect("commands");
+            commands
+                .iter()
+                .any(|c| c.finished.is_some() && c.prompt_row == 0)
+        });
+        // Anything more sent to the shell (^L in vi mode types itself) would be in here.
+        let text = session.command_text(Which::Last).expect("command");
+        assert_eq!(text.as_deref(), Some("echo typed"), "{name}");
+        let output = session.output_text(Which::Last).expect("output");
+        assert_eq!(output.as_deref(), Some("typed"), "{name}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn clearing_keeps_a_zsh_prompt() {
+        let Some(zsh) = installed(&["/bin/zsh"]) else {
+            return;
+        };
+        for (name, zshrc, prompt) in [
+            ("clear-zsh", "bindkey -e\nPS1='X> '\n", "X> echo typed"),
+            ("clear-zsh-vi", "bindkey -v\nPS1='X> '\n", "X> echo typed"),
+            (
+                "clear-zsh-two-lines",
+                "PS1=$'top\\nX> '\n",
+                "top\nX> echo typed",
+            ),
+        ] {
+            check_clear_buffer(name, zsh, &[(".zshrc", zshrc)], prompt);
+        }
+    }
+
+    #[test]
+    fn clearing_keeps_a_bash_prompt() {
+        let Some(bash) = installed(&["/opt/homebrew/bin/bash", "/usr/local/bin/bash"]) else {
+            return;
+        };
+        for (name, profile) in [
+            ("clear-bash", "set -o emacs\nPS1='X> '\n"),
+            ("clear-bash-vi", "set -o vi\nPS1='X> '\n"),
+        ] {
+            check_clear_buffer(name, bash, &[(".bash_profile", profile)], "X> echo typed");
+        }
+    }
+
+    #[test]
+    fn clearing_keeps_a_fish_prompt() {
+        if let Some(fish) = installed(&["/opt/homebrew/bin/fish", "/usr/local/bin/fish"]) {
+            let config = "set -g fish_greeting\nfunction fish_prompt; echo -n 'X> '; end\n\
+                function fish_right_prompt; end\nset -g fish_autosuggestion_enabled 0\n";
+            check_clear_buffer(
+                "clear-fish",
+                fish,
+                &[(".config/fish/config.fish", config)],
+                "X> echo typed",
+            );
+        }
+    }
+
     #[test]
     fn zsh_marks_prompts_commands_and_folders() {
         let Some(zsh) = installed(&["/bin/zsh"]) else {

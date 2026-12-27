@@ -250,6 +250,18 @@ mod ffi {
         fn select_all(&self);
         #[swift_bridge(swift_name = "jumpToPrompt")]
         fn jump_to_prompt(&self, by: i32);
+        #[swift_bridge(swift_name = "clearBuffer")]
+        fn clear_buffer(&self);
+        #[swift_bridge(swift_name = "clearScrollback")]
+        fn clear_scrollback(&self);
+        #[swift_bridge(swift_name = "scrollLines")]
+        fn scroll_lines(&self, by: i32);
+        #[swift_bridge(swift_name = "scrollPages")]
+        fn scroll_pages(&self, by: i32);
+        #[swift_bridge(swift_name = "scrollToEnd")]
+        fn scroll_to_end(&self, bottom: bool);
+        #[swift_bridge(swift_name = "alternateScreen")]
+        fn alternate_screen(&self) -> bool;
         #[swift_bridge(swift_name = "hasCommands")]
         fn has_commands(&self) -> bool;
         #[swift_bridge(swift_name = "atPrompt")]

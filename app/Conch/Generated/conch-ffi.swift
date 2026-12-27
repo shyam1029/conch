@@ -870,6 +870,30 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$jump_to_prompt(ptr, by)
     }
 
+    public func clearBuffer() {
+        __swift_bridge__$TerminalSurface$clear_buffer(ptr)
+    }
+
+    public func clearScrollback() {
+        __swift_bridge__$TerminalSurface$clear_scrollback(ptr)
+    }
+
+    public func scrollLines(_ by: Int32) {
+        __swift_bridge__$TerminalSurface$scroll_lines(ptr, by)
+    }
+
+    public func scrollPages(_ by: Int32) {
+        __swift_bridge__$TerminalSurface$scroll_pages(ptr, by)
+    }
+
+    public func scrollToEnd(_ bottom: Bool) {
+        __swift_bridge__$TerminalSurface$scroll_to_end(ptr, bottom)
+    }
+
+    public func alternateScreen() -> Bool {
+        __swift_bridge__$TerminalSurface$alternate_screen(ptr)
+    }
+
     public func hasCommands() -> Bool {
         __swift_bridge__$TerminalSurface$has_commands(ptr)
     }

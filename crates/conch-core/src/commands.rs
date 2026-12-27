@@ -299,6 +299,27 @@ impl CommandLog {
         }
     }
 
+    /// The screen row where the prompt being typed at starts (0 if that's above the screen), if
+    /// the shell marked it.
+    pub(crate) fn prompt_row(&self, terminal: &Terminal) -> Option<u16> {
+        let entry = self.entries.back().filter(|entry| !entry.ran())?;
+        let history = u32::try_from(terminal.scrollback_rows()).ok()?;
+        let row = terminal.ref_point(&entry.prompt)?.y;
+        u16::try_from(row.saturating_sub(history)).ok()
+    }
+
+    /// After rows were erased (Clear Buffer, Clear Scrollback): drops the commands whose prompt
+    /// went with them. One still running stays, though it can't be acted on any more, so the
+    /// app still hears that it finished.
+    pub(crate) fn drop_cleared(&mut self, terminal: &Terminal) {
+        let newest = self.entries.back().map(|entry| entry.id);
+        self.entries.retain(|entry| {
+            terminal.ref_point(&entry.prompt).is_some()
+                || (Some(entry.id) == newest && entry.ran() && entry.finished.is_none())
+        });
+        self.generation += 1;
+    }
+
     /// A new prompt: the commands it overwrote go (`clear`, a redraw), and so does a prompt that
     /// never ran anything (redrawn, or left with an empty line).
     fn prompt(&mut self, terminal: &Terminal, place: TrackedRef) {

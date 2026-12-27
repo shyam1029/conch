@@ -62,6 +62,18 @@ struct SplitTreeTests {
         #expect(tree.neighbor(of: 2, toward: .up, in: area) == nil)
     }
 
+    @Test func previousAndNextPaneGoThroughThePanesInOrderAndWrap() {
+        // 1 | (2 over 3) | 4: left to right, top to bottom.
+        let tree = SplitTree.leaf(1)
+            .splitting(1, axis: .horizontal, adding: 2)
+            .splitting(2, axis: .horizontal, adding: 4)
+            .splitting(2, axis: .vertical, adding: 3)
+        #expect([1, 2, 3, 4].map { tree.pane(1, from: $0) } == [2, 3, 4, 1])
+        #expect([1, 2, 3, 4].map { tree.pane(-1, from: $0) } == [4, 1, 2, 3])
+        #expect(SplitTree.leaf(1).pane(1, from: 1) == nil, "one pane: nowhere to go")
+        #expect(tree.pane(1, from: 9) == nil, "no such pane")
+    }
+
     @Test func ratiosAreKeptAndClamped() {
         let tree = SplitTree.split(axis: .horizontal, ratio: 0.25, first: .leaf(1), second: .leaf(2))
         #expect(tree.frames(in: area)[1]?.width == 200)

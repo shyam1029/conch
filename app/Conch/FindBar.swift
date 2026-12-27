@@ -97,8 +97,9 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     }
 
     /// Puts the cursor in the field (selecting its text) and starts showing the progress. Text
-    /// left from the last search is searched again.
+    /// left from the last search (or set from the selection) is searched again.
     func focus() {
+        field.stringValue = terminal?.lastFindText ?? ""
         window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         if !field.stringValue.isEmpty {

@@ -126,6 +126,8 @@ pub const ACTIONS: &[&str] = &[
     "new-window",
     "new-tab",
     "close",
+    "close-window",
+    "toggle-full-screen",
     "previous-tab",
     "next-tab",
     "select-tab-1",
@@ -143,6 +145,8 @@ pub const ACTIONS: &[&str] = &[
     "select-pane-right",
     "select-pane-up",
     "select-pane-down",
+    "previous-pane",
+    "next-pane",
     "zoom-pane",
     "copy",
     "paste",
@@ -150,6 +154,7 @@ pub const ACTIONS: &[&str] = &[
     "find",
     "find-next",
     "find-previous",
+    "use-selection-for-find",
     "font-bigger",
     "font-smaller",
     "font-reset",
@@ -158,6 +163,14 @@ pub const ACTIONS: &[&str] = &[
     "select-output",
     "copy-output",
     "copy-command",
+    "scroll-line-up",
+    "scroll-line-down",
+    "scroll-page-up",
+    "scroll-page-down",
+    "scroll-to-top",
+    "scroll-to-bottom",
+    "clear-buffer",
+    "clear-scrollback",
     "open-config",
     "reload-config",
 ];
@@ -199,10 +212,25 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("cmd+shift+,", "reload-config"),
     ("cmd+up", "previous-command"),
     ("cmd+down", "next-command"),
+    // iTerm2's keys for the same: menus show the ones above.
+    ("cmd+shift+up", "previous-command"),
+    ("cmd+shift+down", "next-command"),
     ("cmd+shift+a", "select-output"),
     ("cmd+c", "copy"),
     ("cmd+v", "paste"),
     ("cmd+a", "select-all"),
+    ("cmd+k", "clear-buffer"),
+    ("cmd+return", "toggle-full-screen"),
+    ("cmd+[", "previous-pane"),
+    ("cmd+]", "next-pane"),
+    ("cmd+shift+w", "close-window"),
+    ("cmd+home", "scroll-to-top"),
+    ("cmd+end", "scroll-to-bottom"),
+    ("cmd+pageup", "scroll-page-up"),
+    ("cmd+pagedown", "scroll-page-down"),
+    ("shift+pageup", "scroll-page-up"),
+    ("shift+pagedown", "scroll-page-down"),
+    ("cmd+e", "use-selection-for-find"),
 ];
 
 /// The symbols a US keyboard types with Shift, each with the key it's on. `+` isn't here: it
@@ -257,7 +285,7 @@ const NATURAL_TEXT_EDITING: &[(&str, &str)] = &[
     ("alt+delete", "\u{1b}d"),
 ];
 
-/// iTerm2's "Terminal.app Compatibility" keys that send text (its ⌃Home / ⌃End scroll instead).
+/// iTerm2's "Terminal.app Compatibility" keys that send text.
 const TERMINAL_APP: &[(&str, &str)] = &[
     ("shift+up", "\u{1b}[A"),
     ("ctrl+up", "\u{1b}[A"),
@@ -283,7 +311,13 @@ const TERMINAL_APP: &[(&str, &str)] = &[
     ("ctrl+shift+6", "\u{1e}"),
 ];
 
-/// `keybind-preset`: a built-in set of keys that send text.
+/// The same preset's keys that act in the app instead.
+const TERMINAL_APP_ACTIONS: &[(&str, &str)] = &[
+    ("ctrl+home", "scroll-to-top"),
+    ("ctrl+end", "scroll-to-bottom"),
+];
+
+/// `keybind-preset`: a built-in set of keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeybindPreset {
     /// `"natural-text-editing"`.
@@ -300,6 +334,13 @@ impl KeybindPreset {
             Self::NaturalTextEditing => NATURAL_TEXT_EDITING,
             Self::TerminalApp => TERMINAL_APP,
             Self::Disabled => &[],
+        }
+    }
+
+    fn actions(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::TerminalApp => TERMINAL_APP_ACTIONS,
+            Self::NaturalTextEditing | Self::Disabled => &[],
         }
     }
 }
@@ -345,10 +386,17 @@ pub(crate) fn resolve(
     let defaults = defaults()
         .filter(|&(_, action)| !(bigger_is_set && action == "font-bigger"))
         .map(|(chord, action)| (chord, Some(Bound::Action(action))));
+    // After the defaults (they share no key), so menus keep showing the default's.
+    let preset_actions = profile_preset
+        .unwrap_or(preset)
+        .actions()
+        .iter()
+        .filter_map(|&(key, action)| Some((Chord::parse(key)?, Some(Bound::Action(action)))));
     let mut decided = HashSet::new();
     settings
         .into_iter()
         .chain(defaults)
+        .chain(preset_actions)
         .filter(|(chord, _)| decided.insert(*chord))
         .filter_map(|(chord, bound)| Some((chord, bound?)))
         .collect()
@@ -360,14 +408,19 @@ mod tests {
 
     #[test]
     fn the_built_in_tables_are_well_formed() {
-        for table in [DEFAULTS, NATURAL_TEXT_EDITING, TERMINAL_APP] {
+        for table in [
+            DEFAULTS,
+            NATURAL_TEXT_EDITING,
+            TERMINAL_APP,
+            TERMINAL_APP_ACTIONS,
+        ] {
             let mut seen = HashSet::new();
             for (key, _) in table {
                 let chord = Chord::parse(key);
                 assert!(chord.is_some_and(|chord| seen.insert(chord)), "{key}");
             }
         }
-        for (key, action) in DEFAULTS {
+        for (key, action) in DEFAULTS.iter().chain(TERMINAL_APP_ACTIONS) {
             assert!(ACTIONS.contains(action), "{key}: {action}");
         }
     }

@@ -15,6 +15,12 @@ All notable changes to Conch are listed here. The format follows
   keyboard protocol get the raw keys, and `keybind-preset = "none"` turns them off, globally or
   per profile. Rebinding copy, paste or select-all moves them in the find field too, and the Edit
   menu no longer has "Paste and Match Style".
+- **More shortcuts:** ⌘K keeps the line you're on (or the whole prompt) and erases everything
+  above it, including the scrollback; in vim or less it clears the scrollback. Clear Scrollback is
+  beside it in the Edit menu; ⌘↩ toggles full screen; ⌘[ / ⌘] go to the previous or next pane;
+  ⌘⇧W closes the window; ⌘Home, ⌘End, ⌘PgUp, ⌘PgDn, ⇧PgUp and ⇧PgDn scroll (full-screen programs
+  still get ⇧PgUp / ⇧PgDn); ⌘E finds the selection; ⌘⇧↑ / ⌘⇧↓ jump between commands like
+  ⌘↑ / ⌘↓. ⇧PgUp and ⇧PgDn used to reach programs outside full screen too.
 
 ## [0.3.0] - 2026-12-27
 

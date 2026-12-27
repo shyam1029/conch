@@ -193,6 +193,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func selectPaneRight(_ sender: Any?) { moveFocus(.right) }
     @objc func selectPaneAbove(_ sender: Any?) { moveFocus(.up) }
     @objc func selectPaneBelow(_ sender: Any?) { moveFocus(.down) }
+    @objc func selectPreviousPane(_ sender: Any?) { cycleFocus(-1) }
+    @objc func selectNextPane(_ sender: Any?) { cycleFocus(1) }
+
+    private func cycleFocus(_ step: Int) {
+        guard let current = focusedTerminal, let next = container.pane(step, from: current)
+        else { return }
+        focus(next)
+    }
 
     private func moveFocus(_ direction: SplitDirection) {
         guard let current = focusedTerminal,
@@ -207,6 +215,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func showFind(_ sender: Any?) {
         guard window?.attachedSheet == nil, let current = focusedTerminal else { return }
         container.showFindBar(for: current)
+    }
+
+    /// Edit > Use Selection for Find (⌘E): the find bar, searching for the selection's first line.
+    /// Nothing without a selection. No pasteboard is touched.
+    @objc func useSelectionForFind(_ sender: Any?) {
+        guard let current = focusedTerminal else { return }
+        let text = KeyTable.findText(from: current.selectedText())
+        guard !text.isEmpty else { return }
+        current.lastFindText = text
+        showFind(sender)
     }
 
     /// Edit > Find Next (⌘G): the next (older) match; opens the find bar if it's closed.
@@ -241,6 +259,34 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             closePane(sender)
         } else {
             window?.performClose(sender)
+        }
+    }
+
+    /// File > Close Window (⌘⇧W): every tab, asking once about all their running programs.
+    /// Cancel keeps the whole window.
+    func closeWindow() {
+        guard let window else { return }
+        let tabs = (window.tabbedWindows ?? [window])
+            .compactMap { $0.windowController as? TerminalWindowController }
+        // As ⌘W does: a clipboard prompt is refused first, and that's all.
+        if tabs.map({ $0.denyClipboardPrompts() }).contains(true) { return }
+        // A question is already being asked.
+        guard tabs.allSatisfy({ $0.window?.attachedSheet == nil }) else { return }
+        // `close()` doesn't ask `windowShouldClose`.
+        let closeAll = { tabs.forEach { $0.window?.close() } }
+        let programs = tabs.flatMap(\.runningPrograms)
+        guard !programs.isEmpty else {
+            closeAll()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Close this window?"
+        alert.informativeText = Self.describe(programs, endedBy: "Closing")
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            closeAll()
         }
     }
 

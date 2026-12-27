@@ -168,6 +168,12 @@ void __swift_bridge__$TerminalSurface$scroll(void* self, double delta_y, bool pr
 void __swift_bridge__$TerminalSurface$scroll_sideways(void* self, double delta_x, bool precise, bool momentum, bool began, uint64_t modifier_flags, double x_px, double y_px);
 void __swift_bridge__$TerminalSurface$select_all(void* self);
 void __swift_bridge__$TerminalSurface$jump_to_prompt(void* self, int32_t by);
+void __swift_bridge__$TerminalSurface$clear_buffer(void* self);
+void __swift_bridge__$TerminalSurface$clear_scrollback(void* self);
+void __swift_bridge__$TerminalSurface$scroll_lines(void* self, int32_t by);
+void __swift_bridge__$TerminalSurface$scroll_pages(void* self, int32_t by);
+void __swift_bridge__$TerminalSurface$scroll_to_end(void* self, bool bottom);
+bool __swift_bridge__$TerminalSurface$alternate_screen(void* self);
 bool __swift_bridge__$TerminalSurface$has_commands(void* self);
 bool __swift_bridge__$TerminalSurface$at_prompt(void* self);
 uint64_t __swift_bridge__$TerminalSurface$command_at(void* self, double x_px, double y_px);

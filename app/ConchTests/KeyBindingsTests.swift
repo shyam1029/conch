@@ -99,6 +99,51 @@ struct KeyBindingsTests {
         #expect(applies(resolved(press(.control, "k"))))
     }
 
+    @Test func scrollingKeysAreTheProgramsOnTheAlternateScreen() {
+        for action in [
+            "scroll-line-up", "scroll-line-down", "scroll-page-up", "scroll-page-down",
+            "scroll-to-top", "scroll-to-bottom",
+        ] {
+            let table = KeyTable([Self.named(.shift, 116, .action(action))])
+            let page = press(.shift, code: 116)
+            func resolved(kitty: Bool, alternate: Bool) -> KeyResolution {
+                table.resolve(
+                    page, kittyKeyboard: kitty, atPrompt: false, composing: false,
+                    alternateScreen: alternate)
+            }
+            #expect(applies(resolved(kitty: false, alternate: false)), "\(action)")
+            #expect(resolved(kitty: false, alternate: true) == .program, "no history: \(action)")
+            #expect(resolved(kitty: true, alternate: false) == .program, "like ⌘↑: \(action)")
+        }
+        // Other actions still apply on the alternate screen.
+        #expect(
+            applies(
+                table.resolve(
+                    press(.command, "t"), kittyKeyboard: false, atPrompt: false, composing: false,
+                    alternateScreen: true)))
+    }
+
+    @Test func aKittyProgramGetsCommandScrollingKeys() {
+        let table = KeyTable([Self.named(.command, 115, .action("scroll-to-top"))])
+        let home = press(.command, code: 115)
+        #expect(
+            table.resolve(home, kittyKeyboard: true, atPrompt: false, composing: false)
+                == .program)
+        #expect(
+            applies(table.resolve(home, kittyKeyboard: true, atPrompt: true, composing: false)))
+    }
+
+    @Test func theSelectionsFirstLineIsWhatIsSearchedFor() {
+        #expect(KeyTable.findText(from: "error: no") == "error: no")
+        #expect(KeyTable.findText(from: "first\nsecond") == "first")
+        #expect(KeyTable.findText(from: "first\r\nsecond") == "first")
+        #expect(KeyTable.findText(from: "\nsecond") == "")
+        #expect(KeyTable.findText(from: String(repeating: "a", count: 5000)).utf8.count == 1024)
+        // Never half a character.
+        #expect(KeyTable.findText(from: String(repeating: "é", count: 600)).count == 512)
+        #expect(KeyTable.findText(from: "x" + String(repeating: "é", count: 600)).utf8.count == 1023)
+    }
+
     @Test func whileComposingOnlyCommandBindingsApply() {
         #expect(resolved(press(.option, code: 123), composing: true) == .program)
         #expect(resolved(press(.control, "k"), composing: true) == .program)
