@@ -232,6 +232,34 @@ impl Terminal {
         self.format_selection(&selection).ok().flatten()
     }
 
+    /// Like [`text_between`](Self::text_between) without the cells the shell marked as prompt
+    /// (continuation and right-hand prompts): what was typed, when the shell didn't say.
+    pub fn typed_between(&self, start: ScreenPoint, end: ScreenPoint) -> Option<String> {
+        let mut text = String::new();
+        let mut line = String::new();
+        for row in start.y..=end.y {
+            line.extend(
+                self.row_cells(row)
+                    .iter()
+                    .filter(|cell| {
+                        let at = ScreenPoint {
+                            y: row,
+                            x: cell.col,
+                        };
+                        !cell.prompt && at >= start && at < end
+                    })
+                    .map(|cell| cell.ch),
+            );
+            if row == end.y || !self.row_flag(row, sys::GHOSTTY_ROW_DATA_WRAP) {
+                text.push_str(line.trim_end());
+                text.push('\n');
+                line.clear();
+            }
+        }
+        let text = text.trim_end_matches('\n');
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
     fn selection_between(
         &self,
         start: ScreenPoint,
@@ -421,6 +449,27 @@ mod tests {
         assert_eq!(
             terminal.selection_text().expect("text").as_deref(),
             Some(command)
+        );
+    }
+
+    #[test]
+    fn typed_text_leaves_out_prompt_cells() {
+        // A 20 column terminal: the first line wraps, the second has a continuation prompt,
+        // the third a right-hand one.
+        let bytes = format!(
+            "{A}$ {B}echo '0123456789 abcdefghij\r\n\x1b]133;P;k=s\x07> {B}two > 2\r\n\
+             \x1b]133;P;k=s\x07> {B}end'  \x1b]133;P;k=r\x07[right]{B}\r\n\x1b]133;C\x07"
+        );
+        let (terminal, events) = terminal(&bytes);
+        let at = |kind| {
+            let event = events.iter().find(|e| e.kind == kind).expect("event");
+            point(&terminal, event).expect("place")
+        };
+        assert_eq!(
+            terminal
+                .typed_between(at(SemanticKind::InputStart), at(SemanticKind::OutputStart))
+                .as_deref(),
+            Some("echo '0123456789 abcdefghij\ntwo > 2\nend'")
         );
     }
 

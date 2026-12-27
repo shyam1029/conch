@@ -32,11 +32,13 @@ pub struct Link {
 }
 
 /// One codepoint of a row's text and the cell it's in (rows count from the oldest scrollback).
-struct Placed {
-    ch: char,
-    col: u16,
+pub(crate) struct Placed {
+    pub(crate) ch: char,
+    pub(crate) col: u16,
     row: u32,
     wide: bool,
+    /// Part of a prompt (from the shell's OSC 133 marks), not typed or printed by a command.
+    pub(crate) prompt: bool,
 }
 
 impl Terminal {
@@ -100,7 +102,7 @@ impl Terminal {
     }
 
     /// A row's soft-wrap flag (`data` is `WRAP` or `WRAP_CONTINUATION`).
-    fn row_flag(&self, row: u32, data: sys::GhosttyRowData) -> bool {
+    pub(crate) fn row_flag(&self, row: u32, data: sys::GhosttyRowData) -> bool {
         let Some(cell) = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, 0, row) else {
             return false;
         };
@@ -119,7 +121,7 @@ impl Terminal {
     }
 
     /// A row's text, a space for each empty cell.
-    fn row_cells(&self, row: u32) -> Vec<Placed> {
+    pub(crate) fn row_cells(&self, row: u32) -> Vec<Placed> {
         let mut cells = Vec::new();
         for col in 0..self.size().cols {
             let Some(cell) = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, col, row) else {
@@ -127,6 +129,7 @@ impl Terminal {
             };
             let mut raw: sys::GhosttyCell = 0;
             let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
+            let mut content: sys::GhosttyCellSemanticContent = sys::GHOSTTY_CELL_SEMANTIC_OUTPUT;
             let mut codepoints = [0_u32; 16];
             let mut len = 0;
             // SAFETY: `cell` was just resolved (`&self`: unchanged since); each out pointer is a
@@ -135,6 +138,11 @@ impl Terminal {
                 if sys::ghostty_grid_ref_cell(&raw const cell, &raw mut raw) == sys::GHOSTTY_SUCCESS
                 {
                     sys::ghostty_cell_get(raw, sys::GHOSTTY_CELL_DATA_WIDE, (&raw mut wide).cast());
+                    sys::ghostty_cell_get(
+                        raw,
+                        sys::GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
+                        (&raw mut content).cast(),
+                    );
                 }
                 if sys::ghostty_grid_ref_graphemes(
                     &raw const cell,
@@ -156,6 +164,7 @@ impl Terminal {
                 col,
                 row,
                 wide: wide == sys::GHOSTTY_CELL_WIDE_WIDE,
+                prompt: content == sys::GHOSTTY_CELL_SEMANTIC_PROMPT,
             };
             if len == 0 {
                 cells.push(placed(' '));

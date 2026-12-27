@@ -78,7 +78,7 @@ mod ffi {
         #[swift_bridge(swift_name = "configUnfocusedSplitOpacity")]
         fn config_unfocused_split_opacity() -> f64;
         #[swift_bridge(swift_name = "configBackgroundRgb")]
-        fn config_background_rgb() -> u32;
+        fn config_background_rgb(profile: &str) -> u32;
         #[swift_bridge(swift_name = "configProfileNames")]
         fn config_profile_names() -> String;
         #[swift_bridge(swift_name = "configDefaultProfile")]
@@ -356,9 +356,10 @@ fn config_unfocused_split_opacity() -> f64 {
     config::unfocused_split_opacity()
 }
 
-/// Swift: `configBackgroundRgb()`: the theme's background as `0xRRGGBB`.
-fn config_background_rgb() -> u32 {
-    config::background_rgb()
+/// Swift: `configBackgroundRgb(_:)`: the background of a profile's theme ("" for the
+/// top-level one) as `0xRRGGBB`.
+fn config_background_rgb(profile: &str) -> u32 {
+    config::background_rgb(profile)
 }
 
 /// Swift: `configProfileNames()`: the profiles' names, one per line, in the file's order.

@@ -23,6 +23,16 @@ All notable changes to Conch are listed here. The format follows
 - **Clipboard for programs:** OSC 52, iTerm2's Copy and the kitty clipboard protocol. Programs
   may write (`clipboard-write`) and are asked about before reading (`clipboard-read`).
 
+### Fixed
+
+- Programs using the kitty keyboard protocol now hear the Caps Lock key when they ask for all keys.
+- Full-screen and minimised windows are reopened as they were.
+- A split pane without focus dims toward its own profile's theme, and a link's label uses it too.
+- Copy Command no longer includes bash's `> ` continuation prompts.
+- fish 3 keeps its marks when the prompt is defined again during a session.
+- zsh with `no_prompt_percent` and bash with `shopt -u promptvars` no longer show the marks' code
+  as text.
+
 ## [0.2.0] - 2026-12-26
 
 A daily driver: a config file, themes and fonts, tabs and splits, profiles, find, and windows that

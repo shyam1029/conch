@@ -17,11 +17,26 @@ struct SavedTab: Codable, Equatable, Sendable {
 
 /// A window and its tabs.
 struct SavedWindow: Codable, Equatable, Sendable {
-    /// Where it was on screen (screen coordinates, origin at the bottom left).
+    /// Where it was on screen (screen coordinates, origin at the bottom left); for a full-screen
+    /// window, where it was before, so leaving full screen puts it back there.
     var frame: CGRect
     var tabs: [SavedTab]
     /// The tab in front.
     var selected: Int
+    var fullScreen = false
+    var minimised = false
+}
+
+extension SavedWindow {
+    /// Files saved by earlier versions don't have the window's state.
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        frame = try values.decode(CGRect.self, forKey: .frame)
+        tabs = try values.decode([SavedTab].self, forKey: .tabs)
+        selected = try values.decode(Int.self, forKey: .selected)
+        fullScreen = try values.decodeIfPresent(Bool.self, forKey: .fullScreen) ?? false
+        minimised = try values.decodeIfPresent(Bool.self, forKey: .minimised) ?? false
+    }
 }
 
 /// The windows open when Conch last quit (or last saved), front to back, for reopening them at
@@ -108,5 +123,27 @@ struct SavedWindows: Codable, Equatable, Sendable {
         return CGRect(
             x: main.midX - size.width / 2, y: main.midY - size.height / 2,
             width: size.width, height: size.height)
+    }
+}
+
+/// A wait for something that may never be reported (a window entering full screen): `action` runs
+/// once, when `settle` is called or after `timeout`, whichever is first.
+@MainActor
+final class SettleOnce {
+    private var action: (@MainActor () -> Void)?
+
+    init(timeout: Duration, _ action: @escaping @MainActor () -> Void) {
+        self.action = action
+        // Holds `self`, so the timeout applies even if nothing else does.
+        Task {
+            try? await Task.sleep(for: timeout)
+            self.settle()
+        }
+    }
+
+    func settle() {
+        let action = action
+        self.action = nil
+        action?()
     }
 }

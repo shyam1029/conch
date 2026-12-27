@@ -38,7 +38,7 @@ use crate::{Error, Terminal};
 pub struct Key(sys::GhosttyKey);
 
 impl Key {
-    /// Whether it's a modifier key (Shift, Control, Option or Command, either side).
+    /// Whether it's a modifier key (Shift, Control, Option or Command, either side) or Caps Lock.
     pub fn is_modifier(self) -> bool {
         matches!(
             self.0,
@@ -50,6 +50,7 @@ impl Key {
                 | sys::GHOSTTY_KEY_ALT_RIGHT
                 | sys::GHOSTTY_KEY_META_LEFT
                 | sys::GHOSTTY_KEY_META_RIGHT
+                | sys::GHOSTTY_KEY_CAPS_LOCK
         )
     }
 
@@ -627,6 +628,7 @@ mod tests {
     const VK_KEYPAD_ENTER: u16 = 0x4C;
     const VK_RIGHT_OPTION: u16 = 0x3D;
     const VK_LEFT_SHIFT: u16 = 0x38;
+    const VK_CAPS_LOCK: u16 = 0x39;
 
     // `NSEvent.ModifierFlags` raw bits (device-independent + device-dependent side bits).
     const NS_SHIFT: u64 = 1 << 17;
@@ -744,6 +746,62 @@ mod tests {
             encode(&terminal, &mut encoder, &press(VK_ESCAPE, 0, "\x1b")),
             b"\x1b[27u"
         );
+    }
+
+    #[test]
+    fn the_kitty_protocol_reports_caps_lock() {
+        let mut terminal = Terminal::new(80, 24).expect("terminal");
+        let mut encoder = KeyEncoder::new();
+        terminal.write(b"\x1b[>9u"); // disambiguate + report all keys
+        let mut a = press(VK_A, NS_CAPS_LOCK, "A");
+        a.unshifted = Some('a');
+        // Modifiers: 1 + 64 (Caps Lock).
+        assert_eq!(encode(&terminal, &mut encoder, &a), b"\x1b[97;65u");
+        // The key itself is key 57358.
+        assert!(Key::from_macos_keycode(VK_CAPS_LOCK).is_modifier());
+        let lock = encode(
+            &terminal,
+            &mut encoder,
+            &press(VK_CAPS_LOCK, NS_CAPS_LOCK, ""),
+        );
+        assert!(
+            lock.starts_with(b"\x1b[57358;"),
+            "{:?}",
+            String::from_utf8_lossy(&lock)
+        );
+    }
+
+    #[test]
+    fn caps_lock_changes_nothing_in_the_legacy_encoding() {
+        for (code, flags, text) in [
+            (VK_A, 0, "A"),
+            (VK_C, NS_CONTROL, "c"),
+            (VK_C, NS_CONTROL, "C"),
+            (VK_B, NS_OPTION, "B"),
+            (VK_RETURN, 0, "\r"),
+            (VK_RETURN, NS_SHIFT, "\r"),
+            (VK_DELETE, NS_CONTROL, "\x7f"),
+            (VK_ESCAPE, 0, "\x1b"),
+            (VK_UP, 0, ""),
+            (VK_UP, NS_SHIFT, ""),
+            (VK_F1, 0, ""),
+            (VK_CAPS_LOCK, 0, ""),
+        ] {
+            for option_as_alt in [OptionAsAlt::No, OptionAsAlt::Both] {
+                let terminal = Terminal::new(80, 24).expect("terminal");
+                let mut encoder = KeyEncoder::new();
+                encoder.set_option_as_alt(option_as_alt);
+                let mut off = press(code, flags, text);
+                off.unshifted = text.chars().next().map(|c| c.to_ascii_lowercase());
+                let mut on = off.clone();
+                on.mods |= Mods::CAPS_LOCK;
+                assert_eq!(
+                    encode(&terminal, &mut encoder, &on),
+                    encode(&terminal, &mut encoder, &off),
+                    "{code:#x} {flags:#x} {text:?} {option_as_alt:?}"
+                );
+            }
+        }
     }
 
     #[test]

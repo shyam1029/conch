@@ -2612,6 +2612,7 @@ mod key_tests {
 
     use conch_vt::{MouseAction, MouseButton, MouseEvent, MouseGeometry};
 
+    use std::fmt::Write as _;
     use std::fs::File;
     use std::sync::mpsc;
 
@@ -3008,12 +3009,18 @@ mod key_tests {
         // stays on afterwards.
         let session = Session::spawn(
             sh(
-                "printf '\\033[?2004h'; set -m; sh -c 'printf job; sleep 0.5'; printf READY; read x; \
-                stty raw -echo; printf GO; dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
+                "printf '\\033[?2004hUP'; read x; set -m; sh -c 'printf job; sleep 0.5'; \
+                printf READY; read x; stty raw -echo; printf GO; \
+                dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
             ),
             SIZE,
         )
         .expect("spawn");
+        // The job starts only once the shell's own output has been processed: otherwise, on a
+        // busy machine, it could already be in front when the mode is read, which looks like
+        // the job turned it on (and so it would be turned off after it).
+        wait_for_screen(&session, "UP");
+        session.write_input(b"\r".to_vec()).expect("input");
         wait_for_screen(&session, "READY");
         session.write_input(b"\r".to_vec()).expect("input");
         wait_for_screen(&session, "GO");
@@ -3055,6 +3062,57 @@ mod key_tests {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     panic!("the writer thread is still blocked")
                 }
+            }
+        }
+    }
+
+    /// `count` numbered words starting at `first`: any lost or reordered byte shows.
+    fn numbered(first: usize, count: usize) -> String {
+        (first..first + count).fold(String::new(), |mut words, n| {
+            let _ = write!(words, "{n:07},");
+            words
+        })
+    }
+
+    #[test]
+    fn large_pastes_arrive_whole_and_in_order_at_a_program_slow_to_read() {
+        let file = std::env::temp_dir().join(format!("conch-paste-{}", std::process::id()));
+        // 3 MiB in three pastes, within what may wait for the program.
+        let pastes: Vec<String> = (0..3).map(|i| numbered(i << 17, 1 << 17)).collect();
+        let total: usize = pastes.iter().map(String::len).sum();
+        let mut command = sh(&format!(
+            "stty raw -echo; printf READY; sleep 1; head -c {total} > \"$0\"; printf DONE; sleep 30"
+        ));
+        command.arg(&file);
+        let session = Session::spawn(command, SIZE).expect("spawn");
+        wait_for_screen(&session, "READY");
+        for paste in &pastes {
+            assert_eq!(
+                session.paste(paste.clone(), false).expect("paste"),
+                PasteOutcome::Pasted
+            );
+        }
+        wait_for_screen(&session, "DONE");
+        let read = std::fs::read(&file).expect("what the program read");
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(read.len(), total);
+        assert!(read == pastes.concat().into_bytes(), "out of order");
+    }
+
+    #[test]
+    fn what_the_program_has_read_no_longer_counts_against_the_limit() {
+        let session = Session::spawn(sh("stty raw -echo; printf READY; cat >/dev/null"), SIZE)
+            .expect("spawn");
+        wait_for_screen(&session, "READY");
+        // As much as may wait at all: accepted again only once nothing is counted any more.
+        let all = "x".repeat(WRITE_QUEUE_BYTES);
+        for round in 0..3 {
+            // Long: megabytes go through a pseudo-terminal a kilobyte at a time, and on a
+            // loaded machine that takes a while.
+            let deadline = Instant::now() + 6 * TIMEOUT;
+            while session.paste(all.clone(), false).expect("paste") != PasteOutcome::Pasted {
+                assert!(Instant::now() < deadline, "round {round}: still counted");
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }

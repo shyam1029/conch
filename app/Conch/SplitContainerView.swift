@@ -22,12 +22,10 @@ final class SplitContainerView: NSView {
     var unfocusedOpacity: Double = 0.85 {
         didSet { updateDimming() }
     }
-    /// What panes without focus fade toward: the theme's background.
-    var dimColor: NSColor = .black {
-        didSet {
-            for pane in panes.values {
-                pane.dimColor = dimColor
-            }
+    /// Takes each pane's dimming colour from the config again (after a reload).
+    func updateDimColors() {
+        for pane in panes.values {
+            pane.updateDimColor()
         }
     }
 
@@ -132,7 +130,6 @@ final class SplitContainerView: NSView {
 
     private func add(_ terminal: TerminalView) {
         let pane = PaneView(terminal: terminal)
-        pane.dimColor = dimColor
         panes[ObjectIdentifier(terminal)] = pane
         addSubview(pane, positioned: .below, relativeTo: dividerViews.first)
     }
@@ -225,9 +222,14 @@ private final class PaneView: NSView {
         findBar?.focus()
     }
 
-    /// The colour it fades toward.
-    var dimColor: NSColor = .black {
-        didSet { overlay.layer?.backgroundColor = dimColor.cgColor }
+    /// Fades toward the background of the terminal's own theme (its profile's).
+    func updateDimColor() {
+        let rgb = configBackgroundRgb(terminal.profile)
+        overlay.layer?.backgroundColor =
+            NSColor(
+                srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255, alpha: 1
+            ).cgColor
     }
 
     /// How much the pane is dimmed: 0 (not at all) to 1 (hidden).
@@ -247,7 +249,7 @@ private final class PaneView: NSView {
         overlay.frame = bounds
         overlay.autoresizingMask = [.width, .height]
         overlay.wantsLayer = true
-        overlay.layer?.backgroundColor = NSColor.black.cgColor
+        updateDimColor()
         overlay.isHidden = true
         addSubview(overlay)
     }

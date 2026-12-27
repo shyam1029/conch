@@ -26,12 +26,15 @@ function __conch_mark_prompts
     function __conch_prompt --on-event fish_prompt
         printf '\e]7;file://%s%s\a\e]133;A\a' $hostname (string escape --style=url -- $PWD)
         # B goes after the prompt. Wrapped at the first prompt, when the user's prompt
-        # function is the final one; it runs first, so it sees the command's $status.
-        if not functions -q __conch_user_prompt
-            functions -q fish_prompt
-            and functions -c fish_prompt __conch_user_prompt
-            and function fish_prompt
-                __conch_user_prompt
+        # function is the final one, and again if it's defined anew; it runs first, so it sees
+        # the command's $status.
+        if functions -q fish_prompt
+            and not functions fish_prompt | string match -q '*__conch_user_prompt*'
+            # A new name each time: the new prompt may call the one wrapped before.
+            set -g __conch_wraps (math "0$__conch_wraps" + 1)
+            functions -c fish_prompt __conch_user_prompt_$__conch_wraps
+            and function fish_prompt -V __conch_wraps
+                __conch_user_prompt_$__conch_wraps
                 printf '\e]133;B\a'
             end
         end

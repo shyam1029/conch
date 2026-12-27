@@ -32,6 +32,7 @@ __conch_preexec() {
   return ret
 }
 
+# Known and accepted: what a user's own `precmd` function prints lands before our D and A marks.
 __conch_precmd() {
   local ret=$? REPLY
   emulate -L zsh
@@ -55,10 +56,17 @@ __conch_precmd() {
 }
 
 __conch_prompt_end() {
-  local ret=$?
+  local ret=$? percent=0
+  # The user's setting, before `emulate` puts back the default.
+  [[ -o prompt_percent ]] && percent=1
   emulate -L zsh
   local mark=$'%{\e]133;B\a%}'
-  [[ ${PS1-} == *"$mark"* ]] || PS1="${PS1-}$mark"
+  if (( ! percent )); then
+    # `%{ %}` would show as text: the line editor sends B instead (__conch_line_init).
+    PS1=${PS1//"$mark"}
+  elif [[ ${PS1-} != *"$mark"* ]]; then
+    PS1="${PS1-}$mark"
+  fi
   return ret
 }
 
