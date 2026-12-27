@@ -38,11 +38,6 @@ final class TerminalView: NSView {
         "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh",
     ]
 
-    /// The digit row's key codes (kVK_ANSI_1 to kVK_ANSI_9) and their digits.
-    private static let digitRowKeys: [UInt16: Int] = [
-        18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
-    ]
-
     /// The login shell's name (`zsh` for /bin/zsh), the title until there's a better one.
     private static let shellName: String = {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? ""
@@ -60,7 +55,7 @@ final class TerminalView: NSView {
         surface?.applyConfig()
     }
 
-    /// View > Make Text Bigger (⌘+, or ⌘=): this terminal only, until Make Text Normal Size.
+    /// View > Make Text Bigger (⌘+, or ⌘=, by default): this terminal only, until Make Text Normal Size.
     @objc func makeTextBigger(_ sender: Any?) {
         surface?.adjustFontSize(1)
     }
@@ -398,13 +393,17 @@ final class TerminalView: NSView {
         }
     }
 
-    /// Keeps the Edit menu's command items enabled or not for the focused terminal.
+    /// Keeps the Edit menu's command items, Cut and Delete enabled or not for the focus.
     private func updateCommandAvailability() {
         guard let surface, let window, window.isKeyWindow else { return }
         // The focused terminal speaks for its window; with none focused (the find field),
         // there's nothing to act on.
         let focused = window.firstResponder
         guard focused === self || !(focused is TerminalView) else { return }
+        if CommandAvailability.shared.terminalFocused != (focused === self) {
+            CommandAvailability.shared.terminalFocused = focused === self
+            refreshMenus()
+        }
         let available = focused === self && surface.hasCommands()
         if CommandAvailability.shared.hasCommands != available {
             CommandAvailability.shared.hasCommands = available
@@ -494,6 +493,9 @@ extension TerminalView {
     override func keyDown(with event: NSEvent) {
         guard surface != nil else {
             super.keyDown(with: event)
+            return
+        }
+        if applyBinding(event) == .handled {
             return
         }
         // ⌘ combinations are app shortcuts (the menus had their turn). One no menu took goes
@@ -595,61 +597,91 @@ extension TerminalView {
         }
     }
 
-    /// AppKit offers key equivalents to views before the menus. ⌘ shortcuts go to the menus
-    /// (Quit, Close…); Control combinations AppKit would otherwise keep (Ctrl+Tab,
-    /// Ctrl+Return…) go to the terminal.
+    /// AppKit offers key equivalents to views before the menus. Bound keys are taken here:
+    /// SwiftUI refreshes a menu item only when its menu opens, so a stale disabled one would
+    /// swallow the key (and a taken key fires once: the menu never sees it). Control
+    /// combinations AppKit would otherwise keep (Ctrl+Tab, Ctrl+Return…) go to the terminal.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, window?.firstResponder === self, surface != nil else {
             return super.performKeyEquivalent(with: event)
+        }
+        switch applyBinding(event) {
+        case .handled:
+            return true
+        case .program:
+            // Not for the menus either.
+            keyDown(with: event)
+            return true
+        case .passOn:
+            break
         }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.control) && !flags.contains(.command) {
             keyDown(with: event)
             return true
         }
-        // ⌘1 to ⌘8 select that tab, ⌘9 the last one (as in Terminal.app and browsers). By key
-        // position, so the digit row works on layouts where it types other characters (AZERTY).
-        if flags.intersection([.command, .shift, .option, .control]) == .command,
-            let digit = Self.digitRowKeys[event.keyCode],
-            let window, let tabs = window.tabbedWindows, tabs.count > 1
-        {
-            let index = digit == 9 ? tabs.count - 1 : digit - 1
-            if index < tabs.count {
-                tabs[index].makeKeyAndOrderFront(nil)
-            }
-            return true
-        }
-        // The command shortcuts are taken here, before the menus: SwiftUI refreshes a menu item
-        // only when its menu opens, so a stale disabled one would swallow the key. A program
-        // using the kitty keyboard protocol gets them itself, as it did before they existed;
-        // the shell at its prompt doesn't (fish 4 turns the protocol on there).
-        if let shortcut = commandShortcut(event, flags) {
-            if surface?.kittyKeyboardFlags() ?? 0 != 0 && surface?.atPrompt() != true {
-                keyDown(with: event)
-            } else {
-                shortcut(nil)
-            }
-            return true
-        }
-        // ⌘= (⌘+ without Shift on many layouts) makes text bigger too; the menu item is ⌘+.
-        if flags.intersection([.command, .shift, .option, .control]) == .command,
-            event.charactersIgnoringModifiers == "="
-        {
-            makeTextBigger(nil)
+        if keepsFromMenus(KeyPress(event)) {
+            keyDown(with: event)
             return true
         }
         return super.performKeyEquivalent(with: event)
     }
 
-    /// What ⌘↑, ⌘↓ or ⌘⇧A does; `nil` for any other key.
-    private func commandShortcut(_ event: NSEvent, _ flags: NSEvent.ModifierFlags) -> ((Any?) -> Void)? {
-        switch (flags.intersection([.command, .shift, .option, .control]), event.keyCode) {
-        case (.command, 126): jumpToPreviousCommand  // Up
-        case (.command, 125): jumpToNextCommand  // Down
-        case ([.command, .shift], _) where event.charactersIgnoringModifiers?.lowercased() == "a":
-            selectCommandOutput
-        default: nil
+    private enum KeyOutcome {
+        /// The binding did its work.
+        case handled
+        /// The key is bound, but it's the program's or the input method's just now.
+        case program
+        /// Unbound, or there was nothing for the action to do: the key goes on as usual.
+        case passOn
+    }
+
+    private var keyTable: KeyTable {
+        AppConfig.shared.keys.table(for: profile)
+    }
+
+    /// Does what the key is bound to in this terminal, if anything.
+    private func applyBinding(_ event: NSEvent) -> KeyOutcome {
+        guard let surface else { return .passOn }
+        let resolution = keyTable.resolve(
+            KeyPress(event), kittyKeyboard: surface.kittyKeyboardFlags() != 0,
+            atPrompt: surface.atPrompt(), composing: hasMarkedText())
+        switch resolution {
+        case .unbound:
+            return .passOn
+        case .program:
+            return .program
+        case .apply(let binding):
+            switch binding.effect {
+            case .text(let text):
+                surface.sendText(text)
+                return .handled
+            case .action(let action):
+                return perform(action) ? .handled : .passOn
+            }
         }
+    }
+
+    /// Whether the action did anything. Copy and Paste are checked as their menu items are.
+    private func perform(_ action: String) -> Bool {
+        let checked: [String: Selector] = ["copy": #selector(copy(_:)), "paste": #selector(paste(_:))]
+        if let selector = checked[action],
+            !validateMenuItem(NSMenuItem(title: "", action: selector, keyEquivalent: ""))
+        {
+            return false
+        }
+        return AppActions.perform(action)
+    }
+
+    /// Whether a menu would take a key that this terminal keeps: one its profile unbound, Copy
+    /// or Paste with nothing to do (their menu items are always enabled), or an unbound ⌘X (Cut
+    /// is for text fields).
+    private func keepsFromMenus(_ press: KeyPress) -> Bool {
+        guard let binding = keyTable.binding(for: press) else {
+            return (press.modifiers == .command && press.character.lowercased() == "x")
+                || AppConfig.shared.keys.global.binding(for: press) != nil
+        }
+        return binding.effect == .action("copy") || binding.effect == .action("paste")
     }
 
     /// Commands the input system derives from keys (moveLeft:, insertNewline:…) aren't used:
@@ -696,6 +728,24 @@ extension TerminalView {
         }
         surface?.keyEvent(
             action, event.keyCode, UInt64(event.modifierFlags.rawValue), text, unshifted, false)
+    }
+}
+
+extension KeyPress {
+    /// From a key-down. With ⌘, the character is the one the layout gives with ⌘ held (Latin on
+    /// Cyrillic or Greek layouts, QWERTY on "Dvorak - QWERTY ⌘"), as menu shortcuts have it.
+    init(_ event: NSEvent) {
+        let flags = event.modifierFlags
+        var modifiers: KeyModifiers = []
+        if flags.contains(.command) { modifiers.insert(.command) }
+        if flags.contains(.control) { modifiers.insert(.control) }
+        if flags.contains(.option) { modifiers.insert(.option) }
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        self.init(
+            modifiers: modifiers, keyCode: event.keyCode,
+            character: event.characters(
+                byApplyingModifiers: flags.contains(.command) ? .command : []) ?? "",
+            shifted: event.characters(byApplyingModifiers: .shift) ?? "")
     }
 }
 
@@ -1159,14 +1209,26 @@ extension TerminalView {
         cancelComposition()
         let controller = window?.windowController
         let menu = NSMenu()
-        func add(_ title: String, _ action: Selector, _ key: String, target: AnyObject?) -> NSMenuItem {
-            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        // `name`: the action whose shortcut the item shows.
+        func add(_ title: String, _ action: Selector, _ name: String, target: AnyObject?) -> NSMenuItem {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = target
+            if let binding = AppConfig.shared.keys.global.shortcut(for: name),
+                let key = binding.menuKey
+            {
+                item.keyEquivalent = String(key)
+                var mask: NSEvent.ModifierFlags = []
+                if binding.modifiers.contains(.command) { mask.insert(.command) }
+                if binding.modifiers.contains(.control) { mask.insert(.control) }
+                if binding.modifiers.contains(.option) { mask.insert(.option) }
+                if binding.modifiers.contains(.shift) { mask.insert(.shift) }
+                item.keyEquivalentModifierMask = mask
+            }
             return item
         }
-        _ = add("Copy", #selector(copy(_:)), "c", target: self)
-        _ = add("Paste", #selector(paste(_:)), "v", target: self)
-        _ = add("Select All", #selector(selectAll(_:)), "a", target: self)
+        _ = add("Copy", #selector(copy(_:)), "copy", target: self)
+        _ = add("Paste", #selector(paste(_:)), "paste", target: self)
+        _ = add("Select All", #selector(selectAll(_:)), "select-all", target: self)
         let position = pixelPosition(of: event)
         if let link = surface?.linkAt(position.x, position.y)?.url().toString() {
             menu.addItem(.separator())
@@ -1180,12 +1242,16 @@ extension TerminalView {
                 .representedObject = command
         }
         menu.addItem(.separator())
-        _ = add("Split Right", #selector(TerminalWindowController.splitRight(_:)), "d", target: controller)
-        let down = add(
-            "Split Down", #selector(TerminalWindowController.splitDown(_:)), "d", target: controller)
-        down.keyEquivalentModifierMask = [.command, .shift]
+        _ = add(
+            "Split Right", #selector(TerminalWindowController.splitRight(_:)), "split-right",
+            target: controller)
+        _ = add(
+            "Split Down", #selector(TerminalWindowController.splitDown(_:)), "split-down",
+            target: controller)
         menu.addItem(.separator())
-        _ = add("Find\u{2026}", #selector(TerminalWindowController.showFind(_:)), "f", target: controller)
+        _ = add(
+            "Find\u{2026}", #selector(TerminalWindowController.showFind(_:)), "find",
+            target: controller)
         return menu
     }
     override func rightMouseUp(with event: NSEvent) { mouse(event, action: 1, button: 2) }

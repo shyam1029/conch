@@ -34,106 +34,189 @@ struct ConchApp: App {
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("New Window") { TerminalWindows.shared.newWindow() }
-                    .keyboardShortcut("n", modifiers: .command)
-                Button("New Tab") { TerminalWindows.shared.newTab() }
-                    .keyboardShortcut("t", modifiers: .command)
+                ActionButton("New Window", "new-window")
+                ActionButton("New Tab", "new-tab")
                 ProfileMenus(profiles: AppConfig.shared.profiles)
             }
             CommandGroup(replacing: .saveItem) {
                 // Conch's own Close: the focused pane in a split tab, otherwise the tab. (It
                 // replaces AppKit's, whose ⌥ alternate is Close All.)
-                Button("Close") {
-                    // By key window, not the responder chain: with a panel such as About in
-                    // front, the chain would reach the terminal window behind it.
-                    // A sheet is key while it's up: Close is for the window under it.
-                    guard let front = NSApp.keyWindow else { return }
-                    let key = front.sheetParent ?? front
-                    if let terminal = key.windowController as? TerminalWindowController {
-                        terminal.closePaneOrTab(nil)
-                    } else {
-                        key.performClose(nil)
-                    }
-                }
-                .keyboardShortcut("w", modifiers: .command)
+                ActionButton("Close", "close")
+            }
+            // Conch's own, so they show the config's shortcuts. Sent along the responder chain,
+            // so they work in the find field too.
+            CommandGroup(replacing: .pasteboard) {
+                FieldItem("Cut", #selector(NSText.cut(_:)), key: "x")
+                ActionButton("Copy", "copy")
+                ActionButton("Paste", "paste")
+                FieldItem("Delete", #selector(NSText.delete(_:)))
+                ActionButton("Select All", "select-all")
             }
             CommandGroup(after: .textEditing) {
-                // By key window, like Close: a panel in front mustn't send these behind it.
-                Button("Find…") { keyTerminalWindow()?.showFind(nil) }
-                    .keyboardShortcut("f", modifiers: .command)
-                Button("Find Next") { keyTerminalWindow()?.findNext(nil) }
-                    .keyboardShortcut("g", modifiers: .command)
-                Button("Find Previous") { keyTerminalWindow()?.findPrevious(nil) }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                ActionButton("Find\u{2026}", "find")
+                ActionButton("Find Next", "find-next")
+                ActionButton("Find Previous", "find-previous")
                 Divider()
                 CommandItems()
             }
             CommandMenu("Shell") {
-                // Sent to the key window's controller (its window's next responder).
-                Button("Split Right") { send(#selector(TerminalWindowController.splitRight(_:))) }
-                    .keyboardShortcut("d", modifiers: .command)
-                Button("Split Down") { send(#selector(TerminalWindowController.splitDown(_:))) }
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                ActionButton("Split Right", "split-right")
+                ActionButton("Split Down", "split-down")
                 Divider()
-                Button("Select Pane on the Left") {
-                    send(#selector(TerminalWindowController.selectPaneLeft(_:)))
-                }
-                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
-                Button("Select Pane on the Right") {
-                    send(#selector(TerminalWindowController.selectPaneRight(_:)))
-                }
-                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
-                Button("Select Pane Above") {
-                    send(#selector(TerminalWindowController.selectPaneAbove(_:)))
-                }
-                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-                Button("Select Pane Below") {
-                    send(#selector(TerminalWindowController.selectPaneBelow(_:)))
-                }
-                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                ActionButton("Select Pane on the Left", "select-pane-left")
+                ActionButton("Select Pane on the Right", "select-pane-right")
+                ActionButton("Select Pane Above", "select-pane-up")
+                ActionButton("Select Pane Below", "select-pane-down")
                 Divider()
-                Button("Zoom Pane") { send(#selector(TerminalWindowController.toggleZoomPane(_:))) }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                ActionButton("Zoom Pane", "zoom-pane")
             }
             CommandGroup(before: .windowList) {
-                // Also ⌃⇥ / ⌃⇧⇥ (AppKit's own items), and ⌘1 to ⌘9 (TerminalView).
-                Button("Show Previous Tab") {
-                    NSApp.sendAction(#selector(NSWindow.selectPreviousTab(_:)), to: nil, from: nil)
-                }
-                .keyboardShortcut("[", modifiers: [.command, .shift])
-                Button("Show Next Tab") {
-                    NSApp.sendAction(#selector(NSWindow.selectNextTab(_:)), to: nil, from: nil)
-                }
-                .keyboardShortcut("]", modifiers: [.command, .shift])
+                ActionButton("Show Previous Tab", "previous-tab")
+                ActionButton("Show Next Tab", "next-tab")
                 Divider()
             }
             CommandGroup(before: .toolbar) {
-                // Sent to the focused terminal (the first responder), so each terminal has its
-                // own size.
-                Button("Make Text Bigger") {
-                    NSApp.sendAction(#selector(TerminalView.makeTextBigger(_:)), to: nil, from: nil)
-                }
-                // ⌘+ (and the keypad's +); ⌘= works too (TerminalView.performKeyEquivalent).
-                .keyboardShortcut("+", modifiers: .command)
-                Button("Make Text Smaller") {
-                    NSApp.sendAction(#selector(TerminalView.makeTextSmaller(_:)), to: nil, from: nil)
-                }
-                .keyboardShortcut("-", modifiers: .command)
-                Button("Make Text Normal Size") {
-                    NSApp.sendAction(
-                        #selector(TerminalView.makeTextNormalSize(_:)), to: nil, from: nil)
-                }
-                .keyboardShortcut("0", modifiers: .command)
+                ActionButton("Make Text Bigger", "font-bigger")
+                ActionButton("Make Text Smaller", "font-smaller")
+                ActionButton("Make Text Normal Size", "font-reset")
                 Divider()
             }
             CommandGroup(replacing: .appSettings) {
-                Button("Open Config File") { AppConfig.shared.openFile() }
-                    .keyboardShortcut(",", modifiers: .command)
-                Button("Reload Config") { AppConfig.shared.reload(userInitiated: true) }
-                    .keyboardShortcut(",", modifiers: [.command, .shift])
+                ActionButton("Open Config File", "open-config")
+                ActionButton("Reload Config", "reload-config")
                 Divider()
                 SecureKeyboardEntryToggle(controller: appDelegate.secureInput)
             }
+        }
+    }
+}
+
+/// Cut and Delete: for text fields (the find field), disabled while a terminal has the focus, so
+/// ⌘X stays the program's.
+private struct FieldItem: View {
+    let title: String
+    let action: Selector
+    let key: KeyEquivalent?
+
+    init(_ title: String, _ action: Selector, key: KeyEquivalent? = nil) {
+        self.title = title
+        self.action = action
+        self.key = key
+    }
+
+    var body: some View {
+        Button(title) { send(action) }
+            .keyboardShortcut(key.map { KeyboardShortcut($0, modifiers: .command) })
+            .disabled(CommandAvailability.shared.terminalFocused)
+    }
+}
+
+/// SwiftUI brings a menu's items up to date only when the menu opens, so until then an old
+/// shortcut or a stale disabled item would still decide what a key does. Asking the menus to
+/// update does the same, after a moment: asked at once, SwiftUI hasn't seen the change yet.
+@MainActor
+func refreshMenus() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        for menu in NSApp?.mainMenu?.items.compactMap(\.submenu) ?? [] {
+            menu.delegate?.menuNeedsUpdate?(menu)
+        }
+    }
+}
+
+/// A menu item for an action, showing the key bound to it (which follows config reloads).
+private struct ActionButton: View {
+    let title: String
+    let action: String
+
+    init(_ title: String, _ action: String) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        Button(title) { _ = AppActions.perform(action) }
+            .keyboardShortcut(shortcut)
+    }
+
+    private var shortcut: KeyboardShortcut? {
+        guard let binding = AppConfig.shared.keys.global.shortcut(for: action),
+            let key = binding.menuKey
+        else { return nil }
+        var modifiers: EventModifiers = []
+        if binding.modifiers.contains(.command) { modifiers.insert(.command) }
+        if binding.modifiers.contains(.control) { modifiers.insert(.control) }
+        if binding.modifiers.contains(.option) { modifiers.insert(.option) }
+        if binding.modifiers.contains(.shift) { modifiers.insert(.shift) }
+        return KeyboardShortcut(KeyEquivalent(key), modifiers: modifiers)
+    }
+}
+
+/// What each action does, for the menus and for bound keys.
+@MainActor
+enum AppActions {
+    /// Performs the action called `action`; `false` if there was nothing for it to do (no other
+    /// tab to go to).
+    static func perform(_ action: String) -> Bool {
+        let key = NSApp.keyWindow
+        let tabs = key?.tabbedWindows ?? []
+        if let index = KeyTable.tabIndex(of: action, tabs: tabs.count) {
+            guard tabs.count > 1 else { return false }
+            if index < tabs.count {
+                tabs[index].makeKeyAndOrderFront(nil)
+            }
+            return true
+        }
+        switch action {
+        case "new-window": TerminalWindows.shared.newWindow()
+        case "new-tab": TerminalWindows.shared.newTab()
+        case "close": close()
+        case "previous-tab":
+            guard tabs.count > 1 else { return false }
+            send(#selector(NSWindow.selectPreviousTab(_:)))
+        case "next-tab":
+            guard tabs.count > 1 else { return false }
+            send(#selector(NSWindow.selectNextTab(_:)))
+        // Sent to the key window's controller (its window's next responder).
+        case "split-right": send(#selector(TerminalWindowController.splitRight(_:)))
+        case "split-down": send(#selector(TerminalWindowController.splitDown(_:)))
+        case "select-pane-left": send(#selector(TerminalWindowController.selectPaneLeft(_:)))
+        case "select-pane-right": send(#selector(TerminalWindowController.selectPaneRight(_:)))
+        case "select-pane-up": send(#selector(TerminalWindowController.selectPaneAbove(_:)))
+        case "select-pane-down": send(#selector(TerminalWindowController.selectPaneBelow(_:)))
+        case "zoom-pane": send(#selector(TerminalWindowController.toggleZoomPane(_:)))
+        case "copy": send(#selector(TerminalView.copy(_:)))
+        case "paste": send(#selector(TerminalView.paste(_:)))
+        case "select-all": send(#selector(TerminalView.selectAll(_:)))
+        // By key window, like Close: a panel in front mustn't send these behind it.
+        case "find": keyTerminalWindow()?.showFind(nil)
+        case "find-next": keyTerminalWindow()?.findNext(nil)
+        case "find-previous": keyTerminalWindow()?.findPrevious(nil)
+        // Sent to the focused terminal (the first responder), so each has its own size.
+        case "font-bigger": send(#selector(TerminalView.makeTextBigger(_:)))
+        case "font-smaller": send(#selector(TerminalView.makeTextSmaller(_:)))
+        case "font-reset": send(#selector(TerminalView.makeTextNormalSize(_:)))
+        case "previous-command": send(#selector(TerminalView.jumpToPreviousCommand(_:)))
+        case "next-command": send(#selector(TerminalView.jumpToNextCommand(_:)))
+        case "select-output": send(#selector(TerminalView.selectCommandOutput(_:)))
+        case "copy-output": send(#selector(TerminalView.copyCommandOutput(_:)))
+        case "copy-command": send(#selector(TerminalView.copyCommand(_:)))
+        case "open-config": AppConfig.shared.openFile()
+        case "reload-config": AppConfig.shared.reload(userInitiated: true)
+        default: return false
+        }
+        return true
+    }
+
+    /// By key window, not the responder chain: with a panel such as About in front, the chain
+    /// would reach the terminal window behind it. A sheet is key while it's up: Close is for the
+    /// window under it.
+    private static func close() {
+        guard let front = NSApp.keyWindow else { return }
+        let key = front.sheetParent ?? front
+        if let terminal = key.windowController as? TerminalWindowController {
+            terminal.closePaneOrTab(nil)
+        } else {
+            key.performClose(nil)
         }
     }
 }
@@ -144,6 +227,7 @@ struct ConchApp: App {
 final class CommandAvailability {
     static let shared = CommandAvailability()
     var hasCommands = false
+    var terminalFocused = false
 }
 
 /// The Edit menu's items for the shell's commands, sent to the focused terminal. A view, so they
@@ -151,18 +235,11 @@ final class CommandAvailability {
 private struct CommandItems: View {
     var body: some View {
         Group {
-            Button("Jump to Previous Command") {
-                send(#selector(TerminalView.jumpToPreviousCommand(_:)))
-            }
-            .keyboardShortcut(.upArrow, modifiers: .command)
-            Button("Jump to Next Command") {
-                send(#selector(TerminalView.jumpToNextCommand(_:)))
-            }
-            .keyboardShortcut(.downArrow, modifiers: .command)
-            Button("Select Output") { send(#selector(TerminalView.selectCommandOutput(_:))) }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
-            Button("Copy Output") { send(#selector(TerminalView.copyCommandOutput(_:))) }
-            Button("Copy Command") { send(#selector(TerminalView.copyCommand(_:))) }
+            ActionButton("Jump to Previous Command", "previous-command")
+            ActionButton("Jump to Next Command", "next-command")
+            ActionButton("Select Output", "select-output")
+            ActionButton("Copy Output", "copy-output")
+            ActionButton("Copy Command", "copy-command")
         }
         .disabled(!CommandAvailability.shared.hasCommands)
     }

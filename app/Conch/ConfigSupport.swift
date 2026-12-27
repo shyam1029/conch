@@ -9,6 +9,8 @@ import Foundation
 final class AppConfig {
     /// The config's profiles, for the New Tab / Window with Profile menus.
     let profiles = ProfileList()
+    /// The key bindings, for the terminals and the menus.
+    let keys = KeyTables()
 
     static let shared = AppConfig()
 
@@ -43,6 +45,7 @@ final class AppConfig {
             launchReport = report
         }
         profiles.update()
+        keys.update()
     }
 
     /// Once the app is running: starts watching the file, then shows any launch problems (after
@@ -82,6 +85,7 @@ final class AppConfig {
             TerminalViews.shared.applyConfig()
             TerminalWindows.shared.applyConfig()
             profiles.update()
+            keys.update()
         }
         log("config reloaded (\(report.applied() ? "applied" : "kept previous"))")
         if report.messages().toString().isEmpty {
@@ -274,5 +278,46 @@ final class ProfileList {
         if names != self.names {
             self.names = names
         }
+    }
+}
+
+/// The key bindings in effect: the top level's (which the menus show) and each profile's.
+@MainActor
+@Observable
+final class KeyTables {
+    private(set) var global = KeyTable([])
+    @ObservationIgnored private var profiles: [String: KeyTable] = [:]
+
+    /// Reads them from the config in effect.
+    func update() {
+        global = Self.read("")
+        profiles = [:]
+        // Or an old key would still work.
+        refreshMenus()
+    }
+
+    /// The bindings of a terminal started with `profile` ("" for the top level).
+    func table(for profile: String) -> KeyTable {
+        if profile.isEmpty {
+            return global
+        }
+        if let table = profiles[profile] {
+            return table
+        }
+        let table = Self.read(profile)
+        profiles[profile] = table
+        return table
+    }
+
+    private static func read(_ profile: String) -> KeyTable {
+        KeyTable(
+            configKeyBindings(profile).map { entry in
+                let character = entry.character().toString()
+                let action = entry.action().toString()
+                return KeyBinding(
+                    modifiers: KeyModifiers(rawValue: entry.modifiers()),
+                    keyCode: character.isEmpty ? entry.keyCode() : nil, character: character,
+                    effect: action.isEmpty ? .text(entry.text().toString()) : .action(action))
+            })
     }
 }

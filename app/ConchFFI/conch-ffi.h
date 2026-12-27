@@ -17,6 +17,18 @@ void* __swift_bridge__$Vec_ConfigReport$get_mut(void* vec_ptr, uintptr_t index);
 uintptr_t __swift_bridge__$Vec_ConfigReport$len(void* vec_ptr);
 void* __swift_bridge__$Vec_ConfigReport$as_ptr(void* vec_ptr);
 
+typedef struct KeyEntry KeyEntry;
+void __swift_bridge__$KeyEntry$_free(void* self);
+
+void* __swift_bridge__$Vec_KeyEntry$new(void);
+void __swift_bridge__$Vec_KeyEntry$drop(void* vec_ptr);
+void __swift_bridge__$Vec_KeyEntry$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_KeyEntry$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_KeyEntry$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_KeyEntry$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_KeyEntry$len(void* vec_ptr);
+void* __swift_bridge__$Vec_KeyEntry$as_ptr(void* vec_ptr);
+
 typedef struct FinishedNotice FinishedNotice;
 void __swift_bridge__$FinishedNotice$_free(void* self);
 
@@ -99,6 +111,12 @@ void* __swift_bridge__$config_profile_program(struct RustStr profile);
 bool __swift_bridge__$config_restore_windows(void);
 double __swift_bridge__$config_notify_after(void);
 bool __swift_bridge__$config_program_notifications(void);
+uint8_t __swift_bridge__$KeyEntry$modifiers(void* self);
+uint16_t __swift_bridge__$KeyEntry$key_code(void* self);
+void* __swift_bridge__$KeyEntry$character(void* self);
+void* __swift_bridge__$KeyEntry$action(void* self);
+void* __swift_bridge__$KeyEntry$text(void* self);
+void* __swift_bridge__$config_key_bindings(struct RustStr profile);
 void* __swift_bridge__$FinishedNotice$command(void* self);
 struct __private__OptionI32 __swift_bridge__$FinishedNotice$exit_code(void* self);
 double __swift_bridge__$FinishedNotice$seconds(void* self);
@@ -141,6 +159,7 @@ uint16_t __swift_bridge__$TerminalSurface$rows(void* self);
 bool __swift_bridge__$TerminalSurface$is_rendering(void* self);
 void __swift_bridge__$TerminalSurface$key_event(void* self, uint8_t action, uint16_t keycode, uint64_t modifier_flags, void* text, uint32_t unshifted, bool composing);
 void __swift_bridge__$TerminalSurface$insert_text(void* self, void* text);
+void __swift_bridge__$TerminalSurface$send_text(void* self, void* text);
 uint8_t __swift_bridge__$TerminalSurface$paste(void* self, void* text, bool allow_unsafe);
 void __swift_bridge__$TerminalSurface$set_preedit(void* self, void* text);
 struct __swift_bridge__$CursorRect __swift_bridge__$TerminalSurface$cursor_rect(void* self);

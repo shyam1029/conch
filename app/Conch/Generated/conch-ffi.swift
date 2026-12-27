@@ -58,6 +58,11 @@ public func configNotifyAfter() -> Double {
 public func configProgramNotifications() -> Bool {
     __swift_bridge__$config_program_notifications()
 }
+public func configKeyBindings<GenericToRustStr: ToRustStr>(_ profile: GenericToRustStr) -> RustVec<KeyEntry> {
+    return profile.toRustStr({ profileAsRustStr in
+        RustVec(ptr: __swift_bridge__$config_key_bindings(profileAsRustStr))
+    })
+}
 public struct CursorRect {
     public var x: Double
     public var y: Double
@@ -229,6 +234,102 @@ extension ConfigReport: Vectorizable {
 
     public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
         __swift_bridge__$Vec_ConfigReport$len(vecPtr)
+    }
+}
+
+
+public class KeyEntry: KeyEntryRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$KeyEntry$_free(ptr)
+        }
+    }
+}
+public class KeyEntryRefMut: KeyEntryRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class KeyEntryRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension KeyEntryRef {
+    public func modifiers() -> UInt8 {
+        __swift_bridge__$KeyEntry$modifiers(ptr)
+    }
+
+    public func keyCode() -> UInt16 {
+        __swift_bridge__$KeyEntry$key_code(ptr)
+    }
+
+    public func character() -> RustString {
+        RustString(ptr: __swift_bridge__$KeyEntry$character(ptr))
+    }
+
+    public func action() -> RustString {
+        RustString(ptr: __swift_bridge__$KeyEntry$action(ptr))
+    }
+
+    public func text() -> RustString {
+        RustString(ptr: __swift_bridge__$KeyEntry$text(ptr))
+    }
+}
+extension KeyEntry: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_KeyEntry$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_KeyEntry$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: KeyEntry) {
+        __swift_bridge__$Vec_KeyEntry$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_KeyEntry$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (KeyEntry(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<KeyEntryRef> {
+        let pointer = __swift_bridge__$Vec_KeyEntry$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return KeyEntryRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<KeyEntryRefMut> {
+        let pointer = __swift_bridge__$Vec_KeyEntry$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return KeyEntryRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<KeyEntryRef> {
+        UnsafePointer<KeyEntryRef>(OpaquePointer(__swift_bridge__$Vec_KeyEntry$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_KeyEntry$len(vecPtr)
     }
 }
 
@@ -739,6 +840,10 @@ extension TerminalSurfaceRef {
 
     public func insertText<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
         __swift_bridge__$TerminalSurface$insert_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    }
+
+    public func sendText<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
+        __swift_bridge__$TerminalSurface$send_text(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
     }
 
     public func paste<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ allow_unsafe: Bool) -> UInt8 {
