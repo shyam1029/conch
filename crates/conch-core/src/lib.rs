@@ -23,6 +23,7 @@
 mod clipboard;
 mod commands;
 mod error;
+mod escape;
 mod finder;
 mod folder;
 mod notices;
@@ -38,7 +39,7 @@ pub use finder::{HighlightSink, SearchState};
 pub use scroll::ScrollAccumulator;
 pub use session::{
     BlockSink, Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session,
-    SessionResizer, TerminalSettings,
+    SessionResizer, TerminalSettings, ViewScroll,
 };
 pub use shell::{login_shell, login_shell_with, program_with};
 pub use shell_integration::inject;

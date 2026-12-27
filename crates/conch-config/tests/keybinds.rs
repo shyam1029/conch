@@ -241,7 +241,11 @@ fn mistakes_are_reported_where_they_are_and_ignored() {
     );
     assert!(loaded.diagnostics[0].message.contains("super+k"));
     assert!(loaded.diagnostics[1].message.contains("clear-everything"));
-    assert_eq!(bound(&loaded.config, "", "cmd+k"), None);
+    assert_eq!(
+        bound(&loaded.config, "", "cmd+k"),
+        action("clear-buffer"),
+        "the default stays"
+    );
     assert_eq!(
         bound(&loaded.config, "", "cmd+shift+i"),
         action("new-tab"),
@@ -377,4 +381,69 @@ fn a_symbol_typed_with_shift_is_pointed_out() {
     assert!(loaded.diagnostics[1].message.contains("cmd+shift+1"));
     // Kept: on some layouts (AZERTY's "!") the key types it without Shift.
     assert_eq!(bound(&loaded.config, "", "cmd+{"), action("find"));
+}
+
+#[test]
+fn the_window_pane_scroll_clear_and_find_actions_have_their_defaults() {
+    let config = parse("").config;
+    for (key, name) in [
+        ("cmd+k", "clear-buffer"),
+        ("cmd+return", "toggle-full-screen"),
+        ("cmd+[", "previous-pane"),
+        ("cmd+]", "next-pane"),
+        ("cmd+shift+w", "close-window"),
+        ("cmd+e", "use-selection-for-find"),
+        ("cmd+up", "previous-command"),
+        ("cmd+shift+up", "previous-command"),
+        ("cmd+down", "next-command"),
+        ("cmd+shift+down", "next-command"),
+        ("cmd+home", "scroll-to-top"),
+        ("cmd+end", "scroll-to-bottom"),
+        ("cmd+pageup", "scroll-page-up"),
+        ("cmd+pagedown", "scroll-page-down"),
+        ("shift+pageup", "scroll-page-up"),
+        ("shift+pagedown", "scroll-page-down"),
+        ("cmd+shift+return", "zoom-pane"),
+    ] {
+        assert_eq!(bound(&config, "", key), action(name), "{key}");
+    }
+    // Menus show an action's first key.
+    let first = |name| {
+        config
+            .key_bindings("")
+            .into_iter()
+            .find(|(_, bound)| Some(bound.clone()) == action(name))
+            .map(|(chord, _)| chord)
+    };
+    assert_eq!(first("previous-command"), Some(chord("cmd+up")));
+    assert_eq!(first("scroll-page-up"), Some(chord("cmd+pageup")));
+    assert_eq!(first("clear-scrollback"), None);
+    // The ones without a default key can still be bound.
+    let loaded = parse(
+        "[keybind]\n\"cmd+shift+k\" = \"clear-scrollback\"\n\
+         \"ctrl+alt+up\" = \"scroll-line-up\"\n\"ctrl+alt+down\" = \"scroll-line-down\"\n",
+    );
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+}
+
+#[test]
+fn terminal_app_scrolls_with_control_home_and_end() {
+    let terminal = parse("keybind-preset = \"terminal-app\"\n").config;
+    assert_eq!(bound(&terminal, "", "ctrl+home"), action("scroll-to-top"));
+    assert_eq!(bound(&terminal, "", "ctrl+end"), action("scroll-to-bottom"));
+    assert_eq!(bound(&parse("").config, "", "ctrl+home"), None);
+    // Menus keep showing ⌘Home.
+    let first = terminal
+        .key_bindings("")
+        .into_iter()
+        .find(|(_, bound)| Some(bound.clone()) == action("scroll-to-top"))
+        .map(|(chord, _)| chord);
+    assert_eq!(first, Some(chord("cmd+home")));
+    // A profile's preset takes the global one's place, and the person's own keys win.
+    let loaded = parse(
+        "keybind-preset = \"terminal-app\"\n[keybind]\n\"ctrl+end\" = \"none\"\n\
+         [profile.plain]\nkeybind-preset = \"none\"\n",
+    );
+    assert_eq!(bound(&loaded.config, "plain", "ctrl+home"), None);
+    assert_eq!(bound(&loaded.config, "", "ctrl+end"), None);
 }

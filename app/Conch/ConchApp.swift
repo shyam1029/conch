@@ -42,6 +42,7 @@ struct ConchApp: App {
                 // Conch's own Close: the focused pane in a split tab, otherwise the tab. (It
                 // replaces AppKit's, whose ⌥ alternate is Close All.)
                 ActionButton("Close", "close")
+                ActionButton("Close Window", "close-window")
             }
             // Conch's own, so they show the config's shortcuts. Sent along the responder chain,
             // so they work in the find field too.
@@ -56,6 +57,10 @@ struct ConchApp: App {
                 ActionButton("Find\u{2026}", "find")
                 ActionButton("Find Next", "find-next")
                 ActionButton("Find Previous", "find-previous")
+                ActionButton("Use Selection for Find", "use-selection-for-find")
+                Divider()
+                ActionButton("Clear Buffer", "clear-buffer")
+                ActionButton("Clear Scrollback", "clear-scrollback")
                 Divider()
                 CommandItems()
             }
@@ -67,6 +72,8 @@ struct ConchApp: App {
                 ActionButton("Select Pane on the Right", "select-pane-right")
                 ActionButton("Select Pane Above", "select-pane-up")
                 ActionButton("Select Pane Below", "select-pane-down")
+                ActionButton("Previous Pane", "previous-pane")
+                ActionButton("Next Pane", "next-pane")
                 Divider()
                 ActionButton("Zoom Pane", "zoom-pane")
             }
@@ -79,6 +86,13 @@ struct ConchApp: App {
                 ActionButton("Make Text Bigger", "font-bigger")
                 ActionButton("Make Text Smaller", "font-smaller")
                 ActionButton("Make Text Normal Size", "font-reset")
+                Divider()
+                ActionButton("Scroll to Top", "scroll-to-top")
+                ActionButton("Scroll to Bottom", "scroll-to-bottom")
+                ActionButton("Page Up", "scroll-page-up")
+                ActionButton("Page Down", "scroll-page-down")
+                ActionButton("Line Up", "scroll-line-up")
+                ActionButton("Line Down", "scroll-line-down")
                 Divider()
             }
             CommandGroup(replacing: .appSettings) {
@@ -170,6 +184,8 @@ enum AppActions {
         case "new-window": TerminalWindows.shared.newWindow()
         case "new-tab": TerminalWindows.shared.newTab()
         case "close": close()
+        case "close-window": closeWindow()
+        case "toggle-full-screen": keyTerminalWindow()?.window?.toggleFullScreen(nil)
         case "previous-tab":
             guard tabs.count > 1 else { return false }
             send(#selector(NSWindow.selectPreviousTab(_:)))
@@ -183,6 +199,8 @@ enum AppActions {
         case "select-pane-right": send(#selector(TerminalWindowController.selectPaneRight(_:)))
         case "select-pane-up": send(#selector(TerminalWindowController.selectPaneAbove(_:)))
         case "select-pane-down": send(#selector(TerminalWindowController.selectPaneBelow(_:)))
+        case "previous-pane": send(#selector(TerminalWindowController.selectPreviousPane(_:)))
+        case "next-pane": send(#selector(TerminalWindowController.selectNextPane(_:)))
         case "zoom-pane": send(#selector(TerminalWindowController.toggleZoomPane(_:)))
         case "copy": send(#selector(TerminalView.copy(_:)))
         case "paste": send(#selector(TerminalView.paste(_:)))
@@ -192,6 +210,13 @@ enum AppActions {
         case "find-next": keyTerminalWindow()?.findNext(nil)
         case "find-previous": keyTerminalWindow()?.findPrevious(nil)
         // Sent to the focused terminal (the first responder), so each has its own size.
+        case "use-selection-for-find": keyTerminalWindow()?.useSelectionForFind(nil)
+        // By key window too, so they work from the find field.
+        case "clear-buffer": keyTerminalWindow()?.focusedTerminal?.clearBuffer()
+        case "clear-scrollback": keyTerminalWindow()?.focusedTerminal?.clearScrollback()
+        case "scroll-line-up", "scroll-line-down", "scroll-page-up", "scroll-page-down",
+            "scroll-to-top", "scroll-to-bottom":
+            keyTerminalWindow()?.focusedTerminal?.scrollHistory(action)
         case "font-bigger": send(#selector(TerminalView.makeTextBigger(_:)))
         case "font-smaller": send(#selector(TerminalView.makeTextSmaller(_:)))
         case "font-reset": send(#selector(TerminalView.makeTextNormalSize(_:)))
@@ -211,13 +236,26 @@ enum AppActions {
     /// would reach the terminal window behind it. A sheet is key while it's up: Close is for the
     /// window under it.
     private static func close() {
-        guard let front = NSApp.keyWindow else { return }
-        let key = front.sheetParent ?? front
+        guard let key = windowToClose() else { return }
         if let terminal = key.windowController as? TerminalWindowController {
             terminal.closePaneOrTab(nil)
         } else {
             key.performClose(nil)
         }
+    }
+
+    private static func closeWindow() {
+        guard let key = windowToClose() else { return }
+        if let terminal = key.windowController as? TerminalWindowController {
+            terminal.closeWindow()
+        } else {
+            key.performClose(nil)
+        }
+    }
+
+    private static func windowToClose() -> NSWindow? {
+        guard let front = NSApp.keyWindow else { return nil }
+        return front.sheetParent ?? front
     }
 }
 

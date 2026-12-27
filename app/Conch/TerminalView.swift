@@ -462,6 +462,36 @@ final class TerminalView: NSView {
         )
     }
 
+    /// The selected text, or "" without a selection.
+    func selectedText() -> String {
+        surface?.selectionText()?.toString() ?? ""
+    }
+
+    // MARK: - Clearing and scrolling (menus and bound keys)
+
+    /// Edit > Clear Buffer: the history, and the screen too at the shell's prompt.
+    func clearBuffer() {
+        surface?.clearBuffer()
+    }
+
+    /// Edit > Clear Scrollback: the history only.
+    func clearScrollback() {
+        surface?.clearScrollback()
+    }
+
+    /// Does a `scroll-…` action.
+    func scrollHistory(_ action: String) {
+        switch action {
+        case "scroll-line-up": surface?.scrollLines(-1)
+        case "scroll-line-down": surface?.scrollLines(1)
+        case "scroll-page-up": surface?.scrollPages(-1)
+        case "scroll-page-down": surface?.scrollPages(1)
+        case "scroll-to-top": surface?.scrollToEnd(false)
+        case "scroll-to-bottom": surface?.scrollToEnd(true)
+        default: break
+        }
+    }
+
     /// The program in the foreground if it isn't the shell (such as `vim`): closing this terminal
     /// would interrupt it.
     /// The folder the terminal is in (the one its shell reported, else the shell's own), or ""
@@ -645,7 +675,8 @@ extension TerminalView {
         guard let surface else { return .passOn }
         let resolution = keyTable.resolve(
             KeyPress(event), kittyKeyboard: surface.kittyKeyboardFlags() != 0,
-            atPrompt: surface.atPrompt(), composing: hasMarkedText())
+            atPrompt: surface.atPrompt(), composing: hasMarkedText(),
+            alternateScreen: surface.alternateScreen())
         switch resolution {
         case .unbound:
             return .passOn

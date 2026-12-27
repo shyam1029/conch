@@ -152,6 +152,14 @@ indirect enum SplitTree<ID: Hashable>: Equatable {
         }
     }
 
+    /// The pane `step` places after `id` (before it, if negative) in `leaves` order, wrapping
+    /// around; `nil` if there's no other pane, or no pane `id`.
+    func pane(_ step: Int, from id: ID) -> ID? {
+        let panes = leaves
+        guard panes.count > 1, let index = panes.firstIndex(of: id) else { return nil }
+        return panes[((index + step) % panes.count + panes.count) % panes.count]
+    }
+
     /// The pane next to `id` in `direction` (as laid out in `rect`): among the panes beyond its
     /// edge that overlap it, the nearest; then the one overlapping most; then the top or left
     /// one. `nil` at the edge.

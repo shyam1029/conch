@@ -99,6 +99,14 @@ final class SplitContainerView: NSView {
         return panes[id]?.terminal
     }
 
+    /// The pane `step` places after `terminal`'s, first to last and wrapping around. None while
+    /// a pane is zoomed, as with moving by direction.
+    func pane(_ step: Int, from terminal: TerminalView) -> TerminalView? {
+        guard zoomed == nil, let id = tree?.pane(step, from: ObjectIdentifier(terminal))
+        else { return nil }
+        return panes[id]?.terminal
+    }
+
     /// Shows (or focuses) the find bar on `terminal`'s pane.
     func showFindBar(for terminal: TerminalView) {
         panes[ObjectIdentifier(terminal)]?.showFindBar()

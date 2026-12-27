@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use conch_core::{
     ClipboardRequest, Event, FinishedCommand, PasteOutcome, ScrollAccumulator, ScrollEvent,
-    Session, Which, format_duration,
+    Session, ViewScroll, Which, format_duration,
 };
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
@@ -745,6 +745,56 @@ impl TerminalSurface {
         if let Ok(running) = &self.running {
             let _ = running.session.select_all();
         }
+    }
+
+    /// Erases the history, and at the shell's prompt the screen too (see
+    /// [`conch_core::Session::clear_buffer`]).
+    pub fn clear_buffer(&self) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.clear_buffer();
+        }
+    }
+
+    /// Erases the history; the screen stays.
+    pub fn clear_scrollback(&self) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.clear_scrollback();
+        }
+    }
+
+    fn scroll_view(&self, scroll: ViewScroll) {
+        if let Ok(running) = &self.running {
+            // Fails only if the session has already stopped.
+            let _ = running.session.scroll_view(scroll);
+        }
+    }
+
+    /// Scrolls `by` rows through the history: negative up.
+    pub fn scroll_lines(&self, by: i32) {
+        self.scroll_view(ViewScroll::Lines(by));
+    }
+
+    /// Scrolls `by` pages through the history: negative up.
+    pub fn scroll_pages(&self, by: i32) {
+        self.scroll_view(ViewScroll::Pages(by));
+    }
+
+    /// Scrolls to the live screen (`bottom`) or the oldest history.
+    pub fn scroll_to_end(&self, bottom: bool) {
+        self.scroll_view(if bottom {
+            ViewScroll::Bottom
+        } else {
+            ViewScroll::Top
+        });
+    }
+
+    /// Whether the alternate screen (vim, less…) is showing, without waiting.
+    pub fn alternate_screen(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.alternate_screen())
     }
 
     /// Scrolls to the previous (`by` -1) or next (1) shell prompt.
