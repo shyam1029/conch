@@ -31,7 +31,11 @@ emulation library).
   goes to another asks first, as does any file but text, images, PDFs and media.
 - **Clipboard for programs:** tmux, vim and others can copy to your clipboard, also over SSH
   (OSC 52, kitty's protocol); a program that wants to *read* it has to ask you first.
-- **Find** in the scrollback (⌘F), **Select All**, a right-click menu, copy-on-select.
+- **Find** in the scrollback (⌘F), with regular expressions (`.*`) and every match marked on the
+  scrollbar; **Select All**, a right-click menu, copy-on-select.
+- **Your keyboard shortcuts:** every shortcut can be changed in the config file, and iTerm2's
+  Natural Text Editing keys (⌥← / ⌥→ by word, ⌘← / ⌘→ to the ends of the line) are on by default;
+  ⌘K clears the buffer (see [Keyboard](#keyboard)).
 - **Input done right:** input methods (Japanese, Chinese, Korean…) drawn in place, the kitty
   keyboard protocol, Option as Alt, bracketed paste with a confirmation before multi-line pastes
   into a shell, Secure Keyboard Entry.

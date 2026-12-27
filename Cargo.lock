@@ -155,7 +155,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "conch-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "tempfile",
  "toml_edit",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "conch-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "conch-pty",
  "conch-vt",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "conch-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "conch-config",
  "conch-core",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "conch-font"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "conch-headless"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "conch-core",
  "conch-font",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "conch-pty"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "rustix",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "conch-render"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bytemuck",
  "conch-font",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "conch-vt"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "conch-vt-sys",
  "criterion",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "conch-vt-sys"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "console"
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "swift-bridge-gen"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "swift-bridge-build",
 ]
