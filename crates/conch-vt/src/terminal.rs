@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
+use crate::clipboard::{
+    Clipboard, MAX_CLIPBOARD_WRITE_BYTES, on_clipboard_read, on_clipboard_write,
+};
 use crate::semantic::{self, Released};
 use crate::{CursorStyle, Error, Rgb, SemanticEvent, SemanticKind};
 
@@ -195,7 +198,7 @@ pub struct Terminal {
 // no threads, keeps no thread-local state, and runs callbacks on the calling thread. So a handle
 // may move between threads as long as only one thread uses it at a time. `Terminal` is not `Sync`
 // and mutates only through `&mut self`, which guarantees exactly that. The callback state is plain
-// data (`Vec<u8>`, `bool`, the command events, all `Send`), written only during those same exclusive calls. The
+// data (`Vec<u8>`, `bool`, the command events, the clipboard reader, all `Send`), written only during those same exclusive calls. The
 // selection gesture and search handles it owns move with it and are used only through it, under
 // the same exclusive access.
 unsafe impl Send for Terminal {}
@@ -205,7 +208,7 @@ type Observer<'a> = dyn FnMut(&Terminal, SemanticEvent) + 'a;
 
 /// What libghostty-vt's callbacks record while a [`Terminal`] call runs.
 #[derive(Debug, Default)]
-struct Callbacks {
+pub(crate) struct Callbacks {
     /// Query replies to write back to the program ([`on_write_pty`]).
     replies: Vec<u8>,
     /// The program has asked the terminal not to draw (synchronized output, [`on_render_hold`]).
@@ -214,6 +217,8 @@ struct Callbacks {
     events: Vec<SemanticEvent>,
     /// Programs' notifications not yet taken ([`on_desktop_notification`]).
     notifications: Vec<DesktopNotification>,
+    /// Programs' clipboard access ([`on_clipboard_write`], [`on_clipboard_read`]).
+    pub(crate) clipboard: Clipboard,
 }
 
 /// Compile-time checks that the callbacks have exactly the signatures libghostty-vt expects.
@@ -222,6 +227,8 @@ const _: sys::GhosttyTerminalRenderHoldFn = Some(on_render_hold);
 const _: sys::GhosttyTerminalResetFn = Some(on_reset);
 const _: sys::GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
 const _: sys::GhosttyTerminalDesktopNotificationFn = Some(on_desktop_notification);
+const _: sys::GhosttyTerminalClipboardWriteFn = Some(on_clipboard_write);
+const _: sys::GhosttyTerminalClipboardReadFn = Some(on_clipboard_read);
 
 impl Terminal {
     /// Creates a terminal of `cols` × `rows` cells with libghostty-vt's default settings.
@@ -360,6 +367,14 @@ impl Terminal {
         }
     }
 
+    /// The callback state, for this crate's other modules.
+    pub(crate) fn callbacks_mut(&mut self) -> &mut Callbacks {
+        // SAFETY: `self.callbacks` is live (allocated in `new`, freed only in `drop`). `&mut self`
+        // means no libghostty-vt call (and so no callback) is running, and the borrow is tied to
+        // `self`, so this is the only access while it lasts.
+        unsafe { &mut *self.callbacks.as_ptr() }
+    }
+
     /// The command events not yet taken.
     pub(crate) fn pending_events(&mut self) -> &mut Vec<SemanticEvent> {
         // SAFETY: `self.callbacks` is live (allocated in `new`, freed only in `drop`). `&mut self`
@@ -405,9 +420,26 @@ impl Terminal {
         // USERDATA stores the `Callbacks` pointer, valid until `drop`, which frees the terminal
         // *before* the callback state. WRITE_PTY and RENDER_HOLD store functions whose signatures
         // match `GhosttyTerminalWritePtyFn` / `GhosttyTerminalRenderHoldFn` (checked at compile
-        // time above); SEMANTIC_PROMPT, RESET and DESKTOP_NOTIFICATION likewise. `self.raw` is a live handle and
-        // `&mut self` makes this the only call on it.
+        // time above); SEMANTIC_PROMPT, RESET, DESKTOP_NOTIFICATION, CLIPBOARD_WRITE and
+        // CLIPBOARD_READ likewise. CLIPBOARD_WRITE_MAX_BYTES takes a `size_t *`, copied during the
+        // call. `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe {
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                on_clipboard_write as *const c_void,
+            ))?;
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+                on_clipboard_read as *const c_void,
+            ))?;
+            let max = MAX_CLIPBOARD_WRITE_BYTES;
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                (&raw const max).cast(),
+            ))?;
             Error::check(sys::ghostty_terminal_set(
                 self.raw.as_ptr(),
                 sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
@@ -915,7 +947,7 @@ impl Drop for Terminal {
 /// # Safety
 ///
 /// `text.ptr` must be readable for `text.len` bytes, or `text.len` zero.
-unsafe fn notification_text(text: sys::GhosttyString, max: usize) -> String {
+pub(crate) unsafe fn program_text(text: sys::GhosttyString, max: usize) -> String {
     if text.ptr.is_null() || text.len == 0 {
         return String::new();
     }
@@ -956,8 +988,8 @@ unsafe extern "C" fn on_desktop_notification(
     let (title, body) = unsafe {
         let notification = &*notification;
         (
-            notification_text(notification.title, MAX_NOTIFICATION_TITLE_BYTES),
-            notification_text(notification.body, MAX_NOTIFICATION_BODY_BYTES),
+            program_text(notification.title, MAX_NOTIFICATION_TITLE_BYTES),
+            program_text(notification.body, MAX_NOTIFICATION_BODY_BYTES),
         )
     };
     callbacks

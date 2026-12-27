@@ -1,5 +1,30 @@
 import AppKit
 
+/// A clipboard prompt's sheet mustn't hold up closing: AppKit ignores Close (⌘W, the close
+/// button) while a sheet is attached. The first ⌘W only refuses the prompt; the close button,
+/// which can't mean just that, refuses it and closes.
+private final class TerminalWindow: NSWindow {
+    override func performClose(_ sender: Any?) {
+        if (windowController as? TerminalWindowController)?.denyClipboardPrompts() == true {
+            return
+        }
+        super.performClose(sender)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        // The close button is disabled under a sheet, so its click is caught here.
+        if event.type == .leftMouseDown, attachedSheet != nil,
+            let button = standardWindowButton(.closeButton),
+            button.convert(button.bounds, to: nil).contains(event.locationInWindow),
+            (windowController as? TerminalWindowController)?.denyClipboardPrompts() == true
+        {
+            performClose(nil)
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 /// A terminal window (or tab): an AppKit window whose content is its terminals, split into panes
 /// (`SplitContainerView`), tracking which one has focus. Terminal windows are AppKit rather than
 /// SwiftUI scenes so tabs, splits and restoring windows can be controlled directly; the SwiftUI
@@ -18,7 +43,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var onClose: ((TerminalWindowController) -> Void)?
 
     init(contentSize: NSSize, styleMask: NSWindow.StyleMask) {
-        let window = NSWindow(
+        let window = TerminalWindow(
             contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: styleMask,
             backing: .buffered,
@@ -216,8 +241,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    /// Refuses any clipboard prompt that's up in this window. Whether there was one.
+    @discardableResult
+    func denyClipboardPrompts() -> Bool {
+        terminals.map { $0.denyClipboardPrompt() }.contains(true)
+    }
+
     /// Closes the focused pane, asking first if a program is running in it.
     @objc func closePane(_ sender: Any?) {
+        // The sheet may be another pane's: refusing it is all this does.
+        if denyClipboardPrompts() { return }
         guard let view = focusedTerminal, let window, window.attachedSheet == nil else { return }
         guard let program = view.runningProgram() else {
             remove(view)

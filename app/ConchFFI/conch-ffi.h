@@ -41,6 +41,30 @@ void* __swift_bridge__$Vec_ProgramNotification$get_mut(void* vec_ptr, uintptr_t 
 uintptr_t __swift_bridge__$Vec_ProgramNotification$len(void* vec_ptr);
 void* __swift_bridge__$Vec_ProgramNotification$as_ptr(void* vec_ptr);
 
+typedef struct ClipboardPrompt ClipboardPrompt;
+void __swift_bridge__$ClipboardPrompt$_free(void* self);
+
+void* __swift_bridge__$Vec_ClipboardPrompt$new(void);
+void __swift_bridge__$Vec_ClipboardPrompt$drop(void* vec_ptr);
+void __swift_bridge__$Vec_ClipboardPrompt$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_ClipboardPrompt$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_ClipboardPrompt$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_ClipboardPrompt$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_ClipboardPrompt$len(void* vec_ptr);
+void* __swift_bridge__$Vec_ClipboardPrompt$as_ptr(void* vec_ptr);
+
+typedef struct LinkTarget LinkTarget;
+void __swift_bridge__$LinkTarget$_free(void* self);
+
+void* __swift_bridge__$Vec_LinkTarget$new(void);
+void __swift_bridge__$Vec_LinkTarget$drop(void* vec_ptr);
+void __swift_bridge__$Vec_LinkTarget$push(void* vec_ptr, void* item_ptr);
+void* __swift_bridge__$Vec_LinkTarget$pop(void* vec_ptr);
+void* __swift_bridge__$Vec_LinkTarget$get(void* vec_ptr, uintptr_t index);
+void* __swift_bridge__$Vec_LinkTarget$get_mut(void* vec_ptr, uintptr_t index);
+uintptr_t __swift_bridge__$Vec_LinkTarget$len(void* vec_ptr);
+void* __swift_bridge__$Vec_LinkTarget$as_ptr(void* vec_ptr);
+
 typedef struct TerminalSurface TerminalSurface;
 void __swift_bridge__$TerminalSurface$_free(void* self);
 
@@ -81,6 +105,12 @@ double __swift_bridge__$FinishedNotice$seconds(void* self);
 void* __swift_bridge__$FinishedNotice$duration_text(void* self);
 void* __swift_bridge__$ProgramNotification$title(void* self);
 void* __swift_bridge__$ProgramNotification$body(void* self);
+uint64_t __swift_bridge__$ClipboardPrompt$id(void* self);
+void* __swift_bridge__$ClipboardPrompt$program(void* self);
+bool __swift_bridge__$ClipboardPrompt$can_remember(void* self);
+bool __swift_bridge__$ClipboardPrompt$ask(void* self);
+void* __swift_bridge__$LinkTarget$url(void* self);
+void* __swift_bridge__$LinkTarget$shown(void* self);
 void* __swift_bridge__$TerminalSurface$new(uintptr_t layer_ptr, uint32_t width_px, uint32_t height_px, double scale, void* profile, void* folder);
 void* __swift_bridge__$TerminalSurface$start_notice(void* self);
 void* __swift_bridge__$TerminalSurface$working_directory(void* self);
@@ -126,6 +156,13 @@ void __swift_bridge__$TerminalSurface$select_output(void* self);
 void* __swift_bridge__$TerminalSurface$command_text(void* self, uint64_t command);
 void* __swift_bridge__$TerminalSurface$output_text(void* self, uint64_t command);
 void __swift_bridge__$TerminalSurface$autoscroll(void* self, double x_px, double y_px, uint64_t modifier_flags);
+void* __swift_bridge__$TerminalSurface$take_clipboard_write(void* self);
+void* __swift_bridge__$TerminalSurface$clipboard_request(void* self);
+void __swift_bridge__$TerminalSurface$allow_clipboard_read(void* self, uint64_t id, void* text, bool remember);
+void __swift_bridge__$TerminalSurface$deny_clipboard_read(void* self, uint64_t id);
+void* __swift_bridge__$TerminalSurface$link_at(void* self, double x_px, double y_px);
+void* __swift_bridge__$TerminalSurface$hover_link(void* self, double x_px, double y_px);
+void __swift_bridge__$TerminalSurface$clear_link(void* self);
 bool __swift_bridge__$TerminalSurface$mouse_tracking(void* self);
 uint8_t __swift_bridge__$TerminalSurface$kitty_keyboard_flags(void* self);
 

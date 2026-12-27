@@ -18,7 +18,7 @@ use conch_font::{CellMetrics, GlyphCache, GlyphSource, grid_size};
 use conch_vt::{GridSize, RenderState, UpdatingRenderState};
 
 use crate::blink::BlinkTimer;
-use crate::frame::{Frame, FrameBuilder, FrameOptions};
+use crate::frame::{CellRange, Frame, FrameBuilder, FrameOptions};
 use crate::gpu::{GpuError, MAX_IMAGE_SIDE};
 use crate::grid::CellGrid;
 
@@ -128,6 +128,8 @@ pub enum RenderMsg {
     Theme(crate::ThemeOverrides),
     /// The search matches on screen to highlight (empty: none).
     Highlights(Vec<conch_vt::SearchMatch>),
+    /// The link under the pointer to underline ([`FrameBuilder::set_link`]).
+    Link(Option<CellRange>),
     /// Ligatures on or off (`font-ligatures`).
     Ligatures(bool),
     /// The command blocks on screen (empty: none), sent ahead of the frame they belong to.
@@ -321,6 +323,8 @@ struct Loop<P, S> {
     theme: crate::ThemeOverrides,
     /// The search matches to highlight, kept for a builder made later.
     highlights: Vec<conch_vt::SearchMatch>,
+    /// The link to underline, kept for a builder made later.
+    link: Option<CellRange>,
     /// Ligatures on (`font-ligatures`), kept for a builder made later.
     ligatures: bool,
     /// The command blocks of the text on screen, kept for a builder made later.
@@ -356,6 +360,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
             preedit: None,
             theme: crate::ThemeOverrides::default(),
             highlights: Vec::new(),
+            link: None,
             ligatures: true,
             blocks: Vec::new(),
             next_blocks: None,
@@ -473,6 +478,16 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 }
                 self.dirty = true;
             }
+            // Sent again with every poll: draws only when it moved.
+            RenderMsg::Link(link) => {
+                if link != self.link {
+                    if let Some(builder) = &mut self.builder {
+                        builder.set_link(link);
+                    }
+                    self.link = link;
+                    self.dirty = true;
+                }
+            }
             RenderMsg::Ligatures(on) => {
                 if let Some(builder) = &mut self.builder {
                     builder.set_ligatures(on);
@@ -510,6 +525,7 @@ impl<P: Surface, S: GlyphSource> Loop<P, S> {
                 builder.set_theme(self.theme);
                 builder.set_search_matches(self.highlights.clone());
                 builder.set_ligatures(self.ligatures);
+                builder.set_link(self.link);
                 builder.set_command_blocks(self.blocks.clone());
                 self.builder = Some(builder);
             }

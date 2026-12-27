@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use conch_config::{
-    Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt, Severity, ShellIntegration, Theme,
-    config_path, load, load_or_create,
+    ClipboardRead, ClipboardWrite, Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt,
+    Severity, ShellIntegration, Theme, config_path, load, load_or_create,
 };
 
 fn parse(text: &str) -> Loaded {
@@ -578,4 +578,22 @@ fn command_blocks_and_notifications_have_their_options() {
     let loaded = parse("notify-after = -1\n");
     assert!(loaded.has_errors());
     assert!((loaded.config.notify_after - 10.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn programs_clipboard_access_has_its_options() {
+    let defaults = Config::default();
+    assert_eq!(defaults.clipboard_write, ClipboardWrite::Allow);
+    assert_eq!(defaults.clipboard_read, ClipboardRead::Ask);
+    let loaded = parse("clipboard-write = \"deny\"\nclipboard-read = \"allow\"\n");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config.clipboard_write, ClipboardWrite::Deny);
+    assert_eq!(loaded.config.clipboard_read, ClipboardRead::Allow);
+    let loaded = parse("clipboard-read = \"deny\"\n");
+    assert_eq!(loaded.config.clipboard_read, ClipboardRead::Deny);
+    // A mistake keeps the careful default.
+    let loaded = parse("clipboard-write = \"ask\"\nclipboard-read = true\n");
+    assert_eq!(loaded.diagnostics.len(), 2, "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config.clipboard_write, ClipboardWrite::Allow);
+    assert_eq!(loaded.config.clipboard_read, ClipboardRead::Ask);
 }

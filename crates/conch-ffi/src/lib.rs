@@ -112,6 +112,23 @@ mod ffi {
     }
 
     extern "Rust" {
+        type ClipboardPrompt;
+
+        fn id(&self) -> u64;
+        fn program(&self) -> String;
+        #[swift_bridge(swift_name = "canRemember")]
+        fn can_remember(&self) -> bool;
+        fn ask(&self) -> bool;
+    }
+
+    extern "Rust" {
+        type LinkTarget;
+
+        fn url(&self) -> String;
+        fn shown(&self) -> Option<String>;
+    }
+
+    extern "Rust" {
         type TerminalSurface;
 
         #[swift_bridge(init)]
@@ -230,6 +247,20 @@ mod ffi {
         #[swift_bridge(swift_name = "outputText")]
         fn output_text(&self, command: u64) -> Option<String>;
         fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64);
+        #[swift_bridge(swift_name = "takeClipboardWrite")]
+        fn take_clipboard_write(&self) -> Option<String>;
+        #[swift_bridge(swift_name = "clipboardRequest")]
+        fn clipboard_request(&self) -> Option<ClipboardPrompt>;
+        #[swift_bridge(swift_name = "allowClipboardRead")]
+        fn allow_clipboard_read(&self, id: u64, text: String, remember: bool);
+        #[swift_bridge(swift_name = "denyClipboardRead")]
+        fn deny_clipboard_read(&self, id: u64);
+        #[swift_bridge(swift_name = "linkAt")]
+        fn link_at(&self, x_px: f64, y_px: f64) -> Option<LinkTarget>;
+        #[swift_bridge(swift_name = "hoverLink")]
+        fn hover_link(&self, x_px: f64, y_px: f64) -> Option<String>;
+        #[swift_bridge(swift_name = "clearLink")]
+        fn clear_link(&self);
         #[swift_bridge(swift_name = "mouseTracking")]
         fn mouse_tracking(&self) -> bool;
         #[swift_bridge(swift_name = "kittyKeyboardFlags")]
@@ -242,7 +273,9 @@ mod surface;
 
 pub use config::ConfigReport;
 pub use ffi::{CursorRect, WindowSize};
-pub use surface::{FinishedNotice, ProgramNotification, TerminalSurface};
+pub use surface::{
+    ClipboardPrompt, FinishedNotice, LinkTarget, ProgramNotification, TerminalSurface,
+};
 
 impl TerminalSurface {
     /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale, profile,

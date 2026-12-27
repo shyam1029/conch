@@ -4,6 +4,7 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use conch_core::ClipboardAccess;
 use conch_ffi::config::{self, ConfigReport};
 
 /// The config in effect is process-wide: tests take turns (nextest runs each in its own process,
@@ -589,4 +590,30 @@ fn a_relative_program_path_isnt_used() {
     let report = config::load_at_launch_from(&path);
     assert!(report.messages().contains("./run"), "{}", report.messages());
     assert_eq!(config::profile_program("r"), "");
+}
+
+#[test]
+fn the_clipboard_settings_reach_the_terminal_and_follow_a_reload() {
+    let _turn = turn();
+    let folder = tempfile::tempdir().expect("temp dir");
+    let path = folder.path().join("config.toml");
+    write(&path, "");
+    config::load_at_launch_from(&path);
+    let settings = config::terminal_settings("");
+    assert!(settings.clipboard_write);
+    assert_eq!(settings.clipboard_read, ClipboardAccess::Ask);
+    write(
+        &path,
+        "clipboard-write = \"deny\"\nclipboard-read = \"allow\"\n",
+    );
+    assert!(config::reload_from(&path).applied());
+    let settings = config::terminal_settings("");
+    assert!(!settings.clipboard_write);
+    assert_eq!(settings.clipboard_read, ClipboardAccess::Allow);
+    write(&path, "clipboard-read = \"deny\"\n");
+    config::reload_from(&path);
+    assert_eq!(
+        config::terminal_settings("").clipboard_read,
+        ClipboardAccess::Deny
+    );
 }

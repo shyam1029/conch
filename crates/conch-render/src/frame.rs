@@ -115,6 +115,8 @@ pub struct FrameBuilder {
     theme: ThemeOverrides,
     /// Search matches on screen (from the find bar).
     search: Vec<conch_vt::SearchMatch>,
+    /// The link under the pointer, underlined.
+    link: Option<CellRange>,
     /// The command blocks on screen (from the shell's marks).
     blocks: Vec<CommandBlock>,
     /// Shape runs of cells so ligatures show (`font-ligatures`).
@@ -126,6 +128,9 @@ pub struct FrameBuilder {
     /// The current row's shaped glyph per cell, reused from row to row.
     row_glyphs: Vec<Option<u16>>,
 }
+
+/// The first and last cell (column, row) of a run of text that may wrap over rows.
+pub type CellRange = ((u16, u16), (u16, u16));
 
 /// Most shaped runs remembered before the cache starts over.
 const MAX_SHAPED_RUNS: usize = 8192;
@@ -220,6 +225,7 @@ impl FrameBuilder {
             preedit: String::new(),
             theme: ThemeOverrides::default(),
             search: Vec::new(),
+            link: None,
             blocks: Vec::new(),
             ligatures: true,
             shaped_runs: Default::default(),
@@ -242,6 +248,12 @@ impl FrameBuilder {
     /// Sets the search matches to highlight (empty: none).
     pub fn set_search_matches(&mut self, matches: Vec<conch_vt::SearchMatch>) {
         self.search = matches;
+    }
+
+    /// Underlines the link under the pointer: its first and last cell (column, row), the cells
+    /// between wrapping over rows. `None`: none.
+    pub fn set_link(&mut self, link: Option<CellRange>) {
+        self.link = link;
     }
 
     /// Sets the command blocks on screen (empty: none).
@@ -422,6 +434,13 @@ impl FrameBuilder {
                 let wide = cell.width == CellWidth::Wide;
                 let span_width = if wide { 2.0 * cw } else { cw };
                 self.push_decorations(origin, span_width, cell, color);
+                // In reading order: rows first, so a wrapped link is one range.
+                let linked = self
+                    .link
+                    .is_some_and(|((x0, y0), (x1, y1))| ((y0, x0)..=(y1, x1)).contains(&(y, x)));
+                if linked && cell.style.underline() == Underline::None {
+                    self.push_underline(origin, span_width, color);
+                }
                 if cell.text.is_empty() || cell.style.invisible() {
                     continue;
                 }
@@ -652,19 +671,24 @@ impl FrameBuilder {
         }
     }
 
+    /// A single underline along a cell.
+    fn push_underline(&mut self, origin: [f32; 2], width: f32, color: [f32; 4]) {
+        let m = self.cell;
+        self.frame.rects.push(decoration(
+            m,
+            origin,
+            width,
+            color,
+            m.underline_position,
+            m.underline_thickness,
+        ));
+    }
+
     /// Underline(s) and strikethrough for a cell `width` pixels wide at `origin`, kept inside the
     /// cell.
     fn push_decorations(&mut self, origin: [f32; 2], width: f32, cell: &GridCell, color: [f32; 4]) {
         let m = self.cell;
-        let line = |top: u32, thickness: u32| {
-            let thickness = thickness.clamp(1, m.height.max(1));
-            let top = top.min(m.height.saturating_sub(thickness));
-            RectInstance {
-                origin: [origin[0], origin[1] + top as f32],
-                size: [width, thickness as f32],
-                color,
-            }
-        };
+        let line = |top, thickness| decoration(m, origin, width, color, top, thickness);
         match cell.style.underline() {
             Underline::None => {}
             Underline::Double => {
@@ -678,16 +702,31 @@ impl FrameBuilder {
                 self.frame.rects.push(line(lower, thickness));
             }
             // Curly, dotted and dashed are drawn as single lines for now.
-            _ => self
-                .frame
-                .rects
-                .push(line(m.underline_position, m.underline_thickness)),
+            _ => self.push_underline(origin, width, color),
         }
         if cell.style.strikethrough() {
             self.frame
                 .rects
                 .push(line(m.strikethrough_position, m.strikethrough_thickness));
         }
+    }
+}
+
+/// A line across a cell `width` wide at `origin`, `top` pixels down, kept inside the cell.
+fn decoration(
+    m: CellMetrics,
+    origin: [f32; 2],
+    width: f32,
+    color: [f32; 4],
+    top: u32,
+    thickness: u32,
+) -> RectInstance {
+    let thickness = thickness.clamp(1, m.height.max(1));
+    let top = top.min(m.height.saturating_sub(thickness));
+    RectInstance {
+        origin: [origin[0], origin[1] + top as f32],
+        size: [width, thickness as f32],
+        color,
     }
 }
 
@@ -1576,6 +1615,36 @@ mod tests {
                 rect(0.0, 16.0, 16.0, 16.0, bg)
             ]
         );
+    }
+
+    #[test]
+    fn a_hovered_link_is_underlined_in_the_text_colour() {
+        let grid = grid(4, 3, b"\x1b[?25l\x1b[31mabcdefg\x1b[0m \x1b[4mh");
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let mut builder = FrameBuilder::new(CELL);
+        let options = FrameOptions::default();
+        let plain = builder.build(&grid, &mut glyphs, &options).rects.clone();
+        // From the third cell of the first row to the third of the second (wrapped).
+        builder.set_link(Some(((2, 0), (2, 1))));
+        let linked = builder.build(&grid, &mut glyphs, &options).rects.clone();
+        let added: Vec<_> = linked.into_iter().filter(|r| !plain.contains(r)).collect();
+        let red = grid.cell(0, 0).fg.map(|fg| rgba(fg, 1.0)).expect("red");
+        let under = |x, y| rect(x, y, 8.0, 1.0, red);
+        assert_eq!(
+            added,
+            [
+                under(16.0, 13.0),
+                under(24.0, 13.0),
+                under(0.0, 29.0),
+                under(8.0, 29.0),
+                under(16.0, 29.0)
+            ]
+        );
+        // Cells already underlined get no second line, and clearing it removes them.
+        builder.set_link(Some(((0, 2), (0, 2))));
+        assert_eq!(builder.build(&grid, &mut glyphs, &options).rects, plain);
+        builder.set_link(None);
+        assert_eq!(builder.build(&grid, &mut glyphs, &options).rects, plain);
     }
 
     #[test]

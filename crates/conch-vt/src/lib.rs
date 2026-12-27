@@ -8,8 +8,10 @@
 //! and reading basic state. Rendering, input encoding, search and selection come later.
 
 mod block;
+mod clipboard;
 mod error;
 mod key;
+mod link;
 mod mouse;
 mod paste;
 mod render;
@@ -21,8 +23,10 @@ mod terminal;
 pub mod unicode;
 
 pub use block::{BlockStatus, CommandBlock};
+pub use clipboard::{ClipboardAnswer, ClipboardRead, ClipboardReader, MAX_CLIPBOARD_WRITE_BYTES};
 pub use error::Error;
 pub use key::{Key, KeyAction, KeyEncoder, KeyEvent, Mods, OptionAsAlt, is_text_char};
+pub use link::Link;
 pub use mouse::{MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry};
 pub use paste::{encode_focus, encode_paste, paste_is_safe};
 pub use render::{

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use conch_core::{
-    Event, FinishedCommand, PasteOutcome, ScrollAccumulator, ScrollEvent, Session, Which,
-    format_duration,
+    ClipboardRequest, Event, FinishedCommand, PasteOutcome, ScrollAccumulator, ScrollEvent,
+    Session, Which, format_duration,
 };
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
@@ -18,8 +18,8 @@ use conch_render::{
     RenderThread, Surface, grid_for, padding_px, render_channel, sane_scale,
 };
 use conch_vt::{
-    DesktopNotification, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton, MouseEvent,
-    MouseGeometry, is_text_char,
+    ClipboardAnswer, DesktopNotification, Key, KeyAction, KeyEvent, Mods, MouseAction, MouseButton,
+    MouseEvent, MouseGeometry, is_text_char,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -156,6 +156,48 @@ impl ProgramNotification {
     /// Its message.
     pub fn body(&self) -> String {
         self.0.body.clone()
+    }
+}
+
+/// A program's read of the clipboard, waiting for the app's answer.
+#[derive(Debug)]
+pub struct ClipboardPrompt(ClipboardRequest);
+
+impl ClipboardPrompt {
+    /// Names the request in the answer.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// What the program calls itself, or "".
+    pub fn program(&self) -> String {
+        self.0.program.clone()
+    }
+
+    /// Whether the person may choose not to be asked again for this program.
+    pub fn can_remember(&self) -> bool {
+        self.0.can_remember
+    }
+
+    /// Whether to ask the person; otherwise answer with the clipboard straight away.
+    pub fn ask(&self) -> bool {
+        self.0.ask
+    }
+}
+
+/// A link on screen: where it points and, for a hyperlink, the text it shows.
+#[derive(Debug)]
+pub struct LinkTarget(conch_vt::Link);
+
+impl LinkTarget {
+    /// Where it points.
+    pub fn url(&self) -> String {
+        self.0.url.clone()
+    }
+
+    /// A hyperlink's visible text; `None` for a URL written as text.
+    pub fn shown(&self) -> Option<String> {
+        self.0.shown.clone()
     }
 }
 
@@ -407,6 +449,60 @@ impl TerminalSurface {
         running.notifications.pop_front().map(ProgramNotification)
     }
 
+    /// The text programs last put on the clipboard since this was last called.
+    pub fn take_clipboard_write(&self) -> Option<String> {
+        self.running.as_ref().ok()?.session.take_clipboard_write()
+    }
+
+    /// The program's clipboard read waiting for an answer, if any.
+    pub fn clipboard_request(&self) -> Option<ClipboardPrompt> {
+        let running = self.running.as_ref().ok()?;
+        running.session.clipboard_request().map(ClipboardPrompt)
+    }
+
+    /// Gives request `id` the clipboard's `text` ("" if it holds none); `remember` stops the
+    /// asking for that program.
+    pub fn allow_clipboard_read(&self, id: u64, text: String, remember: bool) {
+        if let Ok(running) = &self.running {
+            let answer = ClipboardAnswer::Allow { text, remember };
+            running.session.answer_clipboard(id, answer);
+        }
+    }
+
+    /// Refuses request `id`.
+    pub fn deny_clipboard_read(&self, id: u64) {
+        if let Ok(running) = &self.running {
+            running.session.answer_clipboard(id, ClipboardAnswer::Deny);
+        }
+    }
+
+    /// The link at (`x_px`, `y_px`) pixels from the view's top-left.
+    pub fn link_at(&self, x_px: f64, y_px: f64) -> Option<LinkTarget> {
+        self.find_link(x_px, y_px).map(LinkTarget)
+    }
+
+    /// Like [`link_at`](Self::link_at), and underlines the link (removing any other underline)
+    /// until the next call or [`clear_link`](Self::clear_link).
+    pub fn hover_link(&self, x_px: f64, y_px: f64) -> Option<String> {
+        let link = self.find_link(x_px, y_px);
+        self.send(RenderMsg::Link(
+            link.as_ref().map(|link| (link.start, link.end)),
+        ));
+        link.map(|link| link.url)
+    }
+
+    /// Removes the link underline.
+    pub fn clear_link(&self) {
+        self.send(RenderMsg::Link(None));
+    }
+
+    fn find_link(&self, x_px: f64, y_px: f64) -> Option<conch_vt::Link> {
+        let running = self.running.as_ref().ok()?;
+        let geometry = self.stats.geometry();
+        let (x, y) = (pixel(x_px, geometry.width), pixel(y_px, geometry.height));
+        running.session.link_at(x, y, geometry).ok().flatten()
+    }
+
     /// A key press, repeat or release from the view, with `AppKit`'s raw values: `action` 0 press,
     /// 1 repeat, 2 release; `keycode` is `NSEvent.keyCode`; `modifier_flags` is
     /// `NSEvent.modifierFlags.rawValue`; `text` is the text the key produced (`characters`, or
@@ -454,7 +550,8 @@ impl TerminalSurface {
     /// Returns 0 if pasted, 1 if it needs confirmation first (line breaks into a program
     /// without bracketed paste: ask, then call again with `allow_unsafe`), 2 if there was
     /// nothing to paste or the terminal isn't running, 3 if it couldn't be written (the program
-    /// isn't reading its input). Waits briefly for the session's answer.
+    /// isn't reading its input), 4 if a program's clipboard read is waiting for an answer. Waits
+    /// briefly for the session's answer.
     pub fn paste(&self, text: String, allow_unsafe: bool) -> u8 {
         let Ok(running) = &self.running else { return 2 };
         match running.session.paste(text, allow_unsafe) {
@@ -462,6 +559,7 @@ impl TerminalSurface {
             Ok(PasteOutcome::NeedsConfirmation) => 1,
             Ok(PasteOutcome::Empty) | Err(_) => 2,
             Ok(PasteOutcome::Failed) => 3,
+            Ok(PasteOutcome::Busy) => 4,
         }
     }
 

@@ -7,7 +7,7 @@ use std::sync::{Mutex, PoisonError};
 
 use conch_config::theme::{Color, ThemeColors, find_theme};
 use conch_config::{Config, Loaded, ShellIntegration, Theme, load, load_or_create};
-use conch_core::TerminalSettings;
+use conch_core::{ClipboardAccess, TerminalSettings};
 
 /// The config in effect; `None` until the first load (the defaults apply then).
 static CURRENT: Mutex<Option<Config>> = Mutex::new(None);
@@ -551,6 +551,12 @@ pub fn terminal_settings(profile: &str) -> TerminalSettings {
             conch_config::CursorStyle::Underline => conch_vt::CursorStyle::Underline,
         },
         cursor_blink: config.cursor_blink,
+        clipboard_write: config.clipboard_write == conch_config::ClipboardWrite::Allow,
+        clipboard_read: match config.clipboard_read {
+            conch_config::ClipboardRead::Ask => ClipboardAccess::Ask,
+            conch_config::ClipboardRead::Allow => ClipboardAccess::Allow,
+            conch_config::ClipboardRead::Deny => ClipboardAccess::Deny,
+        },
         option_as_alt: match config.option_as_alt {
             conch_config::OptionAsAlt::No => conch_vt::OptionAsAlt::No,
             conch_config::OptionAsAlt::Left => conch_vt::OptionAsAlt::Left,

@@ -15,13 +15,14 @@ use conch_pty::{ForegroundProbe, Pty, WindowSize};
 
 use crate::finder::{Finder, HighlightSink, SearchState};
 use conch_vt::{
-    CommandBlock, CursorStyle, DesktopNotification, GridSize, Key, KeyAction, KeyEncoder, KeyEvent,
-    Mods, MouseAction, MouseButton, MouseEncoder, MouseEvent, MouseGeometry, OptionAsAlt,
-    RenderState, ScrollTo, Scrollbar, Terminal, TerminalColors, UpdatingRenderState, encode_focus,
-    encode_paste, paste_is_safe,
+    ClipboardAnswer, CommandBlock, CursorStyle, DesktopNotification, GridSize, Key, KeyAction,
+    KeyEncoder, KeyEvent, Link, Mods, MouseAction, MouseButton, MouseEncoder, MouseEvent,
+    MouseGeometry, OptionAsAlt, RenderState, ScrollTo, Scrollbar, Terminal, TerminalColors,
+    UpdatingRenderState, encode_focus, encode_paste, paste_is_safe,
 };
 
 use crate::SessionError;
+use crate::clipboard::{Clipboard, ClipboardAccess, ClipboardRequest};
 use crate::commands::{CommandLog, CommandSnapshot, FinishedCommand, Layout, Which};
 use crate::notices::Notices;
 
@@ -102,6 +103,10 @@ pub struct TerminalSettings {
     /// Whether command blocks are worked out for the renderer (see
     /// [`Session::set_block_sink`]).
     pub command_blocks: bool,
+    /// Whether programs may put text on the clipboard (`clipboard-write`).
+    pub clipboard_write: bool,
+    /// What programs may do when they ask to read it (`clipboard-read`).
+    pub clipboard_read: ClipboardAccess,
 }
 
 /// What happened to a paste (see [`Session::paste`]).
@@ -114,6 +119,8 @@ pub enum PasteOutcome {
     NeedsConfirmation,
     /// Nothing to paste.
     Empty,
+    /// Not written: a program's clipboard read is waiting for an answer.
+    Busy,
     /// Not written: the program hasn't read its earlier input for so long that more can't be
     /// queued, or the text couldn't be encoded.
     Failed,
@@ -209,8 +216,9 @@ enum Message {
     Scrollbar(Sender<Scrollbar>),
     /// Forget held mouse buttons (focus was lost; their releases won't arrive).
     ResetMouse,
-    /// Text to paste; `true` allows a paste that needs confirmation. The outcome is replied.
-    Paste(String, bool, Sender<PasteOutcome>),
+    /// Text to paste; `true` allows a paste that needs confirmation. Skipped if the flag is
+    /// already set (the requester gave up). The outcome is replied.
+    Paste(String, bool, Arc<AtomicBool>, Sender<PasteOutcome>),
     /// The window gained or lost keyboard focus.
     Focus(bool),
     /// A request for the selected text.
@@ -276,6 +284,8 @@ pub struct Session {
     search: Arc<Mutex<SearchState>>,
     /// Finished commands and notifications, filled by the IO thread.
     notices: Arc<Mutex<Notices>>,
+    /// Programs' clipboard writes and reads, shared with the IO and reader threads.
+    clipboard: Arc<Clipboard>,
     /// Tells which program is in the foreground, without the IO thread (dropped before the
     /// pseudo-terminal, so the program still gets its hang-up signal right away).
     foreground: Option<ForegroundProbe>,
@@ -323,6 +333,11 @@ impl Session {
         // in; the input method's preedit overlay measures text the same way.
         terminal.enable_grapheme_clustering();
         let renderer = sink.map(|sink| Renderer::new(sink, &mut terminal));
+        let clipboard = Arc::new(Clipboard::default());
+        terminal.set_clipboard_reader(Some(Box::new({
+            let clipboard = Arc::clone(&clipboard);
+            move |read| clipboard.read(read)
+        })));
         let pty = Pty::spawn(command, window_size(size))?;
         let reader = pty.reader()?;
 
@@ -341,12 +356,13 @@ impl Session {
         let foreground = Some(pty.foreground_probe()?);
 
         let reader_messages = messages.clone();
+        let reader_clipboard = Arc::clone(&clipboard);
         // The reader thread is detached on purpose: it stops by itself once the program side of
         // the pseudo-terminal closes, and joining it could hang if some background process kept
         // the terminal open.
         thread::Builder::new()
             .name("conch-pty-reader".into())
-            .spawn(move || read_loop(reader, &reader_messages))?;
+            .spawn(move || read_loop(reader, &reader_messages, &reader_clipboard))?;
 
         let io_thread = thread::Builder::new().name("conch-io".into()).spawn({
             let shared = Shared {
@@ -359,6 +375,7 @@ impl Session {
                 pwd: Arc::clone(&pwd),
                 search: Arc::clone(&search),
                 notices: Arc::clone(&notices),
+                clipboard: Arc::clone(&clipboard),
             };
             move || {
                 io_loop(
@@ -386,6 +403,7 @@ impl Session {
             pwd,
             search,
             notices,
+            clipboard,
             foreground,
         })
     }
@@ -542,16 +560,34 @@ impl Session {
         &self,
         ask: impl FnOnce(&CommandLog, &Terminal) -> Option<T> + Send + 'static,
     ) -> Result<Option<T>, SessionError> {
+        // Held by a clipboard read: no answer would come in time.
+        if self.clipboard.pending() {
+            return Ok(None);
+        }
         let (reply, answer) = mpsc::channel();
         self.send(Message::ReadCommands(Box::new(move |log, terminal| {
             // The requester may have given up waiting; then the answer is simply dropped.
             let _ = reply.send(ask(log, terminal));
         })))?;
-        match answer.recv_timeout(SELECTION_WAIT) {
-            Ok(answer) => Ok(answer),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
-        }
+        self.clipboard
+            .wait_unless_held(&answer, SELECTION_WAIT)
+            .map(Option::flatten)
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// The link under (`x`, `y`) pixels from the view's top-left (see
+    /// [`Terminal::link_at`]). Waits briefly for the IO thread's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn link_at(
+        &self,
+        x: f32,
+        y: f32,
+        geometry: MouseGeometry,
+    ) -> Result<Option<Link>, SessionError> {
+        self.read_commands(move |_, terminal| terminal.link_at(geometry, x, y))
     }
 
     /// While a selection is being dragged with the pointer past the top or bottom: scrolls by
@@ -614,15 +650,40 @@ impl Session {
     /// (so a paste can't carry escape sequences). A paste with line breaks into a program that
     /// doesn't use bracketed paste would run each line as a command, so unless `allow_unsafe`
     /// it isn't written and [`PasteOutcome::NeedsConfirmation`] comes back. Returns the view to
-    /// the bottom. Waits for the IO thread's answer.
+    /// the bottom. A program that asked for paste events (mode 5522) is told of the paste
+    /// instead and reads it, unless reads are denied: for a few seconds that read gets `text`
+    /// without asking. Waits for the IO
+    /// thread's answer, but not while a clipboard read holds it ([`PasteOutcome::Busy`]).
     ///
     /// # Errors
     ///
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn paste(&self, text: String, allow_unsafe: bool) -> Result<PasteOutcome, SessionError> {
+        if self.clipboard.pending() {
+            return Ok(PasteOutcome::Busy);
+        }
         let (reply, answer) = mpsc::channel();
-        self.send(Message::Paste(text, allow_unsafe, reply))?;
-        answer.recv().map_err(|_| SessionError::Closed)
+        // Set by whichever comes first: the IO thread doing the paste, or this giving up on it.
+        let claimed = Arc::new(AtomicBool::new(false));
+        self.send(Message::Paste(
+            text,
+            allow_unsafe,
+            Arc::clone(&claimed),
+            reply,
+        ))?;
+        loop {
+            match answer.recv_timeout(PASTE_CHECK) {
+                Ok(outcome) => return Ok(outcome),
+                Err(RecvTimeoutError::Disconnected) => return Err(SessionError::Closed),
+                // A read arrived before the paste's turn: waiting would hold up the main
+                // thread, which has to answer it.
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.clipboard.pending() && !claimed.swap(true, Ordering::SeqCst) {
+                        return Ok(PasteOutcome::Busy);
+                    }
+                }
+            }
+        }
     }
 
     /// The selected text, if anything is selected (wrapped lines joined, trailing spaces
@@ -632,15 +693,17 @@ impl Session {
     ///
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn selection_text(&self) -> Result<Option<String>, SessionError> {
+        if self.clipboard.pending() {
+            return Ok(None);
+        }
         let (reply, answer) = mpsc::channel();
         self.send(Message::SelectionText(reply))?;
         // Bounded: under a flood of output the IO thread may be far behind, and the caller is
         // usually the main thread. No answer in time means nothing to copy this time.
-        match answer.recv_timeout(SELECTION_WAIT) {
-            Ok(text) => Ok(text),
-            Err(RecvTimeoutError::Timeout) => Ok(None),
-            Err(RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
-        }
+        self.clipboard
+            .wait_unless_held(&answer, SELECTION_WAIT)
+            .map(Option::flatten)
+            .map_err(|_| SessionError::Closed)
     }
 
     /// Whether anything is selected, without waiting for the IO thread (for enabling Edit >
@@ -813,6 +876,24 @@ impl Session {
         *self.search.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The text programs last put on the clipboard since this was last called, without waiting;
+    /// the app puts it there.
+    pub fn take_clipboard_write(&self) -> Option<String> {
+        self.clipboard.take_write()
+    }
+
+    /// The program's read of the clipboard waiting for an answer, without waiting. While there
+    /// is one, the IO thread is held: nothing else it's asked is answered.
+    pub fn clipboard_request(&self) -> Option<ClipboardRequest> {
+        self.clipboard.request()
+    }
+
+    /// Answers the request called `id` ([`ClipboardRequest::id`]); nothing if it has gone
+    /// (refused after 60 seconds).
+    pub fn answer_clipboard(&self, id: u64, answer: ClipboardAnswer) {
+        self.clipboard.answer(id, answer);
+    }
+
     /// Events from the session: output, exit, errors. Use `recv`, `recv_timeout` or `try_recv`.
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
@@ -830,6 +911,8 @@ impl Drop for Session {
         // Before the IO thread closes the pseudo-terminal: the last handle to it closing is what
         // sends the program its hang-up signal.
         self.foreground = None;
+        // The IO thread may be waiting for a clipboard answer that won't come.
+        self.clipboard.close();
         // If the IO thread already stopped, the send fails; nothing to do then.
         let _ = self.messages.send(Message::Shutdown);
         if let Some(io_thread) = self.io_thread.take() {
@@ -847,9 +930,10 @@ fn window_size(size: GridSize) -> WindowSize {
 }
 
 /// Reader thread: forwards pseudo-terminal output to the IO thread until the program side closes.
-fn read_loop(mut reader: File, messages: &Sender<Message>) {
+fn read_loop(mut reader: File, messages: &Sender<Message>, clipboard: &Clipboard) {
     let mut buf = vec![0_u8; READ_BUFFER_SIZE];
     loop {
+        clipboard.wait_until_idle();
         let message = match reader.read(&mut buf) {
             Ok(0) => Message::OutputClosed,
             Ok(n) => Message::Output(buf[..n].to_vec()),
@@ -878,6 +962,9 @@ fn read_loop(mut reader: File, messages: &Sender<Message>) {
 fn send_replies(terminal: &mut Terminal, writer: &Writer, events: &Sender<Event>) {
     let _ = writer.send(&terminal.take_replies(), events);
 }
+
+/// How often a waiting paste looks whether a clipboard read got in its way.
+const PASTE_CHECK: Duration = Duration::from_millis(20);
 
 /// How long `Session::selection_text` waits for the IO thread.
 const SELECTION_WAIT: Duration = Duration::from_millis(500);
@@ -1293,10 +1380,22 @@ fn paste(
     writer: &Writer,
     text: &str,
     allow_unsafe: bool,
+    clipboard: &Clipboard,
     events: &Sender<Event>,
 ) -> PasteOutcome {
     if text.is_empty() {
         return PasteOutcome::Empty;
+    }
+    // A program that asked for paste events is told, and reads the clipboard itself: no text
+    // is typed into it, so there's nothing to confirm. Not with reads denied: it couldn't.
+    if clipboard.access() != ClipboardAccess::Deny && terminal.paste_event() {
+        // Before the program can answer the event with its read.
+        clipboard.pasted(text.to_owned());
+        return if writer.send(&terminal.take_replies(), events) {
+            PasteOutcome::Pasted
+        } else {
+            PasteOutcome::Failed
+        };
     }
     let bracketed = terminal.dec_mode(2004);
     // Inside a bracketed paste, line breaks are safe and the end marker can't be injected (the
@@ -1304,8 +1403,6 @@ fn paste(
     if !bracketed && !allow_unsafe && !paste_is_safe(text) {
         return PasteOutcome::NeedsConfirmation;
     }
-    // (When the kitty clipboard protocol comes, `ghostty_terminal_paste` replaces this: it adds
-    // paste events for mode 5522 and applies the same rules.)
     match encode_paste(text, bracketed) {
         Ok(bytes) if writer.send(&bytes, events) => PasteOutcome::Pasted,
         _ => PasteOutcome::Failed,
@@ -1431,10 +1528,14 @@ struct Shared {
     pwd: Arc<Mutex<Option<String>>>,
     search: Arc<Mutex<SearchState>>,
     notices: Arc<Mutex<Notices>>,
+    clipboard: Arc<Clipboard>,
 }
 
 /// Moves what the last output finished or asked to notify into the queues the app takes from.
 fn collect_notices(terminal: &mut Terminal, commands: &mut CommandLog, shared: &Shared) {
+    if let Some(text) = terminal.take_clipboard_write() {
+        shared.clipboard.wrote(text);
+    }
     let finished = commands.take_finished();
     let notifications = terminal.take_notifications();
     if finished.is_empty() && notifications.is_empty() {
@@ -1469,6 +1570,9 @@ fn publish_search(
     }
 }
 
+/// Bracketed paste and the kitty protocol's paste events.
+const PASTE_MODES: [u16; 2] = [2004, 5522];
+
 /// IO thread: the only code that touches the `Terminal` and the `Pty`.
 #[allow(
     clippy::too_many_lines,
@@ -1491,8 +1595,8 @@ fn io_loop(
     // Who's in front, to reset what a program left on once the shell is back (see Output).
     let foreground = pty.foreground_probe().ok();
     let mut shell_was_in_front = true;
-    // Whether bracketed paste was already on (the shell's own) when a program took the front.
-    let mut paste_mode_before_program = false;
+    // Which paste modes were already on (the shell's own) when a program took the front.
+    let mut modes_before_program = [false; PASTE_MODES.len()];
     // The config settings applied so far (see `Message::Configure`).
     let mut applied: Option<TerminalSettings> = None;
     // Where the left button's press went, so its drags and release follow it whatever Shift or
@@ -1591,24 +1695,24 @@ fn io_loop(
         }
         match message {
             Message::Output(bytes) => {
-                // A program that turned bracketed paste on and ended without turning it off
-                // (it crashed, say) would leave pastes wrapped in markers the shell may not
-                // expect. Once the shell is back in front, before its output (whose prompt turns
-                // it on again if the shell uses it), it's turned off: only if it was off when
-                // the program took the front (a shell such as zsh keeps its own on while a key
-                // binding runs a program).
+                // A program that turned a paste mode on and ended without turning it off (it
+                // crashed, say) would leave pastes wrapped in markers, or sent as paste events,
+                // that the shell may not expect. Once the shell is back in front, before its
+                // output (whose prompt turns it on again if the shell uses it), it's turned
+                // off: only if it was off when the program took the front (a shell such as zsh
+                // keeps bracketed paste on while a key binding runs a program).
                 let shell_in_front = foreground
                     .as_ref()
                     .is_none_or(ForegroundProbe::shell_in_front);
                 if !shell_in_front && shell_was_in_front {
-                    paste_mode_before_program = terminal.dec_mode(2004);
+                    modes_before_program = PASTE_MODES.map(|mode| terminal.dec_mode(mode));
                 }
-                if shell_in_front
-                    && !shell_was_in_front
-                    && !paste_mode_before_program
-                    && terminal.dec_mode(2004)
-                {
-                    terminal.write(b"\x1b[?2004l");
+                if shell_in_front && !shell_was_in_front {
+                    for (mode, before) in PASTE_MODES.into_iter().zip(modes_before_program) {
+                        if !before && terminal.dec_mode(mode) {
+                            terminal.write(format!("\x1b[?{mode}l").as_bytes());
+                        }
+                    }
                 }
                 shell_was_in_front = shell_in_front;
                 commands.write(&mut terminal, &bytes);
@@ -1726,6 +1830,8 @@ fn io_loop(
                     changed(&mut renderer, &mut terminal, &commands, events);
                 }
                 keys.set_option_as_alt(settings.option_as_alt);
+                terminal.set_clipboard_write(settings.clipboard_write);
+                shared.clipboard.set_access(settings.clipboard_read);
                 if let Some(renderer) = renderer.as_mut()
                     && renderer.show_blocks != settings.command_blocks
                 {
@@ -1741,8 +1847,12 @@ fn io_loop(
                 // The requester may have given up waiting; then the answer is simply dropped.
                 let _ = reply.send(terminal.selection_text().ok().flatten());
             }
-            Message::Paste(text, allow_unsafe, reply) => {
-                let outcome = paste(&mut terminal, writer, &text, allow_unsafe, events);
+            Message::Paste(text, allow_unsafe, claimed, reply) => {
+                if claimed.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                let reads = &shared.clipboard;
+                let outcome = paste(&mut terminal, writer, &text, allow_unsafe, reads, events);
                 if outcome == PasteOutcome::Pasted {
                     scroll_to_bottom(&mut terminal, &mut renderer, &commands, events);
                 }
@@ -3208,6 +3318,8 @@ mod key_tests {
                 option_as_alt: conch_vt::OptionAsAlt::Both,
                 colors: conch_vt::TerminalColors::default(),
                 command_blocks: true,
+                clipboard_write: true,
+                clipboard_read: crate::ClipboardAccess::Ask,
             })
             .expect("configure");
         session.write_input(b"\r".to_vec()).expect("input");
@@ -3348,6 +3460,8 @@ mod key_tests {
                 option_as_alt: conch_vt::OptionAsAlt::No,
                 colors,
                 command_blocks: true,
+                clipboard_write: true,
+                clipboard_read: crate::ClipboardAccess::Ask,
             })
             .expect("configure");
         session.write_input(b"x".to_vec()).expect("input");
@@ -3448,11 +3562,253 @@ mod key_tests {
             option_as_alt: conch_vt::OptionAsAlt::No,
             colors: conch_vt::TerminalColors::default(),
             command_blocks: false,
+            clipboard_write: true,
+            clipboard_read: crate::ClipboardAccess::Ask,
         };
         session.configure(settings).expect("configure");
         assert_eq!(next(), 0, "the marks are taken away");
         settings.command_blocks = true;
         session.configure(settings).expect("configure");
         assert_eq!(next(), 1);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use conch_vt::{ClipboardAnswer, GridSize, MouseGeometry};
+
+    use super::{PasteOutcome, Session, TerminalSettings};
+    use crate::{ClipboardAccess, ClipboardRequest, Which};
+
+    const SIZE: GridSize = GridSize { cols: 80, rows: 24 };
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// The reply to a read answered with "hello": `ESC ] 52 ; c ; aGVsbG8= BEL`, in hex.
+    const HELLO: &str = "1b 5d 35 32 3b 63 3b 61 47 56 73 62 47 38 3d 07";
+
+    fn settings(write: bool, read: ClipboardAccess) -> TerminalSettings {
+        TerminalSettings {
+            scrollback_lines: 1000,
+            cursor_style: conch_vt::CursorStyle::Block,
+            cursor_blink: false,
+            option_as_alt: conch_vt::OptionAsAlt::No,
+            colors: conch_vt::TerminalColors::default(),
+            command_blocks: false,
+            clipboard_write: write,
+            clipboard_read: read,
+        }
+    }
+
+    fn eventually<T>(what: &str, mut get: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(value) = get() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn see(session: &Session, wanted: &str) -> String {
+        eventually(wanted, || {
+            Some(session.screen_text().expect("screen")).filter(|text| text.contains(wanted))
+        })
+    }
+
+    /// A configured session running `script` once it's told to (after `READY`), reading
+    /// without echo.
+    fn started(script: &str, write: bool, read: ClipboardAccess) -> Session {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            &format!("stty raw -echo; printf READY; dd bs=1 count=1 >/dev/null 2>&1; {script}"),
+        ]);
+        let session = Session::spawn(command, SIZE).expect("spawn");
+        see(&session, "READY");
+        session.configure(settings(write, read)).expect("configure");
+        session.write_input(b"g".to_vec()).expect("go");
+        session
+    }
+
+    /// Prints the hex of the first `n` bytes of input after `output`.
+    fn replies(output: &str, n: u32) -> String {
+        format!(
+            "printf '{output}'; dd bs=1 count={n} 2>/dev/null | od -An -tx1 | tr -s ' '; sleep 5"
+        )
+    }
+
+    fn request(session: &Session) -> ClipboardRequest {
+        eventually("a request", || session.clipboard_request())
+    }
+
+    fn hello() -> ClipboardAnswer {
+        ClipboardAnswer::Allow {
+            text: "hello".to_owned(),
+            remember: false,
+        }
+    }
+
+    const QUERY: &str = "\\033]52;c;?\\007";
+
+    #[test]
+    fn a_programs_write_waits_for_the_app() {
+        let session = started(
+            "printf '\\033]52;c;aGVsbG8=\\007DONE'; sleep 5",
+            true,
+            ClipboardAccess::Ask,
+        );
+        see(&session, "DONE");
+        assert_eq!(session.take_clipboard_write().as_deref(), Some("hello"));
+        assert_eq!(session.take_clipboard_write(), None);
+    }
+
+    #[test]
+    fn a_denied_write_is_dropped() {
+        let session = started(
+            "printf '\\033]52;c;aGVsbG8=\\007DONE'; sleep 5",
+            false,
+            ClipboardAccess::Ask,
+        );
+        see(&session, "DONE");
+        assert_eq!(session.take_clipboard_write(), None);
+    }
+
+    #[test]
+    fn a_read_is_answered_by_the_app() {
+        let session = started(&replies(QUERY, 16), true, ClipboardAccess::Ask);
+        let request = request(&session);
+        assert!(request.ask);
+        session.answer_clipboard(request.id, hello());
+        see(&session, HELLO);
+    }
+
+    #[test]
+    fn a_refused_read_gets_an_empty_clipboard() {
+        let session = started(&replies(QUERY, 8), true, ClipboardAccess::Ask);
+        session.answer_clipboard(request(&session).id, ClipboardAnswer::Deny);
+        see(&session, "1b 5d 35 32 3b 63 3b 07");
+    }
+
+    #[test]
+    fn a_denied_setting_answers_without_the_app() {
+        let session = started(&replies(QUERY, 8), true, ClipboardAccess::Deny);
+        see(&session, "1b 5d 35 32 3b 63 3b 07");
+        assert!(session.clipboard_request().is_none());
+    }
+
+    #[test]
+    fn nothing_waits_on_the_io_thread_while_a_read_is_pending() {
+        let session = started(&replies(QUERY, 16), true, ClipboardAccess::Ask);
+        let request = request(&session);
+        let started = Instant::now();
+        assert_eq!(
+            session.paste("x".to_owned(), false).expect("paste"),
+            PasteOutcome::Busy
+        );
+        assert_eq!(session.selection_text().expect("selection"), None);
+        assert_eq!(session.command_text(Which::Last).expect("command"), None);
+        let geometry = MouseGeometry {
+            width: 800,
+            height: 480,
+            cell_width: 10,
+            cell_height: 20,
+            padding: 0,
+        };
+        assert_eq!(session.link_at(1.0, 1.0, geometry).expect("link"), None);
+        assert!(started.elapsed() < Duration::from_millis(400), "no waiting");
+        session.answer_clipboard(request.id, hello());
+        see(&session, HELLO);
+    }
+
+    #[test]
+    fn closing_a_session_with_a_pending_read_does_not_hang() {
+        let session = started(&replies(QUERY, 16), true, ClipboardAccess::Ask);
+        request(&session);
+        let (done, dropped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(session);
+            let _ = done.send(());
+        });
+        dropped.recv_timeout(TIMEOUT).expect("drop returned");
+    }
+
+    #[test]
+    fn a_program_that_asked_for_paste_events_gets_one() {
+        // The first bytes of the event: `ESC ] 5522 ;`.
+        let session = started(&replies("\\033[?5522hGO", 7), true, ClipboardAccess::Ask);
+        see(&session, "GO");
+        assert_eq!(
+            session.paste("a\nb".to_owned(), false).expect("paste"),
+            PasteOutcome::Pasted,
+            "no text is written, so nothing to confirm"
+        );
+        see(&session, "1b 5d 35 35 32 32 3b");
+    }
+
+    #[test]
+    fn a_program_reads_what_was_pasted_without_the_app() {
+        // Takes the one-time password from the event, reads with it, and prints the replies.
+        let mut command = Command::new("/bin/bash");
+        command.args([
+            "-c",
+            "stty raw -echo; printf '\\033[?5522hGO'; \
+             while read -r -d '\\' packet; do \
+               case $packet in *pw=*) pw=${packet#*pw=}; pw=${pw%%[!A-Za-z0-9+/=]*};; esac; \
+               case $packet in *status=DONE*) break;; esac; \
+             done; \
+             printf '\\033]5522;type=read:pw=%s:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\\033\\\\' \"$pw\"; \
+             while read -r -d '\\' packet; do printf '%s' \"$packet\" | tr -d '\\033\\007'; done",
+        ]);
+        let session = Session::spawn(command, SIZE).expect("spawn");
+        session
+            .configure(settings(true, ClipboardAccess::Ask))
+            .expect("configure");
+        see(&session, "GO");
+        session.paste("pasted".to_owned(), false).expect("paste");
+        // "pasted" in base64, and no request for the app to answer from the live clipboard.
+        eventually("the pasted text", || {
+            let screen = session.screen_text().expect("screen").replace('\n', "");
+            screen.contains("cGFzdGVk").then_some(())
+        });
+        assert!(session.clipboard_request().is_none());
+    }
+
+    #[test]
+    fn with_reads_denied_a_paste_stays_text() {
+        let session = started(&replies("\\033[?5522hGO", 2), true, ClipboardAccess::Deny);
+        see(&session, "GO");
+        session.paste("hi".to_owned(), false).expect("paste");
+        see(&session, "68 69");
+    }
+
+    #[test]
+    fn paste_events_a_program_left_on_are_turned_off_for_the_shell() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "set -m; sh -c 'printf \"\\033[?5522h\"; sleep 0.5'; printf READY; read x; \
+             stty raw -echo; printf GO; dd bs=1 count=2 2>/dev/null | od -An -tx1; sleep 5",
+        ]);
+        let session = Session::spawn(command, SIZE).expect("spawn");
+        session
+            .configure(settings(true, ClipboardAccess::Ask))
+            .expect("configure");
+        see(&session, "READY");
+        session.write_input(b"\r".to_vec()).expect("input");
+        see(&session, "GO");
+        session.paste("hi".to_owned(), false).expect("paste");
+        let dump = eventually("the bytes", || {
+            let dump: String = session
+                .screen_text()
+                .expect("screen")
+                .split_whitespace()
+                .collect();
+            (dump.contains("GO6869") || dump.contains("GO1b5d")).then_some(dump)
+        });
+        assert!(dump.contains("GO6869"), "pasted as text: {dump}");
     }
 }
