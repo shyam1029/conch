@@ -94,6 +94,20 @@ mod ffi {
     }
 
     extern "Rust" {
+        type KeyEntry;
+
+        fn modifiers(&self) -> u8;
+        #[swift_bridge(swift_name = "keyCode")]
+        fn key_code(&self) -> u16;
+        fn character(&self) -> String;
+        fn action(&self) -> String;
+        fn text(&self) -> String;
+
+        #[swift_bridge(swift_name = "configKeyBindings")]
+        fn config_key_bindings(profile: &str) -> Vec<KeyEntry>;
+    }
+
+    extern "Rust" {
         type FinishedNotice;
 
         fn command(&self) -> String;
@@ -202,6 +216,8 @@ mod ffi {
         );
         #[swift_bridge(swift_name = "insertText")]
         fn insert_text(&self, text: String);
+        #[swift_bridge(swift_name = "sendText")]
+        fn send_text(&self, text: String);
         fn paste(&self, text: String, allow_unsafe: bool) -> u8;
         #[swift_bridge(swift_name = "setPreedit")]
         fn set_preedit(&self, text: String);
@@ -271,7 +287,7 @@ mod ffi {
 pub mod config;
 mod surface;
 
-pub use config::ConfigReport;
+pub use config::{ConfigReport, KeyEntry};
 pub use ffi::{CursorRect, WindowSize};
 pub use surface::{
     ClipboardPrompt, FinishedNotice, LinkTarget, ProgramNotification, TerminalSurface,
@@ -365,6 +381,12 @@ fn config_background_rgb(profile: &str) -> u32 {
 /// Swift: `configProfileNames()`: the profiles' names, one per line, in the file's order.
 fn config_profile_names() -> String {
     config::profile_names().join("\n")
+}
+
+/// Swift: `configKeyBindings(_:)`: the keys in effect for a profile (see
+/// [`config::key_bindings`]).
+fn config_key_bindings(profile: &str) -> Vec<KeyEntry> {
+    config::key_bindings(profile)
 }
 
 /// Swift: `configDefaultProfile()`: the profile new terminals use ("" for none).

@@ -103,7 +103,7 @@ macOS's built-in `/bin/bash` (3.2) can't be set up automatically. Add this line 
 [ -r "${CONCH_SHELL_INTEGRATION_DIR-}/bash/conch.bash" ] && . "$CONCH_SHELL_INTEGRATION_DIR/bash/conch.bash"
 ```
 
-## Keyboard shortcuts
+## Keyboard
 
 | Shortcut | Action |
 |---|---|
@@ -119,8 +119,75 @@ macOS's built-in `/bin/bash` (3.2) can't be set up automatically. Add this line 
 | ⌘⇧A | Select the last command's output |
 | ⌘+ / ⌘− / ⌘0 | Bigger / smaller / normal text (this terminal) |
 | ⌘, / ⌘⇧, | Open / reload the config file |
+| ⌥← / ⌥→ | Move by word (Natural Text Editing, see below) |
+| ⌘← / ⌘→ | Start / end of the line |
+| ⌥⌫ / ⌘⌫ / ⌥⌦ | Delete the word before / the line / the word after |
 
-Custom keybindings are planned.
+Every shortcut can be changed in the config file. Menus show the keys in effect. Control keys
+(⌃⇥ included) go to the program unless you bind them.
+
+The Natural Text Editing keys work inside full-screen programs too, as in iTerm2 and Ghostty:
+⌘← sends ^A (the tmux prefix for some people) and ⌥← sends `ESC b`. Programs using the kitty
+keyboard protocol get the raw keys instead. `keybind-preset = "none"` turns them off, for
+everything or for one profile.
+
+`keybind-preset` picks iTerm2's keys that send text to the program:
+
+- `"natural-text-editing"` (the default): the ⌥ and ⌘ editing keys above.
+- `"terminal-app"`: Terminal.app's keys for arrows with ⇧, ⌃ or ⌥, ⇧Home / ⇧End and ⇧F5–F8 (for
+  example ⇧↑ sends a plain ↑), with ⌥← / ⌥→ moving by word.
+- `"none"`: neither.
+
+`[keybind]` sets your own, one `"key" = value` per line. The value is an action, `{ text = "…" }`
+to send those characters (TOML escapes such as `\u001b` give control characters), or `"none"` to
+unbind the key, which then reaches the program as any unbound key does.
+
+```toml
+keybind-preset = "natural-text-editing"
+
+[keybind]
+"cmd+shift+t" = "new-tab"
+"cmd+t" = "none"
+"alt+left" = { text = "\u001b[1;3D" }
+
+[profile.oldserver]
+keybind-preset = "none"
+
+[profile.oldserver.keybind]
+"alt+up" = { text = "\u001b[1;3A" }
+```
+
+A profile can choose its own preset (in place of the top-level one) and its own `keybind`, which
+can only send text or be `"none"` (removing a key that sends text): app shortcuts stay the same
+everywhere, so the menus are right.
+From highest, what counts for a key is the profile's `keybind`, the profile's preset, the
+top-level `[keybind]`, the top-level preset, then the defaults.
+
+**Writing a key:** the modifiers `cmd`, `ctrl`, `alt` (or `opt`, `option`) and `shift`, in any
+order, then one key, joined with `+`. A printable key is the character it types without modifiers
+on your layout (`cmd+k`, `cmd+shift+[`, `cmd++`); digits are the digit row's keys on every layout.
+A symbol you type with Shift is written as Shift and the
+key (`cmd+shift+[`, not `cmd+{`), except `cmd++`: it, `cmd+=` and `cmd+shift+=` are one key, and
+setting any of them replaces all three. The named keys are `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`,
+`backspace`, `delete` (forward), `return`, `tab`, `escape`, `space` and `f1` to `f20`.
+
+**Actions:**
+
+| Group | Actions |
+|---|---|
+| Windows and tabs | `new-window`, `new-tab`, `close` (pane or tab), `previous-tab`, `next-tab`, `select-tab-1` … `select-tab-8`, `select-last-tab` |
+| Splits | `split-right`, `split-down`, `select-pane-left`, `select-pane-right`, `select-pane-up`, `select-pane-down`, `zoom-pane` |
+| Text | `copy`, `paste`, `select-all`, `find`, `find-next`, `find-previous`, `font-bigger`, `font-smaller`, `font-reset` |
+| Commands | `previous-command`, `next-command`, `select-output`, `copy-output`, `copy-command` |
+| Config | `open-config`, `reload-config` |
+
+A program using the kitty keyboard protocol (Neovim, Helix) gets the keys that send text,
+`previous-command`, `next-command`, `select-output`, and any key without ⌘, unless the shell is
+at its prompt; other actions on ⌘ keys, such as `new-tab`, always go to Conch. While an input
+method is composing, only actions on ⌘ keys apply. A bound key wins over `option-as-alt`.
+
+Rebinding `copy`, `paste` or `select-all` moves them in the find field too. The Edit menu no longer
+has "Paste and Match Style" (a terminal pastes plain text anyway).
 
 ## Building from source
 

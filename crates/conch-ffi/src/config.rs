@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
+use conch_config::keys::{Bound, Key};
 use conch_config::theme::{Color, ThemeColors, find_theme};
 use conch_config::{Config, Loaded, ShellIntegration, Theme, load, load_or_create};
 use conch_core::{ClipboardAccess, TerminalSettings};
@@ -320,6 +321,69 @@ pub fn background_rgb(profile: &str) -> u32 {
 /// `font-ligatures`.
 pub fn font_ligatures() -> bool {
     current().font_ligatures
+}
+
+/// One bound key, flattened for Swift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    modifiers: u8,
+    key_code: u16,
+    character: String,
+    action: String,
+    text: String,
+}
+
+impl KeyEntry {
+    /// The modifiers, as `conch_config::keys`'s bits (⌘ 1, ⌃ 2, ⌥ 4, ⇧ 8).
+    pub fn modifiers(&self) -> u8 {
+        self.modifiers
+    }
+
+    /// A named key's macOS virtual key code, when [`character`](Self::character) is empty.
+    pub fn key_code(&self) -> u16 {
+        self.key_code
+    }
+
+    /// The character the key types without modifiers, or "" for a named key.
+    pub fn character(&self) -> String {
+        self.character.clone()
+    }
+
+    /// The action's name, or "" for a key that sends [`text`](Self::text).
+    pub fn action(&self) -> String {
+        self.action.clone()
+    }
+
+    /// What the key sends to the program, or "".
+    pub fn text(&self) -> String {
+        self.text.clone()
+    }
+}
+
+/// The keys in effect for terminals started with `profile` ("" for the top level), an action's
+/// preferred key first (see [`Config::key_bindings`]).
+pub fn key_bindings(profile: &str) -> Vec<KeyEntry> {
+    current()
+        .key_bindings(profile)
+        .into_iter()
+        .map(|(chord, bound)| {
+            let (key_code, character) = match chord.key {
+                Key::Code(code) => (code, String::new()),
+                Key::Char(c) => (0, c.to_string()),
+            };
+            let (action, text) = match bound {
+                Bound::Action(name) => (name.to_owned(), String::new()),
+                Bound::Text(text) => (String::new(), text),
+            };
+            KeyEntry {
+                modifiers: chord.modifiers,
+                key_code,
+                character,
+                action,
+                text,
+            }
+        })
+        .collect()
 }
 
 /// The profiles' names, in the file's order.

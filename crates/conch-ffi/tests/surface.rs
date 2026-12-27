@@ -533,3 +533,23 @@ fn links_and_clipboard_requests_reach_the_app() {
         || surface.take_clipboard_write().as_deref() == Some("bye")
     ));
 }
+
+#[test]
+fn a_bound_keys_text_reaches_the_program_byte_for_byte() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(CAMetalLayer::new(), 800, 480, 2.0, mouse_program(3));
+    assert!(
+        screen_shows(&surface, "READY"),
+        "{:?}",
+        surface.screen_text()
+    );
+    // Unlike inserted text, a binding's control characters are the point.
+    surface.send_text("\u{1b}b\u{15}".to_owned());
+    assert!(
+        screen_shows(&surface, "1b 62 15"),
+        "{:?}",
+        surface.screen_text()
+    );
+}

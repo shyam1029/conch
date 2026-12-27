@@ -587,6 +587,18 @@ impl TerminalSurface {
         }
     }
 
+    /// A key binding's `text`, sent to the program byte for byte: unlike
+    /// [`insert_text`](Self::insert_text) its control characters are the point (it comes from
+    /// the person's config file, not from the input system), and it isn't a paste.
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the swift-bridge binding passes an owned String"
+    )]
+    pub fn send_text(&self, text: String) {
+        let Ok(running) = &self.running else { return };
+        let _ = running.session.write_input(text.into_bytes());
+    }
+
     /// The input method's composition text, drawn at the cursor; empty when composition ends.
     pub fn set_preedit(&self, text: String) {
         self.send(RenderMsg::Preedit((!text.is_empty()).then_some(text)));

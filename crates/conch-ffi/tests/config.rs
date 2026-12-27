@@ -632,3 +632,32 @@ fn the_clipboard_settings_reach_the_terminal_and_follow_a_reload() {
         ClipboardAccess::Deny
     );
 }
+
+#[test]
+fn the_key_table_is_flat_for_the_app() {
+    let _turn = turn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    write(
+        &path,
+        "[keybind]\n\"cmd+k\" = \"find\"\n[profile.raw]\nkeybind-preset = \"none\"\n",
+    );
+    config::load_at_launch_from(&path);
+    let row = |profile: &str, modifiers: u8, key_code: u16, character: &str| {
+        config::key_bindings(profile)
+            .into_iter()
+            .find(|e| {
+                e.modifiers() == modifiers && e.key_code() == key_code && e.character() == character
+            })
+            .map(|e| (e.action(), e.text()))
+    };
+    // ⌘ is 1, ⌥ is 4; named keys carry their key code (⌥← is 123), others their character.
+    let find = Some(("find".to_owned(), String::new()));
+    assert_eq!(row("", 1, 0, "k"), find);
+    assert_eq!(row("raw", 1, 0, "k"), find);
+    assert_eq!(
+        row("", 4, 123, ""),
+        Some((String::new(), "\u{1b}b".to_owned()))
+    );
+    assert_eq!(row("raw", 4, 123, ""), None);
+}

@@ -100,13 +100,29 @@
 # (This setting decides, not macOS's "Close windows when quitting an application".)
 # restore-windows = true
 
+# --- Keyboard ---
+
+# Keys that send text to the program, as iTerm2's key presets do: "natural-text-editing"
+# (⌥←/⌥→ move by word, ⌘←/⌘→ to the start or end of the line, ⌥⌫ and ⌘⌫ delete a word or the
+# line), "terminal-app" (Terminal.app's arrow keys) or "none".
+# keybind-preset = "natural-text-editing"
+
+# Your own shortcuts: an action (see "Keyboard" in Conch's README), { text = "…" } to send text,
+# or "none" to unbind. For example:
+#
+#   [keybind]
+#   "cmd+shift+t" = "new-tab"
+#   "cmd+t" = "none"
+#   "alt+left" = { text = "\u001b[1;3D" }
+
 # --- Profiles ---
 
 # The profile new terminals use (File > New Tab and New Window); "" for the settings above.
 # default-profile = ""
 
 # A profile overrides some settings for terminals started with it (File > New Tab with
-# Profile): font-family, font-size, theme, command, working-directory and env. For example:
+# Profile): font-family, font-size, theme, command, working-directory, env, keybind-preset and
+# [profile.<name>.keybind] (keys that send text, or "none"). For example:
 #
 #   [profile.work]
 #   theme = "TokyoNight"

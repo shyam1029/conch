@@ -12,6 +12,7 @@
 //! assert!((loaded.config.font_size - 15.0).abs() < f64::EPSILON);
 //! ```
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -20,6 +21,9 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{Document, Item, Value};
 
+use keys::{ACTIONS, Bound, Chord, KeybindPreset, Keybinds};
+
+pub mod keys;
 pub mod theme;
 
 /// The file written on first launch: every option with its default, commented out.
@@ -78,6 +82,10 @@ pub struct Config {
     pub clipboard_write: ClipboardWrite,
     /// `clipboard-read`: whether programs may read the clipboard.
     pub clipboard_read: ClipboardRead,
+    /// `keybind-preset`: the built-in keys that send text.
+    pub keybind_preset: KeybindPreset,
+    /// `[keybind]`: the person's own keys (see [`Config::key_bindings`]).
+    pub keybinds: Keybinds,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -102,12 +110,28 @@ pub struct Profile {
     pub working_directory: Option<String>,
     /// `env`: variables to set, in the file's order.
     pub env: Vec<(String, String)>,
+    /// `keybind-preset`, in place of the top level's.
+    pub keybind_preset: Option<KeybindPreset>,
+    /// `[profile.<name>.keybind]`: keys that send text, or `"none"`.
+    pub keybinds: Keybinds,
 }
 
 impl Config {
     /// The profile called `name`, if there is one.
     pub fn profile(&self, name: &str) -> Option<&Profile> {
         self.profiles.iter().find(|profile| profile.name == name)
+    }
+
+    /// What each bound key does in terminals started with `profile` ("" or an unknown name:
+    /// the top level's), an action's preferred key first.
+    pub fn key_bindings(&self, profile: &str) -> Vec<(Chord, Bound)> {
+        let profile = self.profile(profile);
+        keys::resolve(
+            self.keybind_preset,
+            &self.keybinds,
+            profile.and_then(|p| p.keybind_preset),
+            profile.map_or(&[], |p| &p.keybinds),
+        )
     }
 }
 
@@ -135,6 +159,8 @@ impl Default for Config {
             program_notifications: true,
             clipboard_write: ClipboardWrite::Allow,
             clipboard_read: ClipboardRead::Ask,
+            keybind_preset: KeybindPreset::NaturalTextEditing,
+            keybinds: Vec::new(),
             default_profile: None,
             profiles: Vec::new(),
         }
@@ -264,7 +290,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 22] = [
+    pub const KEYS: [&str; 23] = [
         "font-family",
         "font-size",
         "theme",
@@ -287,6 +313,7 @@ impl Config {
         "program-notifications",
         "clipboard-write",
         "clipboard-read",
+        "keybind-preset",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -314,6 +341,7 @@ impl Config {
             }
         };
         let table = document.as_table();
+        let app_keys = app_keys(text, table.get("keybind"));
         for (name, item) in table {
             let key_start = table
                 .get_key_value(name)
@@ -324,7 +352,19 @@ impl Config {
                     text,
                     item,
                     key_start,
+                    &app_keys,
                     &mut config.profiles,
+                    &mut diagnostics,
+                );
+                continue;
+            }
+            if name == "keybind" {
+                parse_keybinds(
+                    text,
+                    item,
+                    key_start,
+                    None,
+                    &mut config.keybinds,
                     &mut diagnostics,
                 );
                 continue;
@@ -351,13 +391,7 @@ impl Config {
                     format!("`{name}`: {problem}, found {}", describe(item)),
                 ),
             };
-            let (line, column) = line_column(text, start);
-            diagnostics.push(Diagnostic {
-                line,
-                column,
-                severity,
-                message,
-            });
+            report_at(text, &mut diagnostics, start, severity, message);
         }
         if let Some(name) = &config.default_profile
             && config.profile(name).is_none()
@@ -453,6 +487,7 @@ impl Config {
                     ],
                 )?;
             }
+            "keybind-preset" => self.keybind_preset = keybind_preset(item)?,
             "default-profile" => {
                 self.default_profile = match item.as_str() {
                     Some("") => None,
@@ -463,6 +498,145 @@ impl Config {
         }
         Ok(true)
     }
+}
+
+fn keybind_preset(item: &Item) -> Result<KeybindPreset, String> {
+    choice(
+        item,
+        &[
+            ("natural-text-editing", KeybindPreset::NaturalTextEditing),
+            ("terminal-app", KeybindPreset::TerminalApp),
+            ("none", KeybindPreset::Disabled),
+        ],
+    )
+}
+
+/// The keys that do something in the app, the same in every profile, given the top-level
+/// `[keybind]` section. Read ahead of the rest: a profile's `"none"` needs them wherever that
+/// section is in the file. (Its problems are reported when it's read in its turn.)
+fn app_keys(text: &str, section: Option<&Item>) -> HashSet<Chord> {
+    let mut keybinds = Keybinds::new();
+    if let Some(item) = section {
+        parse_keybinds(text, item, 0, None, &mut keybinds, &mut Vec::new());
+    }
+    keys::resolve(KeybindPreset::Disabled, &keybinds, None, &[])
+        .into_iter()
+        .filter(|(_, bound)| matches!(bound, Bound::Action(_)))
+        .map(|(chord, _)| chord)
+        .collect()
+}
+
+/// Reads a `[keybind]` section into `keybinds`; for a profile's, `app_keys` are the keys it
+/// can't unbind. An entry with a problem is reported and left out.
+fn parse_keybinds(
+    text: &str,
+    item: &Item,
+    key_start: usize,
+    app_keys: Option<&HashSet<Chord>>,
+    keybinds: &mut Keybinds,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut report = |start, severity, message| {
+        report_at(text, diagnostics, start, severity, message);
+    };
+    let Some(entries) = item.as_table_like() else {
+        report(
+            key_start,
+            Severity::Error,
+            "`keybind` is a section, like [keybind] followed by \"cmd+k\" = \"find\"".to_owned(),
+        );
+        return;
+    };
+    for (name, value) in entries.iter() {
+        let start = entries
+            .get_key_value(name)
+            .and_then(|(key, _)| key.span())
+            .map_or(key_start, |span| span.start);
+        let value_start = value.span().map_or(start, |span| span.start);
+        let shown = name.escape_debug();
+        let Some(chord) = Chord::parse(name) else {
+            report(
+                start,
+                Severity::Error,
+                format!(
+                    "`{shown}` isn't a key: write modifiers (cmd, ctrl, alt, shift) and one \
+                     key, like \"cmd+shift+k\" (ignored)"
+                ),
+            );
+            continue;
+        };
+        let bound = match binding(value) {
+            Ok(bound) => bound,
+            Err(problem) => {
+                report(
+                    value_start,
+                    Severity::Error,
+                    format!("`{shown}`: {problem}, found {}", describe(value)),
+                );
+                continue;
+            }
+        };
+        if app_keys.is_some() && matches!(bound, Some(Bound::Action(_))) {
+            report(
+                value_start,
+                Severity::Warning,
+                format!(
+                    "`{shown}`: profiles can only send text or use \"none\"; app actions go in \
+                     the top-level [keybind] (ignored)"
+                ),
+            );
+        } else if bound.is_none() && app_keys.is_some_and(|keys| keys.contains(&chord)) {
+            report(
+                value_start,
+                Severity::Warning,
+                format!(
+                    "`{shown}` is an app shortcut, the same in every profile: unbind it in the \
+                     top-level [keybind] (ignored)"
+                ),
+            );
+        } else if keybinds.iter().any(|(other, _)| *other == chord) {
+            report(
+                start,
+                Severity::Warning,
+                format!("`{shown}` is the same key as an earlier line (ignored)"),
+            );
+        } else {
+            if let Some(instead) = keys::without_shifted_symbol(chord) {
+                report(
+                    start,
+                    Severity::Warning,
+                    format!(
+                        "`{shown}` is typed with Shift on a US keyboard, so it doesn't match \
+                         there: write `{instead}`"
+                    ),
+                );
+            }
+            keybinds.push((chord, bound));
+        }
+    }
+}
+
+/// An action's name, `{ text = "…" }`, or `"none"` (`None`).
+fn binding(item: &Item) -> Result<Option<Bound>, String> {
+    if let Some(name) = item.as_str() {
+        if name == "none" {
+            return Ok(None);
+        }
+        return ACTIONS
+            .iter()
+            .find(|action| **action == name)
+            .map(|&action| Some(Bound::Action(action)))
+            .ok_or_else(|| {
+                "expected an action's name (see Conch's README) or \"none\"".to_owned()
+            });
+    }
+    item.as_table_like()
+        .filter(|table| table.len() == 1)
+        .and_then(|table| table.get("text"))
+        .and_then(Item::as_str)
+        .filter(|text| !text.is_empty())
+        .map(|text| Some(Bound::Text(text.to_owned())))
+        .ok_or_else(|| "expected an action's name, { text = \"…\" } or \"none\"".to_owned())
 }
 
 /// A non-empty string without control characters.
@@ -554,20 +728,14 @@ fn parse_profiles(
     text: &str,
     item: &Item,
     key_start: usize,
+    app_keys: &HashSet<Chord>,
     profiles: &mut Vec<Profile>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let mut report = |start: usize, severity: Severity, message: String| {
-        let (line, column) = line_column(text, start);
-        diagnostics.push(Diagnostic {
-            line,
-            column,
-            severity,
-            message,
-        });
-    };
     let Some(sections) = item.as_table_like() else {
-        report(
+        report_at(
+            text,
+            diagnostics,
             key_start,
             Severity::Error,
             "`profile` is for sections like [profile.work]".to_owned(),
@@ -581,7 +749,9 @@ fn parse_profiles(
             .map_or(key_start, |span| span.start);
         let bad_name = name.is_empty() || name.chars().any(char::is_control) || name.trim() != name;
         if bad_name {
-            report(
+            report_at(
+                text,
+                diagnostics,
                 section_start,
                 Severity::Error,
                 format!(
@@ -593,7 +763,9 @@ fn parse_profiles(
             continue;
         }
         let Some(options) = section.as_table_like() else {
-            report(
+            report_at(
+                text,
+                diagnostics,
                 section_start,
                 Severity::Error,
                 format!("`profile.{}` must be a section", name.escape_debug()),
@@ -609,6 +781,20 @@ fn parse_profiles(
                 .get_key_value(key)
                 .and_then(|(k, _)| k.span())
                 .map_or(section_start, |span| span.start);
+            if key == "keybind" {
+                parse_keybinds(
+                    text,
+                    value,
+                    start,
+                    Some(app_keys),
+                    &mut profile.keybinds,
+                    diagnostics,
+                );
+                continue;
+            }
+            let mut report = |start, severity, message| {
+                report_at(text, diagnostics, start, severity, message);
+            };
             match set_profile_option(&mut profile, key, value) {
                 Ok(true) => {}
                 Ok(false) => report(
@@ -616,7 +802,8 @@ fn parse_profiles(
                     Severity::Warning,
                     format!(
                         "unknown profile option `{}` (ignored; profiles can set font-family, \
-                         font-size, theme, command, working-directory and env)",
+                         font-size, theme, command, working-directory, env, keybind-preset and \
+                         keybind)",
                         key.escape_debug()
                     ),
                 ),
@@ -629,6 +816,23 @@ fn parse_profiles(
         }
         profiles.push(profile);
     }
+}
+
+/// Adds a diagnostic about the byte offset `start` of the file.
+fn report_at(
+    text: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    start: usize,
+    severity: Severity,
+    message: String,
+) {
+    let (line, column) = line_column(text, start);
+    diagnostics.push(Diagnostic {
+        line,
+        column,
+        severity,
+        message,
+    });
 }
 
 /// Sets one profile option: `Ok(false)` if there's no such option, the reason if the value is
@@ -648,6 +852,7 @@ fn set_profile_option(profile: &mut Profile, key: &str, item: &Item) -> Result<b
             profile.working_directory = Some(folder.to_owned());
         }
         "env" => profile.env = env(item)?,
+        "keybind-preset" => profile.keybind_preset = Some(keybind_preset(item)?),
         _ => return Ok(false),
     }
     Ok(true)

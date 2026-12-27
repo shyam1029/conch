@@ -6,6 +6,16 @@ All notable changes to Conch are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **Keyboard:** every shortcut can be changed with `[keybind]` in the config file, and iTerm2's
+  Natural Text Editing keys (⌥←/⌥→ by word, ⌘←/⌘→ to the ends of the line, ⌥⌫ and ⌘⌫ to delete)
+  are now on by default. They work inside full-screen programs too, as in iTerm2 and Ghostty
+  (⌘← sends ^A, the tmux prefix for some people; ⌥← sends `ESC b`); programs using the kitty
+  keyboard protocol get the raw keys, and `keybind-preset = "none"` turns them off, globally or
+  per profile. Rebinding copy, paste or select-all moves them in the find field too, and the Edit
+  menu no longer has "Paste and Match Style".
+
 ## [0.3.0] - 2026-12-27
 
 Command blocks: Conch knows where each command, its output and its exit status are. Jump between
