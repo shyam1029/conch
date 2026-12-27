@@ -227,7 +227,7 @@ fn clear(
 }
 
 /// The cell under (`x`, `y`) pixels, clamped to the grid (drags continue outside the view).
-fn cell_ref(
+pub(crate) fn cell_ref(
     terminal: &Terminal,
     geometry: MouseGeometry,
     x: f32,
@@ -252,7 +252,7 @@ fn cell_ref(
 }
 
 /// The cell at (`col`, `row`) in the coordinates `tag` names (viewport or screen).
-fn grid_ref(
+pub(crate) fn grid_ref(
     terminal: &Terminal,
     tag: sys::GhosttyPointTag,
     col: u16,

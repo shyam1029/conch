@@ -11,6 +11,8 @@ All notable changes to Conch are listed here. The format follows
 - **Shell integration:** the login shell reports where each prompt, command and output starts
   (OSC 133) and which folder it's in (OSC 7), with nothing to set up for zsh, fish and bash 4+
   (macOS's `/bin/bash` needs one line, see the README). `shell-integration = "none"` turns it off.
+- **Commands:** ⌘↑ / ⌘↓ jump between prompts, Select Output (⌘⇧A) selects the last command's
+  output, and Copy Command / Copy Output are in the Edit and right-click menus.
 
 ## [0.2.0] - 2026-12-26
 

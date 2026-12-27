@@ -93,6 +93,8 @@ macOS's built-in `/bin/bash` (3.2) can't be set up automatically. Add this line 
 | ⌘⇧[ / ⌘⇧] / ⌘1–9 | Previous / next / a numbered tab |
 | ⌘F, ⌘G / ⌘⇧G | Find, next / previous match |
 | ⌘C / ⌘V / ⌘A | Copy / paste / select all |
+| ⌘↑ / ⌘↓ | Previous / next command (with shell integration) |
+| ⌘⇧A | Select the last command's output |
 | ⌘+ / ⌘− / ⌘0 | Bigger / smaller / normal text (this terminal) |
 | ⌘, / ⌘⇧, | Open / reload the config file |
 

@@ -107,9 +107,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use conch_pty::{Pty, WindowSize};
+    use conch_vt::GridSize;
 
     use super::*;
-    use crate::login_shell_with;
+    use crate::{Session, Which, login_shell_with};
 
     fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         pairs
@@ -247,6 +248,47 @@ mod tests {
         found
     }
 
+    /// `shell` started as Conch does, with `files` in a temporary home (returned too) and only
+    /// `env` (and `PATH`) from outside. `~` in a value of `env` is that home.
+    fn shell_command(
+        name: &str,
+        shell: &str,
+        files: &[(&str, &str)],
+        env: &[(&str, &str)],
+    ) -> (PathBuf, Command) {
+        let home = PathBuf::from(format!("/tmp/conch-si-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for (file, text) in files {
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+            std::fs::write(path, text).expect("dotfile");
+        }
+        let home_str = home.to_str().expect("utf-8");
+        let mut pairs = vec![
+            ("SHELL".to_owned(), shell.to_owned()),
+            ("HOME".to_owned(), home_str.to_owned()),
+            ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
+        ];
+        pairs.extend(
+            env.iter()
+                .map(|&(k, v)| (k.to_owned(), v.replace('~', home_str))),
+        );
+        let env: Vec<(OsString, OsString)> =
+            pairs.iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let mut command = login_shell_with(env.clone());
+        // Nothing of the real user's environment gets in.
+        for (name, _) in std::env::vars_os() {
+            if name != "PATH" && !command.get_envs().any(|(key, _)| key == name) {
+                command.env_remove(name);
+            }
+        }
+        command.envs(env.clone());
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shell-integration");
+        let scripts = scripts.canonicalize().expect("the scripts folder");
+        inject(&mut command, &scripts, env);
+        (home, command)
+    }
+
     /// A real shell in a terminal, with a temporary home, and what it has printed.
     struct Shell {
         pty: Pty,
@@ -264,40 +306,9 @@ mod tests {
     }
 
     impl Shell {
-        /// Starts `shell` as Conch does, with `files` in its home and only `env` (and `PATH`)
-        /// from outside. `~` in a value of `env` is the temporary home.
+        /// Starts `shell` (see [`shell_command`]).
         fn start(name: &str, shell: &str, files: &[(&str, &str)], env: &[(&str, &str)]) -> Self {
-            let home = PathBuf::from(format!("/tmp/conch-si-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&home);
-            for (file, text) in files {
-                let path = home.join(file);
-                std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
-                std::fs::write(path, text).expect("dotfile");
-            }
-            let home_str = home.to_str().expect("utf-8");
-            let mut pairs = vec![
-                ("SHELL".to_owned(), shell.to_owned()),
-                ("HOME".to_owned(), home_str.to_owned()),
-                ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
-            ];
-            pairs.extend(
-                env.iter()
-                    .map(|&(k, v)| (k.to_owned(), v.replace('~', home_str))),
-            );
-            let env: Vec<(OsString, OsString)> =
-                pairs.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            let mut command = login_shell_with(env.clone());
-            // Nothing of the real user's environment gets in.
-            for (name, _) in std::env::vars_os() {
-                if name != "PATH" && !command.get_envs().any(|(key, _)| key == name) {
-                    command.env_remove(name);
-                }
-            }
-            command.envs(env.clone());
-            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shell-integration");
-            let scripts = scripts.canonicalize().expect("the scripts folder");
-            inject(&mut command, &scripts, env);
-
+            let (home, command) = shell_command(name, shell, files, env);
             let pty = Pty::spawn(
                 command,
                 WindowSize {
@@ -408,6 +419,41 @@ mod tests {
 
     const ZSHRC: &str = "setopt nounset\nautoload -Uz add-zsh-hook\nMINE=from-zshrc\n\
         precmd() { print -n \"[pc:$?]\" }\nframework() { PS1='X> ' }\nadd-zsh-hook precmd framework\n";
+
+    /// The whole way: a real zsh with our script, and the session's command log.
+    #[test]
+    fn a_zsh_command_is_logged() {
+        let Some(zsh) = installed(&["/bin/zsh"]) else {
+            return;
+        };
+        let (home, command) = shell_command("log", zsh, &[(".zshrc", "PS1='X> '\n")], &[]);
+        let session = Session::spawn(command, GridSize { cols: 80, rows: 24 }).expect("session");
+        let until = |what: &str, ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ready() {
+                assert!(Instant::now() < deadline, "no {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("prompt", &|| {
+            !session.commands().expect("commands").is_empty()
+        });
+        session.write_input("echo hi\r").expect("input");
+        until("finished command", &|| {
+            let commands = session.commands().expect("commands");
+            commands.iter().any(|command| command.finished.is_some())
+        });
+        let commands = session.commands().expect("commands");
+        let ran: Vec<_> = commands.iter().filter(|c| c.output_row.is_some()).collect();
+        assert_eq!(ran.len(), 1);
+        assert_eq!(ran[0].exit_code, Some(0));
+        let text = session.command_text(Which::Last).expect("command");
+        assert_eq!(text.as_deref(), Some("echo hi"));
+        let output = session.output_text(Which::Last).expect("output");
+        assert_eq!(output.as_deref(), Some("hi"));
+        drop(session);
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     #[test]
     fn zsh_marks_prompts_commands_and_folders() {

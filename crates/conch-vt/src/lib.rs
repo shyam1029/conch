@@ -15,6 +15,7 @@ mod render;
 mod screen_text;
 mod search;
 mod selection;
+mod semantic;
 mod terminal;
 pub mod unicode;
 
@@ -27,6 +28,7 @@ pub use render::{
     RenderState, Rgb, Row, Rows, Style, Underline, UpdateError, UpdatingRenderState,
 };
 pub use search::{SearchMatch, SearchMut, SearchStatus};
+pub use semantic::{ScreenPoint, SemanticEvent, SemanticKind, TrackedRef};
 pub use terminal::{
     CursorPosition, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND, GridSize, MAX_TITLE_BYTES,
     SCROLLBACK_MAX_BYTES, ScrollTo, Scrollbar, Terminal, TerminalColors,

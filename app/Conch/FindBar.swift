@@ -75,6 +75,19 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         return button
     }
 
+    /// ⌘↑ / ⌘↓ move the cursor in the field: the Edit menu's command items would otherwise
+    /// take them, even while disabled.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let editor = field.currentEditor(), window?.firstResponder === editor,
+            event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+            event.keyCode == 126 || event.keyCode == 125
+        {
+            editor.keyDown(with: event)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override var wantsUpdateLayer: Bool { true }
 
     /// The background and border follow the appearance (light / dark).

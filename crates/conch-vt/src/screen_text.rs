@@ -61,8 +61,16 @@ impl Terminal {
         let Some(selection) = self.selection() else {
             return Ok(None);
         };
+        self.format_selection(&selection)
+    }
+
+    /// The text of `selection`, a snapshot taken from this terminal since its last change.
+    pub(crate) fn format_selection(
+        &self,
+        selection: &sys::GhosttySelection,
+    ) -> Result<Option<String>, Error> {
         let formatter = Formatter::new(self)?;
-        formatter.select(&selection)?;
+        formatter.select(selection)?;
         let bytes = formatter.format()?;
         // Only blank cells selected: nothing to copy (an empty copy would wipe the clipboard).
         if bytes.is_empty() {
