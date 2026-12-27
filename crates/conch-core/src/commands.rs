@@ -3,9 +3,12 @@
 //! was, and how it ended.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use conch_vt::{MouseGeometry, ScreenPoint, SemanticEvent, SemanticKind, Terminal, TrackedRef};
+use conch_vt::{
+    BlockStatus, CommandBlock, GridSize, MouseGeometry, ScreenPoint, SemanticEvent, SemanticKind,
+    Terminal, TrackedRef,
+};
 
 /// The most commands remembered. Each keeps tracked places, and every one of those makes a resize
 /// slower (500 commands: milliseconds; 10,000: seconds), while anything a program prints can
@@ -14,6 +17,58 @@ const MAX_COMMANDS: usize = 500;
 
 /// The most rows of typed text read back as a command line.
 const MAX_TYPED_ROWS: u32 = 200;
+
+/// Shorter commands don't show how long they took.
+const SHOWN_DURATION: Duration = Duration::from_secs(1);
+
+/// A command that finished (see [`crate::Session::take_finished_commands`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedCommand {
+    /// Its command line, if it could be read.
+    pub command: Option<String>,
+    /// Its exit status, if the shell sent one.
+    pub exit_code: Option<i32>,
+    /// How long it ran.
+    pub duration: Duration,
+}
+
+/// `duration` as people read it, rounded down: `1.2s`, `12s`, `3m 05s`, `1h 02m`.
+pub fn format_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    match seconds {
+        0..10 => format!("{seconds}.{}s", duration.subsec_millis() / 100),
+        10..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+/// The last row of the newest command, whose prompt is at `prompt`: where it ended, or the
+/// cursor's while it runs. A row the cursor only moved to the start of has nothing of it.
+fn newest_end_row(entry: &Entry, terminal: &Terminal, prompt: ScreenPoint) -> u32 {
+    let cursor = || {
+        Some(ScreenPoint {
+            y: u32::try_from(terminal.scrollback_rows()).ok()? + u32::from(terminal.cursor().y),
+            x: terminal.cursor().x,
+        })
+    };
+    let end = entry
+        .end
+        .as_ref()
+        .and_then(|end| terminal.ref_point(end))
+        .or_else(cursor)
+        .unwrap_or(prompt);
+    if end.x == 0 {
+        end.y.saturating_sub(1)
+    } else {
+        end.y
+    }
+}
+
+/// The duration a command's block shows, if it took long enough to matter.
+fn shown_duration(duration: Duration) -> Option<String> {
+    (duration >= SHOWN_DURATION).then(|| format_duration(duration))
+}
 
 /// Which command to act on.
 #[derive(Debug, Clone, Copy)]
@@ -74,14 +129,117 @@ impl Entry {
     }
 }
 
+/// What the blocks in the viewport depend on: while it stays the same, so do they.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Layout {
+    /// Bumped on every change to the log.
+    generation: u64,
+    alternate_screen: bool,
+    size: GridSize,
+    offset: u64,
+    total: u64,
+    cursor_row: u16,
+    /// An empty cursor row isn't part of a block.
+    cursor_at_start: bool,
+    /// Moves when rows scroll away without the counts above changing (no or full scrollback).
+    newest_prompt: Option<u32>,
+}
+
 /// A session's commands, oldest first (so also top to bottom).
 #[derive(Debug, Default)]
 pub(crate) struct CommandLog {
     entries: VecDeque<Entry>,
     last_id: u64,
+    /// Changes to the log so far.
+    generation: u64,
+    /// Commands that finished and haven't been taken (taken after every write).
+    finished: Vec<FinishedCommand>,
 }
 
 impl CommandLog {
+    /// Takes the commands that finished since the last call.
+    pub(crate) fn take_finished(&mut self) -> Vec<FinishedCommand> {
+        std::mem::take(&mut self.finished)
+    }
+
+    /// The [`Layout`] as things are now; cheap, so the blocks are only worked out when it
+    /// changes.
+    pub(crate) fn layout(&self, terminal: &Terminal) -> Layout {
+        let bar = terminal.scrollbar();
+        let cursor = terminal.cursor();
+        Layout {
+            generation: self.generation,
+            alternate_screen: terminal.alternate_screen(),
+            size: terminal.size(),
+            offset: bar.offset,
+            total: bar.total,
+            cursor_row: cursor.y,
+            cursor_at_start: cursor.x == 0,
+            newest_prompt: self
+                .entries
+                .back()
+                .and_then(|entry| terminal.ref_point(&entry.prompt))
+                .map(|point| point.y),
+        }
+    }
+
+    /// The blocks in the viewport, top to bottom; none on the alternate screen.
+    ///
+    /// Walks from the newest command back, and stops at the first that reaches the viewport's
+    /// top: older ones are all above it.
+    pub(crate) fn blocks(&self, terminal: &Terminal) -> Vec<CommandBlock> {
+        let mut blocks = Vec::new();
+        if terminal.alternate_screen() {
+            return blocks;
+        }
+        let first = u32::try_from(terminal.scrollbar().offset).unwrap_or(u32::MAX);
+        let last = first.saturating_add(u32::from(terminal.size().rows).saturating_sub(1));
+        let row = |screen_row: u32| u16::try_from(screen_row - first).unwrap_or(u16::MAX);
+        // The prompt row of the command after the one being looked at.
+        let mut next_prompt: Option<u32> = None;
+        for entry in self.entries.iter().rev() {
+            // Trimmed from scrollback, and so is everything older.
+            let Some(prompt) = terminal.ref_point(&entry.prompt) else {
+                break;
+            };
+            let next = next_prompt.replace(prompt.y);
+            if prompt.y > last {
+                continue;
+            }
+            let bottom = next
+                .map_or_else(
+                    || newest_end_row(entry, terminal, prompt),
+                    |next| next.saturating_sub(1),
+                )
+                .max(prompt.y);
+            if bottom >= first {
+                let status = entry
+                    .ran()
+                    .then(|| match (entry.finished, entry.exit_code) {
+                        (Some(_), Some(0)) => BlockStatus::Succeeded,
+                        (Some(_), Some(_)) => BlockStatus::Failed,
+                        (None, _) if next.is_none() => BlockStatus::Running,
+                        _ => BlockStatus::Finished,
+                    });
+                blocks.push(CommandBlock {
+                    top: row(prompt.y.max(first)),
+                    bottom: row(bottom.min(last)),
+                    prompt_visible: prompt.y >= first,
+                    status,
+                    duration: entry
+                        .started
+                        .zip(entry.finished)
+                        .and_then(|(start, end)| shown_duration(end - start)),
+                });
+            }
+            if prompt.y <= first {
+                break;
+            }
+        }
+        blocks.reverse();
+        blocks
+    }
+
     /// Writes program output to the terminal, logging the command steps it reports.
     pub(crate) fn write(&mut self, terminal: &mut Terminal, bytes: &[u8]) {
         terminal.write_observed(bytes, |terminal, event| self.apply(terminal, event));
@@ -93,6 +251,7 @@ impl CommandLog {
     }
 
     fn apply(&mut self, terminal: &Terminal, event: SemanticEvent) {
+        self.generation += 1;
         if event.kind == SemanticKind::Reset {
             self.entries.clear();
             return;
@@ -127,7 +286,13 @@ impl CommandLog {
                 {
                     entry.end = Some(place);
                     entry.exit_code = event.exit_code;
-                    entry.finished = Some(Instant::now());
+                    let now = Instant::now();
+                    entry.finished = Some(now);
+                    self.finished.push(FinishedCommand {
+                        command: entry.command_line.clone(),
+                        exit_code: event.exit_code,
+                        duration: entry.started.map_or_default(|start| now - start),
+                    });
                 }
             }
             SemanticKind::PromptStart | SemanticKind::Reset => {}
@@ -370,9 +535,9 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use conch_vt::{GridSize, MouseGeometry, Terminal};
+    use conch_vt::{BlockStatus, CommandBlock, GridSize, MouseGeometry, ScrollTo, Terminal};
 
-    use super::{CommandLog, MAX_COMMANDS};
+    use super::{CommandLog, MAX_COMMANDS, format_duration, shown_duration};
     use crate::{Session, Which};
 
     const SIZE: GridSize = GridSize { cols: 40, rows: 10 };
@@ -646,5 +811,164 @@ mod tests {
         let session = session(PROMPT);
         assert_eq!(session.commands().expect("commands").len(), 1);
         assert!(!session.has_commands());
+    }
+
+    /// The bytes of one command: its prompt, the line "c", `lines` lines of output, and its end.
+    fn bytes(lines: usize, end: &str) -> String {
+        format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07c\r\n\x1b]133;C\x07{}{end}",
+            "out\r\n".repeat(lines)
+        )
+    }
+
+    fn logged(input: &str) -> (CommandLog, Terminal) {
+        let mut terminal = Terminal::new(SIZE.cols, SIZE.rows).expect("terminal");
+        let mut log = CommandLog::default();
+        log.write(&mut terminal, input.as_bytes());
+        (log, terminal)
+    }
+
+    fn summary(blocks: &[CommandBlock]) -> Vec<(u16, u16, bool, Option<BlockStatus>)> {
+        blocks
+            .iter()
+            .map(|b| (b.top, b.bottom, b.prompt_visible, b.status))
+            .collect()
+    }
+
+    #[test]
+    fn blocks_cover_each_command_up_to_the_next_prompt_with_its_status() {
+        let (log, terminal) = logged(&format!(
+            "{}{}{}\x1b]133;A\x07$ ",
+            bytes(1, "\x1b]133;D;0\x07"),
+            bytes(2, "\x1b]133;D;1\x07"),
+            bytes(0, "\x1b]133;D\x07"),
+        ));
+        assert_eq!(
+            summary(&log.blocks(&terminal)),
+            [
+                (0, 1, true, Some(BlockStatus::Succeeded)),
+                (2, 4, true, Some(BlockStatus::Failed)),
+                (5, 5, true, Some(BlockStatus::Finished)),
+                (6, 6, true, None),
+            ]
+        );
+        assert!(
+            log.blocks(&terminal).iter().all(|b| b.duration.is_none()),
+            "under a second"
+        );
+    }
+
+    #[test]
+    fn the_newest_command_reaches_its_last_row_with_content() {
+        let (log, terminal) = logged(&bytes(2, ""));
+        assert_eq!(
+            summary(&log.blocks(&terminal)),
+            [(0, 2, true, Some(BlockStatus::Running))],
+            "the empty row the cursor is on isn't part of it"
+        );
+        let (log, terminal) = logged(&bytes(2, "partial"));
+        assert_eq!(log.blocks(&terminal)[0].bottom, 3);
+        let (log, terminal) = logged(&bytes(1, "\x1b]133;D;0\x07"));
+        assert_eq!(log.blocks(&terminal)[0].bottom, 1);
+    }
+
+    #[test]
+    fn only_blocks_in_the_viewport_are_listed_and_one_can_span_into_it() {
+        // Rows: 0..=1 the first, 2..=17 the long one, 18.. the last; 10 rows are visible.
+        let (log, mut terminal) = logged(&format!(
+            "{}{}{}",
+            bytes(1, "\x1b]133;D;0\x07"),
+            bytes(15, "\x1b]133;D;1\x07"),
+            bytes(3, "\x1b]133;D;0\x07"),
+        ));
+        let top = terminal.scrollbar().offset;
+        assert_eq!(top, 13);
+        assert_eq!(
+            summary(&log.blocks(&terminal)),
+            [
+                (0, 4, false, Some(BlockStatus::Failed)),
+                (5, 8, true, Some(BlockStatus::Succeeded)),
+            ]
+        );
+        terminal.scroll_viewport(ScrollTo::Top);
+        assert_eq!(
+            summary(&log.blocks(&terminal)),
+            [
+                (0, 1, true, Some(BlockStatus::Succeeded)),
+                (2, 9, true, Some(BlockStatus::Failed)),
+            ]
+        );
+    }
+
+    #[test]
+    fn there_are_no_blocks_on_the_alternate_screen() {
+        let (mut log, mut terminal) = logged(&bytes(1, "\x1b]133;D;0\x07"));
+        log.write(&mut terminal, b"\x1b[?1049h");
+        assert_eq!(log.blocks(&terminal).len(), 0);
+    }
+
+    #[test]
+    fn finished_commands_are_handed_out_once() {
+        let (mut log, _terminal) = logged(&bytes(1, "\x1b]133;D;3\x07"));
+        let finished = log.take_finished();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].command.as_deref(), Some("c"));
+        assert_eq!(finished[0].exit_code, Some(3));
+        assert_eq!(log.take_finished().len(), 0);
+    }
+
+    #[test]
+    fn durations_are_formatted_by_size() {
+        for (ms, text) in [
+            (1_200, "1.2s"),
+            (9_990, "9.9s"),
+            (12_900, "12s"),
+            (185_000, "3m 05s"),
+            (3_720_000, "1h 02m"),
+        ] {
+            assert_eq!(format_duration(Duration::from_millis(ms)), text);
+        }
+    }
+
+    #[test]
+    fn only_a_second_or_more_is_worth_showing() {
+        assert_eq!(shown_duration(Duration::from_millis(999)), None);
+        assert_eq!(
+            shown_duration(Duration::from_secs(1)).as_deref(),
+            Some("1.0s")
+        );
+    }
+
+    #[test]
+    fn the_layout_changes_only_with_what_the_blocks_depend_on() {
+        let (mut log, mut terminal) = logged(&bytes(1, ""));
+        let mut last = log.layout(&terminal);
+        let mut changed = |log: &CommandLog, terminal: &Terminal| {
+            let now = log.layout(terminal);
+            std::mem::replace(&mut last, now) != log.layout(terminal)
+        };
+        assert!(!changed(&log, &terminal));
+        log.write(&mut terminal, b"x");
+        assert!(changed(&log, &terminal), "the cursor left the row's start");
+        log.write(&mut terminal, b"yz");
+        assert!(!changed(&log, &terminal), "nothing the blocks show moved");
+        log.write(&mut terminal, b"\r\n");
+        assert!(changed(&log, &terminal), "the cursor's row");
+        log.write(&mut terminal, b"\x1b]133;D;0\x07");
+        assert!(changed(&log, &terminal), "the log");
+        log.write(&mut terminal, b"\x1b[?1049h");
+        assert!(changed(&log, &terminal), "the alternate screen");
+    }
+
+    #[test]
+    fn the_layout_changes_when_output_scrolls_without_scrollback() {
+        let (mut log, mut terminal) = logged("");
+        terminal.set_scrollback_lines(0);
+        log.write(&mut terminal, bytes(12, "").as_bytes());
+        log.write(&mut terminal, b"\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        let before = log.layout(&terminal);
+        // The rows move up; offset, total and cursor row stay as they were.
+        log.write(&mut terminal, b"\x1b[s\x1b[S\x1b[u");
+        assert_ne!(log.layout(&terminal), before);
     }
 }

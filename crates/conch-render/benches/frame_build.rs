@@ -10,7 +10,7 @@ use std::hint::black_box;
 
 use conch_font::{CellMetrics, GlyphCache, SyntheticSource};
 use conch_render::{CellGrid, FrameBuilder, FrameOptions};
-use conch_vt::{RenderState, Terminal};
+use conch_vt::{BlockStatus, CommandBlock, RenderState, Terminal};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 /// A large window, like a full-screen terminal on a laptop.
@@ -44,6 +44,29 @@ fn full_screen() -> Vec<u8> {
     out.into_bytes()
 }
 
+/// A screen of two-row commands (a short prompt line, a line of output), and their blocks:
+/// every other one failed, all with a duration.
+fn screen_of_commands() -> (Vec<u8>, Vec<CommandBlock>) {
+    let mut out = String::from("\x1b[0m\x1b[2J");
+    let mut blocks = Vec::new();
+    for top in (0..ROWS).step_by(2) {
+        let _ = write!(out, "\x1b[{};1H$ cargo build --release", top + 1);
+        let _ = write!(out, "\x1b[{};1H   Compiling conch v0.2.0", top + 2);
+        blocks.push(CommandBlock {
+            top,
+            bottom: top + 1,
+            prompt_visible: true,
+            status: Some(if top % 4 == 0 {
+                BlockStatus::Failed
+            } else {
+                BlockStatus::Succeeded
+            }),
+            duration: Some("1m 05s".to_owned()),
+        });
+    }
+    (out.into_bytes(), blocks)
+}
+
 /// Runs one render-state update, keeping the state in `slot` between iterations.
 fn update(terminal: &mut Terminal, slot: &mut Option<RenderState>) -> RenderState {
     let state = slot.take().expect("state present");
@@ -70,6 +93,23 @@ fn bench(c: &mut Criterion) {
     // Warm the glyph cache, as it is after the first frame.
     builder.build(&grid, &mut glyphs, &FrameOptions::default());
     c.bench_function("frame_build/full_screen_200x60", |b| {
+        b.iter(|| {
+            black_box(
+                builder
+                    .build(black_box(&grid), &mut glyphs, &FrameOptions::default())
+                    .glyphs
+                    .len(),
+            )
+        });
+    });
+
+    let (screen, blocks) = screen_of_commands();
+    terminal.write(&screen);
+    let mut state = update(&mut terminal, &mut slot);
+    grid.update(&mut state);
+    builder.set_command_blocks(blocks);
+    builder.build(&grid, &mut glyphs, &FrameOptions::default());
+    c.bench_function("frame_build/commands_200x60", |b| {
         b.iter(|| {
             black_box(
                 builder

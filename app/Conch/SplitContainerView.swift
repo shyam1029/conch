@@ -123,6 +123,13 @@ final class SplitContainerView: NSView {
         update()
     }
 
+    /// Ends another pane's zoom, so `terminal`'s pane is on screen.
+    func unzoom(unless terminal: TerminalView) {
+        guard let zoomed, zoomed != ObjectIdentifier(terminal) else { return }
+        self.zoomed = nil
+        update()
+    }
+
     private func add(_ terminal: TerminalView) {
         let pane = PaneView(terminal: terminal)
         pane.dimColor = dimColor

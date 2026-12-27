@@ -186,6 +186,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Secure Keyboard Entry, switched on only while Conch is the active app.
     let secureInput = SecureInputController()
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch ends, so a click on a notification that opens the app is delivered.
+        TerminalNotifications.shared.start()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Already active at launch: activation may have happened before this delegate was told.
         if NSApp.isActive {

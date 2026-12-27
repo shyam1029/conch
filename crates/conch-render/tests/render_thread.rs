@@ -8,7 +8,7 @@ use conch_font::{CellMetrics, GlyphCache, GlyphSource, SyntheticSource};
 use conch_render::{
     Frame, GpuError, RenderConfig, RenderMsg, RenderSender, RenderThread, Surface, render_channel,
 };
-use conch_vt::{GridSize, RenderState, Terminal};
+use conch_vt::{CommandBlock, GridSize, RenderState, Terminal};
 
 const CELL: CellMetrics = CellMetrics {
     width: 8,
@@ -558,4 +558,34 @@ fn ligatures_can_be_turned_off_and_on() {
     h.sender.send(RenderMsg::Ligatures(false));
     h.thread.flush();
     assert_eq!(h.last_frame().glyphs.len(), 4, "each character by itself");
+}
+
+#[test]
+fn command_blocks_are_drawn_with_the_frame_that_follows_them() {
+    let h = harness(Duration::from_secs(3600));
+    h.sender.send(RenderMsg::Resize {
+        width: 80,
+        height: 48,
+        scale: 1.0,
+    });
+    let mut terminal = Terminal::new(10, 3).expect("terminal");
+    terminal.write(b"\x1b[?25l");
+    let state = terminal.take_render_state().expect("render state");
+    let state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    let without = h.last_frame().rects.len();
+    h.sender.send(RenderMsg::CommandBlocks(vec![CommandBlock {
+        top: 1,
+        bottom: 1,
+        prompt_visible: true,
+        status: None,
+        duration: None,
+    }]));
+    // Something else draws a frame meanwhile: still the old text, so no new marks on it.
+    h.sender.send(RenderMsg::Focus(false));
+    h.thread.flush();
+    assert_eq!(h.last_frame().rects.len(), without);
+    let _state = h.send_frame(&mut terminal, state);
+    h.thread.flush();
+    assert_eq!(h.last_frame().rects.len(), without + 1, "the separator");
 }

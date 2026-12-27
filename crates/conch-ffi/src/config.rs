@@ -558,6 +558,7 @@ pub fn terminal_settings(profile: &str) -> TerminalSettings {
             conch_config::OptionAsAlt::Both => conch_vt::OptionAsAlt::Both,
         },
         colors,
+        command_blocks: config.command_blocks,
     }
 }
 

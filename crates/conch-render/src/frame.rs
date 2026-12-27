@@ -9,7 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 
 use conch_font::{AtlasFormat, CellMetrics, FontStyle, GlyphCache, GlyphSource};
-use conch_vt::{CellWidth, CursorStyle, Rgb, Underline};
+use conch_vt::{BlockStatus, CellWidth, Colors, CommandBlock, CursorStyle, Rgb, Underline};
 
 use crate::grid::{CellGrid, GridCell};
 
@@ -81,6 +81,11 @@ pub struct FrameOptions {
     /// Where the terminal area's top-left is in the drawable, in pixels (the padding); rounded to
     /// whole pixels.
     pub origin: [f32; 2],
+    /// Pixels per point, for marks sized in points.
+    pub scale: f32,
+    /// The drawable's width in pixels, for marks across all of it (0: just the text and the
+    /// padding on both sides).
+    pub width: f32,
 }
 
 impl Default for FrameOptions {
@@ -89,6 +94,8 @@ impl Default for FrameOptions {
             cursor_blink_on: true,
             focused: true,
             origin: [0.0, 0.0],
+            scale: 1.0,
+            width: 0.0,
         }
     }
 }
@@ -108,6 +115,8 @@ pub struct FrameBuilder {
     theme: ThemeOverrides,
     /// Search matches on screen (from the find bar).
     search: Vec<conch_vt::SearchMatch>,
+    /// The command blocks on screen (from the shell's marks).
+    blocks: Vec<CommandBlock>,
     /// Shape runs of cells so ligatures show (`font-ligatures`).
     ligatures: bool,
     /// Shaped runs per font style (indexed like [`style_slot`]): run text → glyph IDs, or
@@ -211,6 +220,7 @@ impl FrameBuilder {
             preedit: String::new(),
             theme: ThemeOverrides::default(),
             search: Vec::new(),
+            blocks: Vec::new(),
             ligatures: true,
             shaped_runs: Default::default(),
             row_glyphs: Vec::new(),
@@ -232,6 +242,11 @@ impl FrameBuilder {
     /// Sets the search matches to highlight (empty: none).
     pub fn set_search_matches(&mut self, matches: Vec<conch_vt::SearchMatch>) {
         self.search = matches;
+    }
+
+    /// Sets the command blocks on screen (empty: none).
+    pub fn set_command_blocks(&mut self, blocks: Vec<CommandBlock>) {
+        self.blocks = blocks;
     }
 
     /// Sets the theme's selection and cursor-text colours.
@@ -305,6 +320,25 @@ impl FrameBuilder {
         });
 
         let search = search_rows(&self.search, size.cols, size.rows);
+        let blocks: &[CommandBlock] = &self.blocks;
+        // The whole drawable: pixels short of another column are on the right.
+        let full_width = options.width.max(2.0 * ox + f32::from(size.cols) * cw);
+        // Behind the cells' own backgrounds (and the selection).
+        let failed_tint = rgba(tinted(colors.red, default_background, 8), 1.0);
+        frame.rects.extend(
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.status == Some(BlockStatus::Failed)
+                        && block.prompt_visible
+                        && block.top < size.rows
+                })
+                .map(|block| RectInstance {
+                    origin: [0.0, oy + f32::from(block.top) * ch],
+                    size: [full_width, ch],
+                    color: failed_tint,
+                }),
+        );
         push_backgrounds(
             &mut frame.rects,
             grid,
@@ -314,6 +348,16 @@ impl FrameBuilder {
             default_background,
             &self.theme,
             &search,
+        );
+        push_block_marks(
+            &mut frame.rects,
+            blocks,
+            &colors,
+            size.rows,
+            [ox, oy],
+            ch,
+            full_width,
+            options.scale,
         );
 
         if let Some(target) = cursor {
@@ -397,6 +441,7 @@ impl FrameBuilder {
             }
         }
         self.row_glyphs = shaped;
+        self.draw_durations(grid, glyphs, [ox, oy], &search, &preedit, split_at);
         self.draw_preedit(
             &preedit,
             glyphs,
@@ -406,6 +451,72 @@ impl FrameBuilder {
         );
         self.frame.needs_redraw = glyphs.needs_reset();
         &self.frame
+    }
+
+    /// How long each finished command took, at the right of its prompt row, only over blank
+    /// cells with a blank cell on each side: further left if something is there (a right-hand
+    /// prompt), and not at all without room.
+    fn draw_durations<S: GlyphSource>(
+        &mut self,
+        grid: &CellGrid,
+        glyphs: &mut GlyphCache<S>,
+        [ox, oy]: [f32; 2],
+        search: &SearchRows,
+        preedit: &PreeditLayout,
+        cursor: Option<(u16, u16)>,
+    ) {
+        let (cw, ch) = (self.cell.width as f32, self.cell.height as f32);
+        let size = grid.size();
+        let colors = grid.colors();
+        let color = rgba(
+            tinted(colors.foreground, colors.background, DIM_PERCENT),
+            1.0,
+        );
+        for block in &self.blocks {
+            let y = block.top;
+            let Some(text) = &block.duration else {
+                continue;
+            };
+            if !block.prompt_visible || y >= size.rows {
+                continue;
+            }
+            let blank = |x: u16| {
+                let cell = grid.cell(x, y);
+                matches!(cell.text.as_str(), "" | " ")
+                    && cell.width == CellWidth::Narrow
+                    && cell.bg.is_none()
+                    && !cell.selected
+                    && !cell.style.inverse()
+                    && !cell.style.strikethrough()
+                    && cell.style.underline() == Underline::None
+                    && search_at(search, x, y).is_none()
+                    && !preedit.covers(x, y)
+                    && cursor != Some((x, y))
+            };
+            let length = u16::try_from(text.len()).unwrap_or(u16::MAX);
+            let Some(last_start) = size.cols.checked_sub(length) else {
+                continue;
+            };
+            let Some(start) = (0..=last_start).rev().find(|&start| {
+                (start.saturating_sub(1)..size.cols.min(start + length + 1)).all(blank)
+            }) else {
+                continue;
+            };
+            for (x, c) in (start..).zip(text.chars()) {
+                let span = Span {
+                    origin: [ox + f32::from(x) * cw, oy + f32::from(y) * ch],
+                    width: cw,
+                    height: ch,
+                    wide: false,
+                };
+                let mut bytes = [0; 4];
+                if c != ' '
+                    && let Some(glyph) = glyphs.glyph(c.encode_utf8(&mut bytes), FontStyle::Regular)
+                {
+                    self.frame.glyphs.push(place(glyph, span, color));
+                }
+            }
+        }
     }
 
     /// Fills `shaped` with the shaped glyph for each cell of row `y` (`None`: drawn by itself):
@@ -625,6 +736,82 @@ fn push_backgrounds(
                 run_color = bg;
             }
         }
+    }
+}
+
+/// Width of a command's status bar, in points.
+const BAR_POINTS: f32 = 2.5;
+/// How much of the foreground the separator and the dim marks have, in percent.
+const SEPARATOR_PERCENT: u16 = 15;
+const DIM_PERCENT: u16 = 40;
+
+/// `percent` of `over` on `under`.
+fn tinted(over: Rgb, under: Rgb, percent: u16) -> Rgb {
+    let channel = |over: u8, under: u8| {
+        let mixed = (u16::from(over) * percent + u16::from(under) * (100 - percent) + 50) / 100;
+        u8::try_from(mixed).unwrap_or(u8::MAX)
+    };
+    Rgb {
+        r: channel(over.r, under.r),
+        g: channel(over.g, under.g),
+        b: channel(over.b, under.b),
+    }
+}
+
+/// Each command block's separator (a one-pixel line above its prompt, except on the first
+/// visible row) and status bar (in the padding, or over the first column if that's too narrow).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the frame's geometry and the blocks to mark"
+)]
+fn push_block_marks(
+    rects: &mut Vec<RectInstance>,
+    blocks: &[CommandBlock],
+    colors: &Colors,
+    rows: u16,
+    [ox, oy]: [f32; 2],
+    ch: f32,
+    full_width: f32,
+    scale: f32,
+) {
+    let (foreground, background) = (colors.foreground, colors.background);
+    let separator = rgba(tinted(foreground, background, SEPARATOR_PERCENT), 1.0);
+    let dim = tinted(foreground, background, DIM_PERCENT);
+    let bar = (BAR_POINTS * scale).round().max(1.0);
+    let x = if ox >= bar {
+        ((ox - bar) / 2.0).floor()
+    } else {
+        ox
+    };
+    for block in blocks.iter().filter(|block| block.top < rows) {
+        let top = oy + f32::from(block.top) * ch;
+        if block.prompt_visible && block.top > 0 {
+            rects.push(RectInstance {
+                origin: [0.0, top],
+                size: [full_width, 1.0],
+                color: separator,
+            });
+        }
+        let Some(status) = block.status else {
+            continue;
+        };
+        let color = match status {
+            BlockStatus::Succeeded => colors.green,
+            BlockStatus::Failed => colors.red,
+            BlockStatus::Running | BlockStatus::Finished => dim,
+        };
+        let height = f32::from(block.bottom.min(rows - 1).saturating_sub(block.top) + 1) * ch;
+        // Under the separator, a gap keeps it apart from the bar above.
+        let gap = if block.prompt_visible && block.top > 0 {
+            scale.round().max(1.0)
+        } else {
+            0.0
+        };
+        rects.push(RectInstance {
+            origin: [x, top + gap],
+            size: [bar, height - gap],
+            color: rgba(color, 1.0),
+        });
     }
 }
 
@@ -1551,5 +1738,142 @@ mod tests {
         // Without stripping, ESC and the newline would take cells of their own.
         let frame = with_preedit(b"", "a\u{1b}b\nc");
         assert_eq!(frame.rects[0].size[0], 24.0, "three cells: a, b, c");
+    }
+
+    fn block(top: u16, bottom: u16, status: Option<BlockStatus>) -> CommandBlock {
+        CommandBlock {
+            top,
+            bottom,
+            prompt_visible: true,
+            status,
+            duration: None,
+        }
+    }
+
+    /// A 10 x 3 frame of `input` (cursor hidden) with `blocks`, padded by `pad` pixels.
+    fn with_blocks(input: &str, blocks: Vec<CommandBlock>, pad: f32, scale: f32) -> Frame {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, format!("\x1b[?25l{input}").as_bytes());
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_command_blocks(blocks);
+        let options = FrameOptions {
+            origin: [pad, pad],
+            scale,
+            ..FrameOptions::default()
+        };
+        builder.build(&grid, &mut glyphs, &options).clone()
+    }
+
+    fn gray(level: u8) -> [f32; 4] {
+        rgba(
+            Rgb {
+                r: level,
+                g: level,
+                b: level,
+            },
+            1.0,
+        )
+    }
+
+    #[test]
+    fn blocks_have_a_separator_a_status_bar_and_tint_failures() {
+        let colors = grid(10, 3, b"").colors();
+        let blocks = vec![
+            block(0, 0, Some(BlockStatus::Succeeded)),
+            block(1, 2, Some(BlockStatus::Failed)),
+        ];
+        let frame = with_blocks("", blocks, 8.0, 2.0);
+        let tint = rgba(tinted(colors.red, colors.background, 8), 1.0);
+        assert_eq!(
+            frame.rects,
+            vec![
+                rect(0.0, 24.0, 96.0, 16.0, tint),
+                rect(1.0, 8.0, 5.0, 16.0, rgba(colors.green, 1.0)),
+                rect(0.0, 24.0, 96.0, 1.0, gray(38)),
+                // Starts below its separator's row edge, apart from the bar above.
+                rect(1.0, 26.0, 5.0, 30.0, rgba(colors.red, 1.0)),
+            ],
+            "no separator on the first visible row"
+        );
+    }
+
+    #[test]
+    fn without_padding_the_bar_covers_the_edge_of_the_first_column() {
+        let blocks = vec![
+            block(0, 0, Some(BlockStatus::Running)),
+            block(1, 1, Some(BlockStatus::Finished)),
+            block(2, 2, None),
+        ];
+        let frame = with_blocks("", blocks, 0.0, 1.0);
+        assert_eq!(
+            frame.rects,
+            vec![
+                rect(0.0, 0.0, 3.0, 16.0, gray(102)),
+                rect(0.0, 16.0, 80.0, 1.0, gray(38)),
+                rect(0.0, 17.0, 3.0, 15.0, gray(102)),
+                rect(0.0, 32.0, 80.0, 1.0, gray(38)),
+            ],
+            "a waiting prompt has no bar"
+        );
+    }
+
+    #[test]
+    fn a_block_cut_off_above_has_only_its_bar() {
+        let mut cut = block(0, 1, Some(BlockStatus::Failed));
+        cut.prompt_visible = false;
+        cut.duration = Some("2.0s".to_owned());
+        let frame = with_blocks("", vec![cut], 0.0, 1.0);
+        assert_eq!(frame.rects.len(), 1, "{:?}", frame.rects);
+        assert!(
+            frame.glyphs.is_empty(),
+            "the duration belongs to the prompt row"
+        );
+    }
+
+    /// The columns the duration "1.2s" is drawn in, on a row showing `input`.
+    fn duration_columns(input: &str) -> Vec<u16> {
+        let mut timed = block(0, 0, None);
+        timed.duration = Some("1.2s".to_owned());
+        let text = with_blocks(input, Vec::new(), 0.0, 1.0).glyphs.len();
+        let frame = with_blocks(input, vec![timed], 0.0, 1.0);
+        frame.glyphs[text..]
+            .iter()
+            .map(|g| {
+                assert_eq!(g.color, gray(102));
+                (0..10)
+                    .rfind(|&x| f32::from(x) * 8.0 <= g.origin[0])
+                    .expect("on a cell")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_duration_is_drawn_only_over_blank_cells() {
+        assert_eq!(duration_columns("$ ls"), [6, 7, 8, 9], "right-aligned");
+        // A right-hand prompt in the last two columns: left of it, with a space between.
+        assert_eq!(duration_columns("$\x1b[9Grp"), [3, 4, 5, 6]);
+        // A coloured background counts as taken, as does a wide character's second cell.
+        assert_eq!(duration_columns("$\x1b[10G\x1b[41m \x1b[0m"), [4, 5, 6, 7]);
+        assert_eq!(duration_columns("$\x1b[9G\u{4e16}"), [3, 4, 5, 6]);
+        assert!(duration_columns("$ echo hi").is_empty(), "no room");
+    }
+
+    #[test]
+    fn separators_and_tints_reach_the_drawables_right_edge() {
+        let mut glyphs = GlyphCache::new(SyntheticSource::new(CELL));
+        let grid = grid(10, 3, b"\x1b[?25l");
+        let mut builder = FrameBuilder::new(CELL);
+        builder.set_command_blocks(vec![block(1, 1, Some(BlockStatus::Failed))]);
+        let options = FrameOptions {
+            width: 87.0, // 7 px more than the 10 columns
+            ..FrameOptions::default()
+        };
+        let frame = builder.build(&grid, &mut glyphs, &options);
+        let full = frame
+            .rects
+            .iter()
+            .filter(|r| (r.size[0] - 87.0).abs() < 0.5)
+            .count();
+        assert_eq!(full, 2, "{:?}", frame.rects);
     }
 }

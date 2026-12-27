@@ -24,18 +24,19 @@ mod commands;
 mod error;
 mod finder;
 mod folder;
+mod notices;
 mod scroll;
 mod session;
 mod shell;
 mod shell_integration;
 
-pub use commands::{CommandSnapshot, Which};
+pub use commands::{CommandSnapshot, FinishedCommand, Which, format_duration};
 pub use error::SessionError;
 pub use finder::{HighlightSink, SearchState};
 pub use scroll::ScrollAccumulator;
 pub use session::{
-    Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session, SessionResizer,
-    TerminalSettings,
+    BlockSink, Event, FrameSink, PasteOutcome, RenderStateReturn, ScrollEvent, Session,
+    SessionResizer, TerminalSettings,
 };
 pub use shell::{login_shell, login_shell_with, program_with};
 pub use shell_integration::inject;

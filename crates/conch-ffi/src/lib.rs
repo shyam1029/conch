@@ -87,6 +87,28 @@ mod ffi {
         fn config_profile_program(profile: &str) -> String;
         #[swift_bridge(swift_name = "configRestoreWindows")]
         fn config_restore_windows() -> bool;
+        #[swift_bridge(swift_name = "configNotifyAfter")]
+        fn config_notify_after() -> f64;
+        #[swift_bridge(swift_name = "configProgramNotifications")]
+        fn config_program_notifications() -> bool;
+    }
+
+    extern "Rust" {
+        type FinishedNotice;
+
+        fn command(&self) -> String;
+        #[swift_bridge(swift_name = "exitCode")]
+        fn exit_code(&self) -> Option<i32>;
+        fn seconds(&self) -> f64;
+        #[swift_bridge(swift_name = "durationText")]
+        fn duration_text(&self) -> String;
+    }
+
+    extern "Rust" {
+        type ProgramNotification;
+
+        fn title(&self) -> String;
+        fn body(&self) -> String;
     }
 
     extern "Rust" {
@@ -117,6 +139,10 @@ mod ffi {
         fn poll_exit_code(&mut self) -> Option<i32>;
         #[swift_bridge(swift_name = "applyConfig")]
         fn apply_config(&mut self);
+        #[swift_bridge(swift_name = "takeFinishedCommand")]
+        fn take_finished_command(&mut self) -> Option<FinishedNotice>;
+        #[swift_bridge(swift_name = "takeNotification")]
+        fn take_notification(&mut self) -> Option<ProgramNotification>;
         fn title(&self) -> String;
         fn find(&self, text: String);
         #[swift_bridge(swift_name = "findNext")]
@@ -216,7 +242,7 @@ mod surface;
 
 pub use config::ConfigReport;
 pub use ffi::{CursorRect, WindowSize};
-pub use surface::TerminalSurface;
+pub use surface::{FinishedNotice, ProgramNotification, TerminalSurface};
 
 impl TerminalSurface {
     /// The Swift initializer: `TerminalSurface(layerPtr, widthPx, heightPx, scale, profile,
@@ -321,6 +347,16 @@ fn config_profile_program(profile: &str) -> String {
 /// Swift: `configRestoreWindows()`: whether to reopen the windows at launch.
 fn config_restore_windows() -> bool {
     config::current().restore_windows
+}
+
+/// Swift: `configNotifyAfter()`: `notify-after`, in seconds (0 is off).
+fn config_notify_after() -> f64 {
+    config::current().notify_after
+}
+
+/// Swift: `configProgramNotifications()`.
+fn config_program_notifications() -> bool {
+    config::current().program_notifications
 }
 
 /// Swift: `configConfirmPaste()`.
