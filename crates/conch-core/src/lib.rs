@@ -52,6 +52,12 @@ mod tests {
 
     #[test]
     fn version_matches_cargo_manifest() {
-        assert_eq!(VERSION, "0.2.0");
+        // The workspace's version (the crate inherits it), so a release only changes Cargo.toml.
+        let manifest = include_str!("../../../Cargo.toml");
+        let expected = format!("version = \"{VERSION}\"");
+        assert!(
+            manifest.lines().any(|line| line.trim() == expected),
+            "{VERSION} isn't the workspace version"
+        );
     }
 }
