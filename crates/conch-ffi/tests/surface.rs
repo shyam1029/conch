@@ -451,3 +451,33 @@ fn a_surface_finds_text() {
     surface.end_find();
     assert!(eventually(|| surface.search_total() == 0));
 }
+
+#[test]
+fn commands_are_copied_selected_and_found_under_the_pointer() {
+    if !has_gpu() {
+        return;
+    }
+    let surface = TerminalSurface::start_with(
+        CAMetalLayer::new(),
+        800,
+        480,
+        2.0,
+        sh(
+            "printf '\\033]133;A\\007$ \\033]133;B\\007ls\\r\\n\\033]133;C\\007file\\r\\n'; sleep 5",
+        ),
+    );
+    assert!(screen_shows(&surface, "file"));
+    assert!(eventually(|| surface.has_commands()));
+    // 0 is the last command.
+    assert_eq!(surface.command_text(0).as_deref(), Some("ls"));
+    assert_eq!(surface.output_text(0).as_deref(), Some("file"));
+    let command = surface.command_at(20.0, 20.0);
+    assert_ne!(command, 0);
+    assert_eq!(surface.command_text(command).as_deref(), Some("ls"));
+    assert_eq!(surface.command_at(20.0, 460.0), command, "still running");
+    surface.select_output();
+    assert!(eventually(
+        || surface.selection_text().as_deref() == Some("file")
+    ));
+    surface.jump_to_prompt(-1);
+}

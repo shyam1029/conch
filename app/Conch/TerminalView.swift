@@ -329,6 +329,7 @@ final class TerminalView: NSView {
     }
 
     private func poll() {
+        updateCommandAvailability()
         syncVisibility()
         if !reportedFirstFrame, let surface, surface.framesPresented() > 0 {
             reportedFirstFrame = true
@@ -345,6 +346,19 @@ final class TerminalView: NSView {
         if let code = surface?.pollExitCode() {
             end()
             onExit?(code)
+        }
+    }
+
+    /// Keeps the Edit menu's command items enabled or not for the focused terminal.
+    private func updateCommandAvailability() {
+        guard let surface, let window, window.isKeyWindow else { return }
+        // The focused terminal speaks for its window; with none focused (the find field),
+        // there's nothing to act on.
+        let focused = window.firstResponder
+        guard focused === self || !(focused is TerminalView) else { return }
+        let available = focused === self && surface.hasCommands()
+        if CommandAvailability.shared.hasCommands != available {
+            CommandAvailability.shared.hasCommands = available
         }
     }
 
@@ -541,6 +555,18 @@ extension TerminalView {
             }
             return true
         }
+        // The command shortcuts are taken here, before the menus: SwiftUI refreshes a menu item
+        // only when its menu opens, so a stale disabled one would swallow the key. A program
+        // using the kitty keyboard protocol gets them itself, as it did before they existed;
+        // the shell at its prompt doesn't (fish 4 turns the protocol on there).
+        if let shortcut = commandShortcut(event, flags) {
+            if surface?.kittyKeyboardFlags() ?? 0 != 0 && surface?.atPrompt() != true {
+                keyDown(with: event)
+            } else {
+                shortcut(nil)
+            }
+            return true
+        }
         // ⌘= (⌘+ without Shift on many layouts) makes text bigger too; the menu item is ⌘+.
         if flags.intersection([.command, .shift, .option, .control]) == .command,
             event.charactersIgnoringModifiers == "="
@@ -549,6 +575,17 @@ extension TerminalView {
             return true
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// What ⌘↑, ⌘↓ or ⌘⇧A does; `nil` for any other key.
+    private func commandShortcut(_ event: NSEvent, _ flags: NSEvent.ModifierFlags) -> ((Any?) -> Void)? {
+        switch (flags.intersection([.command, .shift, .option, .control]), event.keyCode) {
+        case (.command, 126): jumpToPreviousCommand  // Up
+        case (.command, 125): jumpToNextCommand  // Down
+        case ([.command, .shift], _) where event.charactersIgnoringModifiers?.lowercased() == "a":
+            selectCommandOutput
+        default: nil
+        }
     }
 
     /// Commands the input system derives from keys (moveLeft:, insertNewline:…) aren't used:
@@ -630,7 +667,11 @@ extension TerminalView: NSMenuItemValidation {
     func copySelection() {
         // Asks for the text directly: `hasSelection()` can lag the mouse events just sent (a fast
         // double click), while this request is queued behind them. It waits at most 500 ms.
-        guard let text = surface?.selectionText()?.toString(), !text.isEmpty else { return }
+        put(onPasteboard: surface?.selectionText()?.toString())
+    }
+
+    private func put(onPasteboard text: String?) {
+        guard let text, !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
         guard pasteboard.string(forType: .string) != text else { return }
@@ -698,6 +739,41 @@ extension TerminalView: NSMenuItemValidation {
     }
 }
 
+// MARK: - Commands
+
+/// The commands the shell ran (with shell integration).
+extension TerminalView {
+    /// Edit > Jump to Previous Command (⌘↑).
+    @objc func jumpToPreviousCommand(_ sender: Any?) {
+        surface?.jumpToPrompt(-1)
+    }
+
+    /// Edit > Jump to Next Command (⌘↓).
+    @objc func jumpToNextCommand(_ sender: Any?) {
+        surface?.jumpToPrompt(1)
+    }
+
+    /// Edit > Select Output (⌘⇧A): what the last command printed.
+    @objc func selectCommandOutput(_ sender: Any?) {
+        surface?.selectOutput()
+    }
+
+    /// Edit > Copy Command (the last one), or the context menu's (the clicked one).
+    @objc func copyCommand(_ sender: Any?) {
+        put(onPasteboard: surface?.commandText(Self.command(of: sender))?.toString())
+    }
+
+    /// Edit > Copy Output, or the context menu's, like `copyCommand`.
+    @objc func copyCommandOutput(_ sender: Any?) {
+        put(onPasteboard: surface?.outputText(Self.command(of: sender))?.toString())
+    }
+
+    /// The command a context-menu item is for; 0 (the last one) from the Edit menu.
+    private static func command(of sender: Any?) -> UInt64 {
+        (sender as? NSMenuItem)?.representedObject as? UInt64 ?? 0
+    }
+}
+
 // MARK: - Mouse
 
 extension TerminalView {
@@ -758,6 +834,14 @@ extension TerminalView {
         _ = add("Copy", #selector(copy(_:)), "c", target: self)
         _ = add("Paste", #selector(paste(_:)), "v", target: self)
         _ = add("Select All", #selector(selectAll(_:)), "a", target: self)
+        let position = pixelPosition(of: event)
+        let command = surface?.commandAt(position.x, position.y) ?? 0
+        if command != 0 {
+            menu.addItem(.separator())
+            add("Copy Command", #selector(copyCommand(_:)), "", target: self).representedObject = command
+            add("Copy Output", #selector(copyCommandOutput(_:)), "", target: self)
+                .representedObject = command
+        }
         menu.addItem(.separator())
         _ = add("Split Right", #selector(TerminalWindowController.splitRight(_:)), "d", target: controller)
         let down = add(

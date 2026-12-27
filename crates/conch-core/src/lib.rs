@@ -20,6 +20,7 @@
 //! # Ok::<(), conch_core::SessionError>(())
 //! ```
 
+mod commands;
 mod error;
 mod finder;
 mod folder;
@@ -28,6 +29,7 @@ mod session;
 mod shell;
 mod shell_integration;
 
+pub use commands::{CommandSnapshot, Which};
 pub use error::SessionError;
 pub use finder::{HighlightSink, SearchState};
 pub use scroll::ScrollAccumulator;

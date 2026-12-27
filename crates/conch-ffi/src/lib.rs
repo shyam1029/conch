@@ -189,6 +189,20 @@ mod ffi {
         );
         #[swift_bridge(swift_name = "selectAll")]
         fn select_all(&self);
+        #[swift_bridge(swift_name = "jumpToPrompt")]
+        fn jump_to_prompt(&self, by: i32);
+        #[swift_bridge(swift_name = "hasCommands")]
+        fn has_commands(&self) -> bool;
+        #[swift_bridge(swift_name = "atPrompt")]
+        fn at_prompt(&self) -> bool;
+        #[swift_bridge(swift_name = "commandAt")]
+        fn command_at(&self, x_px: f64, y_px: f64) -> u64;
+        #[swift_bridge(swift_name = "selectOutput")]
+        fn select_output(&self);
+        #[swift_bridge(swift_name = "commandText")]
+        fn command_text(&self, command: u64) -> Option<String>;
+        #[swift_bridge(swift_name = "outputText")]
+        fn output_text(&self, command: u64) -> Option<String>;
         fn autoscroll(&self, x_px: f64, y_px: f64, modifier_flags: u64);
         #[swift_bridge(swift_name = "mouseTracking")]
         fn mouse_tracking(&self) -> bool;

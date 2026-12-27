@@ -63,6 +63,8 @@ struct ConchApp: App {
                     .keyboardShortcut("g", modifiers: .command)
                 Button("Find Previous") { keyTerminalWindow()?.findPrevious(nil) }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
+                Divider()
+                CommandItems()
             }
             CommandMenu("Shell") {
                 // Sent to the key window's controller (its window's next responder).
@@ -131,6 +133,36 @@ struct ConchApp: App {
                 SecureKeyboardEntryToggle(controller: appDelegate.secureInput)
             }
         }
+    }
+}
+
+/// Whether the focused terminal has commands, which it keeps current: SwiftUI's menu items
+/// aren't asked through `validateMenuItem`.
+@MainActor @Observable
+final class CommandAvailability {
+    static let shared = CommandAvailability()
+    var hasCommands = false
+}
+
+/// The Edit menu's items for the shell's commands, sent to the focused terminal. A view, so they
+/// follow `CommandAvailability`.
+private struct CommandItems: View {
+    var body: some View {
+        Group {
+            Button("Jump to Previous Command") {
+                send(#selector(TerminalView.jumpToPreviousCommand(_:)))
+            }
+            .keyboardShortcut(.upArrow, modifiers: .command)
+            Button("Jump to Next Command") {
+                send(#selector(TerminalView.jumpToNextCommand(_:)))
+            }
+            .keyboardShortcut(.downArrow, modifiers: .command)
+            Button("Select Output") { send(#selector(TerminalView.selectCommandOutput(_:))) }
+                .keyboardShortcut("a", modifiers: [.command, .shift])
+            Button("Copy Output") { send(#selector(TerminalView.copyCommandOutput(_:))) }
+            Button("Copy Command") { send(#selector(TerminalView.copyCommand(_:))) }
+        }
+        .disabled(!CommandAvailability.shared.hasCommands)
     }
 }
 

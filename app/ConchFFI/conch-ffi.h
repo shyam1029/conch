@@ -84,6 +84,13 @@ void __swift_bridge__$TerminalSurface$mouse_event(void* self, uint8_t action, ui
 void __swift_bridge__$TerminalSurface$scroll(void* self, double delta_y, bool precise, bool momentum, bool began, uint64_t modifier_flags, double x_px, double y_px);
 void __swift_bridge__$TerminalSurface$scroll_sideways(void* self, double delta_x, bool precise, bool momentum, bool began, uint64_t modifier_flags, double x_px, double y_px);
 void __swift_bridge__$TerminalSurface$select_all(void* self);
+void __swift_bridge__$TerminalSurface$jump_to_prompt(void* self, int32_t by);
+bool __swift_bridge__$TerminalSurface$has_commands(void* self);
+bool __swift_bridge__$TerminalSurface$at_prompt(void* self);
+uint64_t __swift_bridge__$TerminalSurface$command_at(void* self, double x_px, double y_px);
+void __swift_bridge__$TerminalSurface$select_output(void* self);
+void* __swift_bridge__$TerminalSurface$command_text(void* self, uint64_t command);
+void* __swift_bridge__$TerminalSurface$output_text(void* self, uint64_t command);
 void __swift_bridge__$TerminalSurface$autoscroll(void* self, double x_px, double y_px, uint64_t modifier_flags);
 bool __swift_bridge__$TerminalSurface$mouse_tracking(void* self);
 uint8_t __swift_bridge__$TerminalSurface$kitty_keyboard_flags(void* self);

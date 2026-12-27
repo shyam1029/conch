@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use conch_core::{Event, PasteOutcome, ScrollAccumulator, ScrollEvent, Session};
+use conch_core::{Event, PasteOutcome, ScrollAccumulator, ScrollEvent, Session, Which};
 use conch_font::{CellMetrics, CoreTextSource, FontSet, GlyphCache, GlyphSource};
 use conch_render::{
     BlinkTimer, Frame, GpuContext, GpuError, LayerSurface, RenderConfig, RenderMsg, RenderSender,
@@ -566,6 +566,62 @@ impl TerminalSurface {
         }
     }
 
+    /// Scrolls to the previous (`by` -1) or next (1) shell prompt.
+    pub fn jump_to_prompt(&self, by: i32) {
+        if let Ok(running) = &self.running {
+            let _ = running.session.jump_to_prompt(by as isize);
+        }
+    }
+
+    /// Whether the cursor is at the shell's prompt (then ⌘↑ / ⌘↓ / ⌘⇧A are Conch's even if
+    /// the shell uses the kitty keyboard protocol, as fish 4 does), without waiting.
+    pub fn at_prompt(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.at_prompt())
+    }
+
+    /// Whether a command has run that can be acted on, without waiting (for enabling menus).
+    pub fn has_commands(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_ok_and(|running| running.session.has_commands())
+    }
+
+    /// The command that has run at (`x_px`, `y_px`) pixels from the view's top-left, as the
+    /// number [`command_text`](Self::command_text) and [`output_text`](Self::output_text) take;
+    /// 0 for none.
+    pub fn command_at(&self, x_px: f64, y_px: f64) -> u64 {
+        let Ok(running) = &self.running else { return 0 };
+        let geometry = self.stats.geometry();
+        let (x, y) = (pixel(x_px, geometry.width), pixel(y_px, geometry.height));
+        running
+            .session
+            .command_at(x, y, geometry)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    /// Selects the last command's output (Edit > Select Output).
+    pub fn select_output(&self) {
+        if let Ok(running) = &self.running {
+            let _ = running.session.select_output(Which::Last);
+        }
+    }
+
+    /// The command line of `command` (see [`command_at`](Self::command_at); 0 for the last one).
+    pub fn command_text(&self, command: u64) -> Option<String> {
+        let running = self.running.as_ref().ok()?;
+        running.session.command_text(which(command)).ok().flatten()
+    }
+
+    /// What `command` printed (0 for the last one), or `None` if nothing.
+    pub fn output_text(&self, command: u64) -> Option<String> {
+        let running = self.running.as_ref().ok()?;
+        running.session.output_text(which(command)).ok().flatten()
+    }
+
     /// While the left button drags a selection with the pointer past the top or bottom of the
     /// view (`y_px` outside it, in pixels from its top): scrolls one to five rows that way,
     /// further the further out the pointer is, and extends the selection. Called repeatedly
@@ -945,6 +1001,15 @@ fn pixel(value: f64, size: u32) -> f32 {
         0.0
     };
     value
+}
+
+/// The command a number from Swift means.
+fn which(command: u64) -> Which {
+    if command == 0 {
+        Which::Last
+    } else {
+        Which::Id(command)
+    }
 }
 
 /// The shell convention: the exit code, or 128 + the signal number.

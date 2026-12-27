@@ -21,6 +21,7 @@ use conch_vt::{
 };
 
 use crate::SessionError;
+use crate::commands::{CommandLog, CommandSnapshot, Which};
 
 /// Cell size in pixels passed to libghostty-vt on resize. Placeholder until the renderer (M1)
 /// knows the real font metrics; it only matters for image protocols and pixel size reports.
@@ -159,6 +160,9 @@ pub enum Event {
     Error(io::Error),
 }
 
+/// A question about the command log; it sends its own answer.
+type CommandQuestion = Box<dyn FnOnce(&CommandLog, &Terminal) + Send>;
+
 /// A message to the IO thread. Everything the IO thread does starts with one of these, from the
 /// [`Session`] handle or from the reader thread, and they're handled strictly in arrival order.
 enum Message {
@@ -183,6 +187,12 @@ enum Message {
     Autoscroll(i32, MouseEvent, MouseGeometry),
     /// A sideways scroll (columns in `lines`), for a program tracking the mouse.
     ScrollSideways(ScrollEvent, MouseGeometry),
+    /// Scroll to an earlier (negative) or later prompt.
+    JumpToPrompt(isize),
+    /// Select a command's output.
+    SelectOutput(Which),
+    /// A question about the commands run; it sends its own answer.
+    ReadCommands(CommandQuestion),
     /// Scrolling to route (wheel events, arrow keys or the scrollback).
     Scroll(ScrollEvent, MouseGeometry),
     /// A request for the viewport's place in the scrollback.
@@ -240,6 +250,10 @@ pub struct Session {
     selected: Arc<AtomicBool>,
     /// Whether the program tracks the mouse, kept current by the IO thread.
     mouse_tracking: Arc<AtomicBool>,
+    /// Whether there are commands to act on, kept current by the IO thread.
+    has_commands: Arc<AtomicBool>,
+    /// Whether the cursor is at the shell's prompt, kept current by the IO thread.
+    at_prompt: Arc<AtomicBool>,
     /// The kitty keyboard protocol flags the program set, kept current by the IO thread.
     kitty_flags: Arc<AtomicU8>,
     /// The title a program set, kept current by the IO thread (read without waiting).
@@ -303,6 +317,8 @@ impl Session {
         let writer = Writer::spawn(pty.writer()?, event_sender.clone())?;
         let selected = Arc::new(AtomicBool::new(false));
         let mouse_tracking = Arc::new(AtomicBool::new(false));
+        let has_commands = Arc::new(AtomicBool::new(false));
+        let at_prompt = Arc::new(AtomicBool::new(false));
         let kitty_flags = Arc::new(AtomicU8::new(0));
         let title = Arc::new(Mutex::new(None));
         let pwd = Arc::new(Mutex::new(None));
@@ -321,6 +337,8 @@ impl Session {
             let shared = Shared {
                 selected: Arc::clone(&selected),
                 mouse_tracking: Arc::clone(&mouse_tracking),
+                has_commands: Arc::clone(&has_commands),
+                at_prompt: Arc::clone(&at_prompt),
                 kitty_flags: Arc::clone(&kitty_flags),
                 title: Arc::clone(&title),
                 pwd: Arc::clone(&pwd),
@@ -345,6 +363,8 @@ impl Session {
             io_thread: Some(io_thread),
             selected,
             mouse_tracking,
+            has_commands,
+            at_prompt,
             kitty_flags,
             title,
             pwd,
@@ -422,6 +442,99 @@ impl Session {
     /// [`SessionError::Closed`] if the IO thread has stopped.
     pub fn select_all(&self) -> Result<(), SessionError> {
         self.send(Message::SelectAll)
+    }
+
+    /// Scrolls up to the previous prompt (`by` -1) or down to the next (1), as far as the shell
+    /// marked its prompts. Nothing on the alternate screen.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn jump_to_prompt(&self, by: isize) -> Result<(), SessionError> {
+        self.send(Message::JumpToPrompt(by))
+    }
+
+    /// Selects the output of a command, if it printed anything.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn select_output(&self, which: Which) -> Result<(), SessionError> {
+        self.send(Message::SelectOutput(which))
+    }
+
+    /// The text a command printed; `None` if there's no such command or it printed nothing.
+    /// Waits briefly for the IO thread's answer, as [`selection_text`](Self::selection_text) does.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn output_text(&self, which: Which) -> Result<Option<String>, SessionError> {
+        self.read_commands(move |log, terminal| log.output_text(terminal, which))
+    }
+
+    /// The command line of a command (see [`output_text`](Self::output_text) for the rest).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn command_text(&self, which: Which) -> Result<Option<String>, SessionError> {
+        self.read_commands(move |log, terminal| log.command_text(terminal, which))
+    }
+
+    /// The [`id`](CommandSnapshot::id) of the command that has run at (`x`, `y`) pixels from the
+    /// view's top-left.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn command_at(
+        &self,
+        x: f32,
+        y: f32,
+        geometry: MouseGeometry,
+    ) -> Result<Option<u64>, SessionError> {
+        let which = Which::At { x, y, geometry };
+        self.read_commands(move |log, terminal| log.id(terminal, which))
+    }
+
+    /// The commands still in the history, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::Closed`] if the IO thread has stopped.
+    pub fn commands(&self) -> Result<Vec<CommandSnapshot>, SessionError> {
+        self.read_commands(|log, terminal| Some(log.snapshot(terminal)))
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Whether a command has run that can be acted on (not on the alternate screen), without
+    /// waiting for the IO thread (for enabling menu items).
+    pub fn has_commands(&self) -> bool {
+        self.has_commands.load(Ordering::Relaxed)
+    }
+
+    /// Whether the cursor is at the shell's prompt (from its OSC 133 marks), as of the output
+    /// processed so far: then the shell, not a program it started, is reading the keyboard.
+    pub fn at_prompt(&self) -> bool {
+        self.at_prompt.load(Ordering::Relaxed)
+    }
+
+    /// Asks the IO thread about the command log; `None` also if it doesn't answer in time.
+    fn read_commands<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&CommandLog, &Terminal) -> Option<T> + Send + 'static,
+    ) -> Result<Option<T>, SessionError> {
+        let (reply, answer) = mpsc::channel();
+        self.send(Message::ReadCommands(Box::new(move |log, terminal| {
+            // The requester may have given up waiting; then the answer is simply dropped.
+            let _ = reply.send(ask(log, terminal));
+        })))?;
+        match answer.recv_timeout(SELECTION_WAIT) {
+            Ok(answer) => Ok(answer),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
+        }
     }
 
     /// While a selection is being dragged with the pointer past the top or bottom: scrolls by
@@ -1218,6 +1331,8 @@ fn apply_scroll(
 struct Shared {
     selected: Arc<AtomicBool>,
     mouse_tracking: Arc<AtomicBool>,
+    has_commands: Arc<AtomicBool>,
+    at_prompt: Arc<AtomicBool>,
     kitty_flags: Arc<AtomicU8>,
     title: Arc<Mutex<Option<String>>>,
     pwd: Arc<Mutex<Option<String>>>,
@@ -1270,6 +1385,8 @@ fn io_loop(
     // Where the left button's press went, so its drags and release follow it whatever Shift or
     // the program's mouse mode do meanwhile.
     let mut grab = Grab::None;
+    // The commands the shell ran.
+    let mut commands = CommandLog::default();
     // The clock for telling double and triple clicks apart.
     let started = Instant::now();
     let mut key_bytes = Vec::new();
@@ -1286,6 +1403,12 @@ fn io_loop(
         shared
             .mouse_tracking
             .store(terminal.mouse_tracking(), Ordering::Relaxed);
+        shared
+            .has_commands
+            .store(commands.has_command(&terminal), Ordering::Relaxed);
+        shared
+            .at_prompt
+            .store(terminal.cursor_at_prompt(), Ordering::Relaxed);
         shared
             .kitty_flags
             .store(terminal.kitty_keyboard_flags(), Ordering::Relaxed);
@@ -1340,6 +1463,7 @@ fn io_loop(
             Message::RenderStateReturned(_)
                 | Message::Scrollbar(_)
                 | Message::SelectionText(_)
+                | Message::ReadCommands(_)
                 | Message::ScreenText(_)
                 | Message::Focus(_)
                 | Message::HighlightSink(_)
@@ -1373,7 +1497,7 @@ fn io_loop(
                     terminal.write(b"\x1b[?2004l");
                 }
                 shell_was_in_front = shell_in_front;
-                terminal.write(&bytes);
+                commands.write(&mut terminal, &bytes);
                 send_replies(&mut terminal, writer, events);
                 changed(&mut renderer, &mut terminal, events);
                 let _ = events.send(Event::Output);
@@ -1428,6 +1552,16 @@ fn io_loop(
                 terminal.select_all();
                 changed(&mut renderer, &mut terminal, events);
             }
+            Message::JumpToPrompt(by) => {
+                terminal.scroll_viewport(ScrollTo::Prompt(by));
+                changed(&mut renderer, &mut terminal, events);
+            }
+            Message::SelectOutput(which) => {
+                if commands.select_output(&mut terminal, which) {
+                    changed(&mut renderer, &mut terminal, events);
+                }
+            }
+            Message::ReadCommands(ask) => ask(&commands, &terminal),
             Message::Autoscroll(lines, event, geometry) => {
                 if grab == Grab::Select && lines != 0 {
                     let rows = isize::try_from(lines).unwrap_or(0);
@@ -2569,6 +2703,25 @@ mod key_tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(session.kitty_keyboard_flags(), 9);
+    }
+
+    #[test]
+    fn the_session_knows_when_the_cursor_is_at_the_prompt() {
+        let wait = |session: &Session, want: bool| {
+            let deadline = Instant::now() + TIMEOUT;
+            while session.at_prompt() != want && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(session.at_prompt(), want);
+        };
+        let session = Session::spawn(
+            sh("printf '\\033]133;A\\007$ \\033]133;B\\007'; sleep 1; \
+                printf '\\033]133;C\\007\\r\\nout\\r\\n'; sleep 5"),
+            SIZE,
+        )
+        .expect("spawn");
+        wait(&session, true);
+        wait(&session, false);
     }
 
     #[test]

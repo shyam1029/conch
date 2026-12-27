@@ -393,6 +393,34 @@ extension TerminalSurfaceRef {
         __swift_bridge__$TerminalSurface$select_all(ptr)
     }
 
+    public func jumpToPrompt(_ by: Int32) {
+        __swift_bridge__$TerminalSurface$jump_to_prompt(ptr, by)
+    }
+
+    public func hasCommands() -> Bool {
+        __swift_bridge__$TerminalSurface$has_commands(ptr)
+    }
+
+    public func atPrompt() -> Bool {
+        __swift_bridge__$TerminalSurface$at_prompt(ptr)
+    }
+
+    public func commandAt(_ x_px: Double, _ y_px: Double) -> UInt64 {
+        __swift_bridge__$TerminalSurface$command_at(ptr, x_px, y_px)
+    }
+
+    public func selectOutput() {
+        __swift_bridge__$TerminalSurface$select_output(ptr)
+    }
+
+    public func commandText(_ command: UInt64) -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$command_text(ptr, command); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func outputText(_ command: UInt64) -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$output_text(ptr, command); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
     public func autoscroll(_ x_px: Double, _ y_px: Double, _ modifier_flags: UInt64) {
         __swift_bridge__$TerminalSurface$autoscroll(ptr, x_px, y_px, modifier_flags)
     }

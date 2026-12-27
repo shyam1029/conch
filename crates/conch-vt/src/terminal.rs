@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use conch_vt_sys as sys;
 
-use crate::{CursorStyle, Error, Rgb};
+use crate::semantic::{self, Released};
+use crate::{CursorStyle, Error, Rgb, SemanticEvent, SemanticKind};
 
 /// A terminal size in cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,9 @@ pub enum ScrollTo {
     Bottom,
     /// By this many rows: negative up (older), positive down.
     Delta(isize),
+    /// By this many shell prompts above (negative) or below the top row; needs shell
+    /// integration.
+    Prompt(isize),
 }
 
 /// The longest title [`Terminal::title`] returns, in bytes (a title is one line in a tab).
@@ -167,16 +171,21 @@ pub struct Terminal {
     pub(crate) selector: Option<crate::selection::Selector>,
     /// The search (find bar), while one is open; freed with the terminal, before it.
     pub(crate) search: Option<crate::search::SearchHandle>,
+    /// Places whose [`TrackedRef`](crate::TrackedRef) was dropped, freed on the next write.
+    pub(crate) released: Arc<Released>,
 }
 
 // SAFETY: libghostty-vt documents that calls on one handle are not thread-safe, but it creates
 // no threads, keeps no thread-local state, and runs callbacks on the calling thread. So a handle
 // may move between threads as long as only one thread uses it at a time. `Terminal` is not `Sync`
 // and mutates only through `&mut self`, which guarantees exactly that. The callback state is plain
-// data (`Vec<u8>`, `bool`, both `Send`), written only during those same exclusive calls. The
+// data (`Vec<u8>`, `bool`, the command events, all `Send`), written only during those same exclusive calls. The
 // selection gesture and search handles it owns move with it and are used only through it, under
 // the same exclusive access.
 unsafe impl Send for Terminal {}
+
+/// Who [`Terminal::write_observed`] hands each command step to.
+type Observer<'a> = dyn FnMut(&Terminal, SemanticEvent) + 'a;
 
 /// What libghostty-vt's callbacks record while a [`Terminal`] call runs.
 #[derive(Debug, Default)]
@@ -185,11 +194,15 @@ struct Callbacks {
     replies: Vec<u8>,
     /// The program has asked the terminal not to draw (synchronized output, [`on_render_hold`]).
     render_hold: bool,
+    /// Command steps reported by the shell ([`on_semantic_prompt`]) and resets ([`on_reset`]).
+    events: Vec<SemanticEvent>,
 }
 
 /// Compile-time checks that the callbacks have exactly the signatures libghostty-vt expects.
 const _: sys::GhosttyTerminalWritePtyFn = Some(on_write_pty);
 const _: sys::GhosttyTerminalRenderHoldFn = Some(on_render_hold);
+const _: sys::GhosttyTerminalResetFn = Some(on_reset);
+const _: sys::GhosttyTerminalSemanticPromptFn = Some(on_semantic_prompt);
 
 impl Terminal {
     /// Creates a terminal of `cols` × `rows` cells with libghostty-vt's default settings.
@@ -220,6 +233,7 @@ impl Terminal {
             after_esc: false,
             selector: None,
             search: None,
+            released: Arc::default(),
         };
         terminal.install_callbacks()?;
         Ok(terminal)
@@ -234,7 +248,7 @@ impl Terminal {
     /// [`reset`](Self::reset)) turns it back on, the way Ghostty restores its configured default.
     pub fn enable_grapheme_clustering(&mut self) {
         self.grapheme_clustering = true;
-        self.write_raw(b"\x1b[?2027h");
+        self.write_raw(b"\x1b[?2027h", &mut None);
     }
 
     /// Feeds bytes to the terminal, exactly as a program wrote them to the pseudo-terminal.
@@ -245,8 +259,23 @@ impl Terminal {
     ///
     /// If the bytes contain queries, their replies are collected for [`Terminal::take_replies`].
     pub fn write(&mut self, bytes: &[u8]) {
+        self.feed(bytes, None);
+    }
+
+    /// [`write`](Self::write), handing each command step to `observe` as soon as it's reported,
+    /// while the screen is still as the shell left it at that mark. (Such events aren't kept for
+    /// [`take_semantic_events`](Self::take_semantic_events).)
+    pub fn write_observed(
+        &mut self,
+        bytes: &[u8],
+        mut observe: impl FnMut(&Terminal, SemanticEvent),
+    ) {
+        self.feed(bytes, Some(&mut observe));
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut observe: Option<&mut Observer<'_>>) {
         if !self.grapheme_clustering || bytes.is_empty() {
-            self.write_raw(bytes);
+            self.write_raw(bytes, &mut observe);
             return;
         }
         // Split the input right after each reset (`ESC c`, including one whose ESC ended the
@@ -254,26 +283,70 @@ impl Terminal {
         // it. (ESC never occurs inside UTF-8 sequences, so the byte pair can't be part of text.)
         let mut rest = bytes;
         if self.after_esc && rest[0] == b'c' {
-            self.write_raw(&rest[..1]);
-            self.write_raw(b"\x1b[?2027h");
+            self.write_raw(&rest[..1], &mut observe);
+            self.write_raw(b"\x1b[?2027h", &mut observe);
             rest = &rest[1..];
         }
         while let Some(at) = rest.windows(2).position(|pair| pair == b"\x1bc") {
-            self.write_raw(&rest[..at + 2]);
-            self.write_raw(b"\x1b[?2027h");
+            self.write_raw(&rest[..at + 2], &mut observe);
+            self.write_raw(b"\x1b[?2027h", &mut observe);
             rest = &rest[at + 2..];
         }
-        self.write_raw(rest);
+        self.write_raw(rest, &mut observe);
         self.after_esc = bytes.last() == Some(&0x1b);
     }
 
-    fn write_raw(&mut self, bytes: &[u8]) {
-        // SAFETY: `self.raw` is a live handle (created in `new`, freed only in `drop`), and
-        // `&mut self` guarantees no other call on it is running. `bytes` is valid for reads of
-        // `bytes.len()` bytes for the whole call, which processes the bytes before returning. The
-        // installed callbacks only record into `Callbacks` and never call back into the terminal,
-        // so the call can't re-enter it.
-        unsafe { sys::ghostty_terminal_vt_write(self.raw.as_ptr(), bytes.as_ptr(), bytes.len()) }
+    /// Writes, pausing after each OSC sequence so a command step it reported gets the cursor's
+    /// place as it was then.
+    fn write_raw(&mut self, mut bytes: &[u8], observe: &mut Option<&mut Observer<'_>>) {
+        while !bytes.is_empty() {
+            // Places dropped since the last pause: none should stay tracked for long.
+            self.released.free();
+            let reported = self.pending_events().len();
+            let mut stop = sys::GhosttyTerminalWriteStop {
+                size: std::mem::size_of::<sys::GhosttyTerminalWriteStop>(),
+                consumed: 0,
+                reached: 0,
+                kind: 0,
+                introducer: 0,
+                end: 0,
+                byte: 0,
+            };
+            // SAFETY: `self.raw` is a live handle (created in `new`, freed only in `drop`), and
+            // `&mut self` guarantees no other call on it is running. `bytes` is valid for reads
+            // of `bytes.len()` bytes for the whole call, and `stop` is a sized struct with its
+            // `size` set. The installed callbacks only record into `Callbacks` and never call
+            // back into the terminal, so the call can't re-enter it.
+            let code = unsafe {
+                sys::ghostty_terminal_vt_write_until(
+                    self.raw.as_ptr(),
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    sys::GHOSTTY_TERMINAL_BOUNDARY_OSC_END,
+                    &raw mut stop,
+                )
+            };
+            self.place_events(reported);
+            if let Some(observe) = observe.as_mut() {
+                for event in self.take_semantic_events() {
+                    observe(self, event);
+                }
+            }
+            // NO_VALUE: everything was consumed without reaching the end of an OSC.
+            if code != sys::GHOSTTY_SUCCESS {
+                debug_assert_eq!(code, sys::GHOSTTY_NO_VALUE, "vt_write_until failed");
+                break;
+            }
+            bytes = &bytes[stop.consumed..];
+        }
+    }
+
+    /// The command events not yet taken.
+    pub(crate) fn pending_events(&mut self) -> &mut Vec<SemanticEvent> {
+        // SAFETY: `self.callbacks` is live (allocated in `new`, freed only in `drop`). `&mut self`
+        // means no libghostty-vt call (and so no callback) is running, and the borrow is tied to
+        // `self`, so this is the only access while it lasts.
+        unsafe { &mut (*self.callbacks.as_ptr()).events }
     }
 
     /// Takes the query replies collected so far, leaving none behind.
@@ -299,14 +372,26 @@ impl Terminal {
         unsafe { (*self.callbacks.as_ptr()).render_hold }
     }
 
-    /// Installs [`on_write_pty`] and [`on_render_hold`], with our [`Callbacks`] as userdata.
+    /// Installs [`on_write_pty`], [`on_render_hold`], [`on_semantic_prompt`] and [`on_reset`],
+    /// with our [`Callbacks`] as userdata.
     fn install_callbacks(&mut self) -> Result<(), Error> {
         // SAFETY: for pointer-typed options the value is passed directly (documented).
         // USERDATA stores the `Callbacks` pointer, valid until `drop`, which frees the terminal
         // *before* the callback state. WRITE_PTY and RENDER_HOLD store functions whose signatures
         // match `GhosttyTerminalWritePtyFn` / `GhosttyTerminalRenderHoldFn` (checked at compile
-        // time above). `self.raw` is a live handle and `&mut self` makes this the only call on it.
+        // time above); SEMANTIC_PROMPT and RESET likewise. `self.raw` is a live handle and
+        // `&mut self` makes this the only call on it.
         unsafe {
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                on_semantic_prompt as *const c_void,
+            ))?;
+            Error::check(sys::ghostty_terminal_set(
+                self.raw.as_ptr(),
+                sys::GHOSTTY_TERMINAL_OPT_RESET,
+                on_reset as *const c_void,
+            ))?;
             Error::check(sys::ghostty_terminal_set(
                 self.raw.as_ptr(),
                 sys::GHOSTTY_TERMINAL_OPT_USERDATA,
@@ -341,6 +426,8 @@ impl Terminal {
         cell_width_px: u32,
         cell_height_px: u32,
     ) -> Result<(), Error> {
+        // Dropped places needn't be reflowed.
+        self.released.free();
         // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it.
         // All other arguments are plain values that the library validates.
         let code = unsafe {
@@ -362,9 +449,11 @@ impl Terminal {
         self.select_reset();
         // SAFETY: `self.raw` is a live handle and `&mut self` makes this the only call on it.
         unsafe { sys::ghostty_terminal_reset(self.raw.as_ptr()) }
+        // The reset callback only hears a program's own reset.
+        semantic::push(self.pending_events(), reset_event());
         self.after_esc = false;
         if self.grapheme_clustering {
-            self.write_raw(b"\x1b[?2027h");
+            self.write_raw(b"\x1b[?2027h", &mut None);
         }
     }
 
@@ -583,10 +672,12 @@ impl Terminal {
     /// Moves the viewport through the scrollback (on the primary screen; the alternate screen
     /// has no scrollback, so it stays put).
     pub fn scroll_viewport(&mut self, to: ScrollTo) {
+        // `delta` and `delta_prompt` are the same `intptr_t` in the union.
         let (tag, delta) = match to {
             ScrollTo::Top => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP, 0),
             ScrollTo::Bottom => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, 0),
             ScrollTo::Delta(rows) => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA, rows),
+            ScrollTo::Prompt(by) => (sys::GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT, by),
         };
         let behavior = sys::GhosttyTerminalScrollViewport {
             tag,
@@ -659,6 +750,13 @@ impl Terminal {
         // SAFETY: KITTY_KEYBOARD_FLAGS' documented output type is `GhosttyKittyKeyFlags *`
         // (`uint8_t *`), matching `u8`.
         unsafe { self.get(sys::GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS) }
+    }
+
+    /// Whether the cursor is at the shell's prompt or the line being typed there (from the
+    /// shell's OSC 133 marks; `false` without them or on the alternate screen).
+    pub fn cursor_at_prompt(&self) -> bool {
+        // SAFETY: CURSOR_AT_PROMPT's documented output type is `bool *`, matching `bool`.
+        unsafe { self.get(sys::GHOSTTY_TERMINAL_DATA_CURSOR_AT_PROMPT) }
     }
 
     /// Whether the alternate screen (full-screen programs: vim, less…) is showing.
@@ -807,6 +905,54 @@ unsafe extern "C" fn on_write_pty(
         )
     };
     callbacks.replies.extend_from_slice(bytes);
+}
+
+/// libghostty-vt's semantic-prompt callback: the shell reported a step of a command (OSC 133).
+/// Only copies it out (the cursor's place is added after the write stops); it must not call back
+/// into the terminal, and doesn't.
+unsafe extern "C" fn on_semantic_prompt(
+    _terminal: sys::GhosttyTerminal,
+    userdata: *mut c_void,
+    report: *const sys::GhosttyTerminalSemanticPrompt,
+) {
+    if userdata.is_null() || report.is_null() {
+        return;
+    }
+    // SAFETY: as in `on_write_pty`: a live `Callbacks`, accessed only during an exclusive
+    // `Terminal` call. `report` and its strings are valid for the duration of this call
+    // (documented), and what's kept is copied before returning.
+    let (callbacks, event) = unsafe {
+        (
+            &mut *userdata.cast::<Callbacks>(),
+            semantic::event(&*report),
+        )
+    };
+    if let Some(event) = event {
+        semantic::push(&mut callbacks.events, event);
+    }
+}
+
+/// libghostty-vt's reset callback: the program reset the terminal (`ESC c`). Only records it; it
+/// must not call back into the terminal, and doesn't.
+unsafe extern "C" fn on_reset(_terminal: sys::GhosttyTerminal, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: as in `on_write_pty`: a live `Callbacks`, accessed only during an exclusive
+    // `Terminal` call.
+    let callbacks = unsafe { &mut *userdata.cast::<Callbacks>() };
+    semantic::push(&mut callbacks.events, reset_event());
+}
+
+/// What a reset is recorded as.
+fn reset_event() -> SemanticEvent {
+    SemanticEvent {
+        kind: SemanticKind::Reset,
+        primary_prompt: false,
+        exit_code: None,
+        command: None,
+        position: None,
+    }
 }
 
 /// libghostty-vt's render-hold callback: runs during a `Terminal` call when the program starts or
