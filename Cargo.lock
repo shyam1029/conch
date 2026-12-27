@@ -167,6 +167,7 @@ version = "0.3.0"
 dependencies = [
  "conch-pty",
  "conch-vt",
+ "regex",
 ]
 
 [[package]]

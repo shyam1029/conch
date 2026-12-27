@@ -58,6 +58,9 @@ public func configNotifyAfter() -> Double {
 public func configProgramNotifications() -> Bool {
     __swift_bridge__$config_program_notifications()
 }
+public func configShowScrollbar() -> Bool {
+    __swift_bridge__$config_show_scrollbar()
+}
 public func configKeyBindings<GenericToRustStr: ToRustStr>(_ profile: GenericToRustStr) -> RustVec<KeyEntry> {
     return profile.toRustStr({ profileAsRustStr in
         RustVec(ptr: __swift_bridge__$config_key_bindings(profileAsRustStr))
@@ -685,6 +688,139 @@ extension LinkTarget: Vectorizable {
     }
 }
 
+public struct ScrollPosition {
+    public var total: UInt64
+    public var offset: UInt64
+    public var len: UInt64
+
+    public init(total: UInt64,offset: UInt64,len: UInt64) {
+        self.total = total
+        self.offset = offset
+        self.len = len
+    }
+
+    @inline(__always)
+    func intoFfiRepr() -> __swift_bridge__$ScrollPosition {
+        { let val = self; return __swift_bridge__$ScrollPosition(total: val.total, offset: val.offset, len: val.len); }()
+    }
+}
+extension __swift_bridge__$ScrollPosition {
+    @inline(__always)
+    func intoSwiftRepr() -> ScrollPosition {
+        { let val = self; return ScrollPosition(total: val.total, offset: val.offset, len: val.len); }()
+    }
+}
+extension __swift_bridge__$Option$ScrollPosition {
+    @inline(__always)
+    func intoSwiftRepr() -> Optional<ScrollPosition> {
+        if self.is_some {
+            return self.val.intoSwiftRepr()
+        } else {
+            return nil
+        }
+    }
+
+    @inline(__always)
+    static func fromSwiftRepr(_ val: Optional<ScrollPosition>) -> __swift_bridge__$Option$ScrollPosition {
+        if let v = val {
+            return __swift_bridge__$Option$ScrollPosition(is_some: true, val: v.intoFfiRepr())
+        } else {
+            return __swift_bridge__$Option$ScrollPosition(is_some: false, val: __swift_bridge__$ScrollPosition())
+        }
+    }
+}
+
+public class MarkList: MarkListRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$MarkList$_free(ptr)
+        }
+    }
+}
+public class MarkListRefMut: MarkListRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class MarkListRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension MarkListRef {
+    public func generation() -> UInt64 {
+        __swift_bridge__$MarkList$generation(ptr)
+    }
+
+    public func total() -> UInt64 {
+        __swift_bridge__$MarkList$total(ptr)
+    }
+
+    public func selected() -> Int64 {
+        __swift_bridge__$MarkList$selected(ptr)
+    }
+
+    public func rows() -> RustVec<UInt32> {
+        RustVec(ptr: __swift_bridge__$MarkList$rows(ptr))
+    }
+}
+extension MarkList: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_MarkList$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_MarkList$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: MarkList) {
+        __swift_bridge__$Vec_MarkList$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_MarkList$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (MarkList(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<MarkListRef> {
+        let pointer = __swift_bridge__$Vec_MarkList$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return MarkListRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<MarkListRefMut> {
+        let pointer = __swift_bridge__$Vec_MarkList$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return MarkListRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<MarkListRef> {
+        UnsafePointer<MarkListRef>(OpaquePointer(__swift_bridge__$Vec_MarkList$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_MarkList$len(vecPtr)
+    }
+}
+
 
 public class TerminalSurface: TerminalSurfaceRefMut {
     var isOwned: Bool = true
@@ -778,8 +914,8 @@ extension TerminalSurfaceRef {
         RustString(ptr: __swift_bridge__$TerminalSurface$title(ptr))
     }
 
-    public func find<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString) {
-        __swift_bridge__$TerminalSurface$find(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }())
+    public func find<GenericIntoRustString: IntoRustString>(_ text: GenericIntoRustString, _ regex: Bool) {
+        __swift_bridge__$TerminalSurface$find(ptr, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), regex)
     }
 
     public func findNext() {
@@ -804,6 +940,26 @@ extension TerminalSurfaceRef {
 
     public func isSearching() -> Bool {
         __swift_bridge__$TerminalSurface$is_searching(ptr)
+    }
+
+    public func isSearchInvalid() -> Bool {
+        __swift_bridge__$TerminalSurface$is_search_invalid(ptr)
+    }
+
+    public func isSearchTooLarge() -> Bool {
+        __swift_bridge__$TerminalSurface$is_search_too_large(ptr)
+    }
+
+    public func searchMarks(_ seen: UInt64) -> Optional<MarkList> {
+        { let val = __swift_bridge__$TerminalSurface$search_marks(ptr, seen); if val != nil { return MarkList(ptr: val!) } else { return nil } }()
+    }
+
+    public func scrollPosition() -> ScrollPosition {
+        __swift_bridge__$TerminalSurface$scroll_position(ptr).intoSwiftRepr()
+    }
+
+    public func scrollToRow(_ row: UInt64) {
+        __swift_bridge__$TerminalSurface$scroll_to_row(ptr, row)
     }
 
     public func foregroundProgram() -> RustString {

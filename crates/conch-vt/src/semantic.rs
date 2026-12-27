@@ -198,6 +198,12 @@ impl Terminal {
         Some(ScreenPoint { x: out.x, y: out.y })
     }
 
+    /// Tracks the first cell of `row`, counted from the oldest scrollback line; `None` if
+    /// there's no such row (or out of memory).
+    pub fn track_row(&mut self, row: u32) -> Option<TrackedRef> {
+        self.track(sys::GHOSTTY_POINT_TAG_SCREEN, 0, row)
+    }
+
     /// The cell under (`x`, `y`) pixels from the view's top-left, clamped to the grid.
     pub fn screen_point_at(&self, geometry: MouseGeometry, x: f32, y: f32) -> Option<ScreenPoint> {
         let cell = crate::selection::cell_ref(self, geometry, x, y)?;
@@ -294,16 +300,17 @@ impl Terminal {
         let cursor = self.cursor();
         for index in first..self.pending_events().len() {
             if self.pending_events()[index].kind != SemanticKind::Reset {
-                let place = self.track(cursor.x, u32::from(cursor.y));
+                let place =
+                    self.track(sys::GHOSTTY_POINT_TAG_ACTIVE, cursor.x, u32::from(cursor.y));
                 self.pending_events()[index].position = place;
             }
         }
     }
 
-    /// A tracked reference to a cell of the active screen; `None` only out of memory.
-    fn track(&mut self, x: u16, y: u32) -> Option<TrackedRef> {
+    /// A tracked reference to a cell, in `tag`'s coordinates.
+    fn track(&mut self, tag: sys::GhosttyPointTag, x: u16, y: u32) -> Option<TrackedRef> {
         let point = sys::GhosttyPoint {
-            tag: sys::GHOSTTY_POINT_TAG_ACTIVE,
+            tag,
             value: sys::GhosttyPointValue {
                 coordinate: sys::GhosttyPointCoordinate { x, y },
             },

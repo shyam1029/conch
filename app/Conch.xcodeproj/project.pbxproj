@@ -20,6 +20,7 @@
 				LinkRules.swift,
 				NotificationRules.swift,
 				SavedWindows.swift,
+				ScrollbarMath.swift,
 				SecureInput.swift,
 				SplitTree.swift,
 			);

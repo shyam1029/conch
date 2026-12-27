@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use conch_config::{
     ClipboardRead, ClipboardWrite, Config, CursorStyle, DEFAULT_FILE, Loaded, OptionAsAlt,
-    Severity, ShellIntegration, Theme, config_path, load, load_or_create,
+    ScrollbarVisibility, Severity, ShellIntegration, Theme, config_path, load, load_or_create,
 };
 
 fn parse(text: &str) -> Loaded {
@@ -596,4 +596,20 @@ fn programs_clipboard_access_has_its_options() {
     assert_eq!(loaded.diagnostics.len(), 2, "{:?}", loaded.diagnostics);
     assert_eq!(loaded.config.clipboard_write, ClipboardWrite::Allow);
     assert_eq!(loaded.config.clipboard_read, ClipboardRead::Ask);
+}
+
+#[test]
+fn the_scrollbar_can_be_turned_off() {
+    assert_eq!(Config::default().scrollbar, ScrollbarVisibility::System);
+    let loaded = parse("scrollbar = \"never\"\n");
+    assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+    assert_eq!(loaded.config.scrollbar, ScrollbarVisibility::Never);
+    let loaded = parse("scrollbar = \"always\"\n");
+    assert!(loaded.has_errors());
+    let message = &loaded.diagnostics[0].message;
+    assert!(
+        message.contains("\"system\"") && message.contains("\"never\""),
+        "{message}"
+    );
+    assert_eq!(loaded.config.scrollbar, ScrollbarVisibility::System);
 }

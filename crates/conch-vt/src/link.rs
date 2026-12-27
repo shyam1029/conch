@@ -32,11 +32,14 @@ pub struct Link {
 }
 
 /// One codepoint of a row's text and the cell it's in (rows count from the oldest scrollback).
-pub(crate) struct Placed {
-    pub(crate) ch: char,
-    pub(crate) col: u16,
-    row: u32,
-    wide: bool,
+#[derive(Debug, Clone, Copy)]
+pub struct Placed {
+    pub ch: char,
+    pub col: u16,
+    /// The row, counted from the oldest scrollback line.
+    pub row: u32,
+    /// The character takes this cell and the next.
+    pub wide: bool,
     /// Part of a prompt (from the shell's OSC 133 marks), not typed or printed by a command.
     pub(crate) prompt: bool,
 }
@@ -101,6 +104,12 @@ impl Terminal {
         })
     }
 
+    /// Whether `row` (counted from the oldest scrollback line) carries on the line above it,
+    /// which wrapped.
+    pub fn row_continues(&self, row: u32) -> bool {
+        self.row_flag(row, sys::GHOSTTY_ROW_DATA_WRAP_CONTINUATION)
+    }
+
     /// A row's soft-wrap flag (`data` is `WRAP` or `WRAP_CONTINUATION`).
     pub(crate) fn row_flag(&self, row: u32, data: sys::GhosttyRowData) -> bool {
         let Some(cell) = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, 0, row) else {
@@ -120,13 +129,17 @@ impl Terminal {
         Error::check(code).is_ok() && flag
     }
 
-    /// A row's text, a space for each empty cell.
-    pub(crate) fn row_cells(&self, row: u32) -> Vec<Placed> {
+    /// The text of `row` (counted from the oldest scrollback line), a space for each empty
+    /// cell; a wide character appears once, in its first cell. Empty past the last row.
+    pub fn row_cells(&self, row: u32) -> Vec<Placed> {
         let mut cells = Vec::new();
+        // Resolved once for the row: finding a row in a long history means walking it.
+        let Some(mut cell) = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, 0, row) else {
+            return cells;
+        };
         for col in 0..self.size().cols {
-            let Some(cell) = grid_ref(self, sys::GHOSTTY_POINT_TAG_SCREEN, col, row) else {
-                continue;
-            };
+            // The same row's other cells differ only in the column.
+            cell.x = col;
             let mut raw: sys::GhosttyCell = 0;
             let mut wide: sys::GhosttyCellWide = sys::GHOSTTY_CELL_WIDE_NARROW;
             let mut content: sys::GhosttyCellSemanticContent = sys::GHOSTTY_CELL_SEMANTIC_OUTPUT;

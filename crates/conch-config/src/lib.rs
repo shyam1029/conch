@@ -86,6 +86,8 @@ pub struct Config {
     pub keybind_preset: KeybindPreset,
     /// `[keybind]`: the person's own keys (see [`Config::key_bindings`]).
     pub keybinds: Keybinds,
+    /// `scrollbar`: whether panes have one.
+    pub scrollbar: ScrollbarVisibility,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -161,10 +163,20 @@ impl Default for Config {
             clipboard_read: ClipboardRead::Ask,
             keybind_preset: KeybindPreset::NaturalTextEditing,
             keybinds: Vec::new(),
+            scrollbar: ScrollbarVisibility::System,
             default_profile: None,
             profiles: Vec::new(),
         }
     }
+}
+
+/// `scrollbar`: whether a pane has a scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarVisibility {
+    /// As macOS's "Show scroll bars" setting says.
+    System,
+    /// No scrollbar.
+    Never,
 }
 
 /// The colour theme.
@@ -290,7 +302,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 23] = [
+    pub const KEYS: [&str; 24] = [
         "font-family",
         "font-size",
         "theme",
@@ -314,6 +326,7 @@ impl Config {
         "clipboard-write",
         "clipboard-read",
         "keybind-preset",
+        "scrollbar",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -488,6 +501,15 @@ impl Config {
                 )?;
             }
             "keybind-preset" => self.keybind_preset = keybind_preset(item)?,
+            "scrollbar" => {
+                self.scrollbar = choice(
+                    item,
+                    &[
+                        ("system", ScrollbarVisibility::System),
+                        ("never", ScrollbarVisibility::Never),
+                    ],
+                )?;
+            }
             "default-profile" => {
                 self.default_profile = match item.as_str() {
                     Some("") => None,

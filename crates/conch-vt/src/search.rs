@@ -8,6 +8,7 @@
 //! [`SearchMut::feed`] reads the terminal a bounded amount at a time and [`SearchMut::tick`]
 //! works on what it copied, so a find bar never holds up the terminal for long.
 
+use std::collections::HashMap;
 use std::ptr::NonNull;
 
 use conch_vt_sys as sys;
@@ -33,6 +34,15 @@ pub struct SearchMatch {
     pub end: (u16, u16),
     /// Whether this is the selected match (moved to with next / previous).
     pub selected: bool,
+}
+
+/// The rows of every match (not only those on screen), counted from the oldest scrollback line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MatchRows {
+    /// The row each match starts on, newest match first.
+    pub rows: Vec<u32>,
+    /// The selected match's row.
+    pub selected: Option<u32>,
 }
 
 /// The libghostty-vt search handle, owned by its [`Terminal`] and freed by it (before the
@@ -193,6 +203,36 @@ impl SearchMut<'_> {
             .collect()
     }
 
+    /// Where all the matches are, or nothing if there are more than `most`: the library hands
+    /// out all of them or none, and each costs time and memory. Feeds first, as
+    /// [`viewport_matches`](Self::viewport_matches) does.
+    pub fn match_rows(&mut self, most: usize) -> MatchRows {
+        if self.total() > most || self.feed().is_err() || self.total() > most {
+            return MatchRows::default();
+        }
+        // The rows of a page are consecutive, so only one match per page has to ask the
+        // terminal where it is (which means walking the history).
+        let mut pages = HashMap::new();
+        let mut row = |at: &sys::GhosttyGridRef| {
+            if let Some(&top) = pages.get(&at.node) {
+                return Some(top + u32::from(at.y));
+            }
+            let y = self.point(at, sys::GHOSTTY_POINT_TAG_SCREEN)?.y;
+            pages.insert(at.node, y.checked_sub(u32::from(at.y))?);
+            Some(y)
+        };
+        // A selection's ends may be in either order.
+        let mut start = |s: &sys::GhosttySelection| Some(row(&s.start)?.min(row(&s.end)?));
+        MatchRows {
+            selected: self.selected_match().and_then(|s| start(&s)),
+            rows: self
+                .selections(sys::GHOSTTY_SEARCH_DATA_MATCHES)
+                .iter()
+                .filter_map(start)
+                .collect(),
+        }
+    }
+
     /// A selection's first and last cells on screen, in order; `None` if either is off screen.
     fn points(&self, selection: &sys::GhosttySelection) -> Option<((u16, u16), (u16, u16))> {
         let a = self.viewport_point(&selection.start)?;
@@ -206,21 +246,31 @@ impl SearchMut<'_> {
 
     /// A grid reference's cell in viewport coordinates, if it's on screen.
     fn viewport_point(&self, at: &sys::GhosttyGridRef) -> Option<(u16, u16)> {
+        let point = self.point(at, sys::GHOSTTY_POINT_TAG_VIEWPORT)?;
+        let row = u16::try_from(point.y).ok()?;
+        (row < self.terminal.size().rows).then_some((point.x, row))
+    }
+
+    /// Where a grid reference of this search is, in `tag`'s coordinates.
+    fn point(
+        &self,
+        at: &sys::GhosttyGridRef,
+        tag: sys::GhosttyPointTag,
+    ) -> Option<sys::GhosttyPointCoordinate> {
         let mut point = sys::GhosttyPointCoordinate { x: 0, y: 0 };
-        // SAFETY: `at` came from this search just after a feed (`viewport_matches`), and the
-        // terminal, held exclusively through `self`, hasn't changed since; `point` is a valid
-        // out-pointer.
+        // SAFETY: `at` came from this search just after a feed (`viewport_matches`,
+        // `match_rows`), and the terminal, held exclusively through `self`, hasn't changed
+        // since; `point` is a valid out-pointer.
         let code = unsafe {
             sys::ghostty_terminal_point_from_grid_ref(
                 self.terminal.raw(),
                 std::ptr::from_ref(at),
-                sys::GHOSTTY_POINT_TAG_VIEWPORT,
+                tag,
                 &raw mut point,
             )
         };
         Error::check(code).ok()?;
-        let row = u16::try_from(point.y).ok()?;
-        (row < self.terminal.size().rows).then_some((point.x, row))
+        Some(point)
     }
 
     fn selected_match(&self) -> Option<sys::GhosttySelection> {

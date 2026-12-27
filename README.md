@@ -77,6 +77,16 @@ env = { AWS_PROFILE = "work" }
 
 Mistakes are reported where they are (line and column), and the rest of the file still applies.
 
+Each pane has a scrollbar, shown as macOS's **Show scroll bars** setting says (System Settings >
+Appearance); there's none without history or in full-screen programs. `scrollbar = "never"` turns
+it off.
+
+Find (⌘F) marks every match on the scrollbar (click a mark to go there). Its `.*` button (⌥⌘R)
+reads the text as a regular expression ([Rust `regex` syntax](https://docs.rs/regex/latest/regex/#syntax)),
+ignoring case unless it starts with `(?-i)`; wrapped lines match as one, and the newest 10,000
+matches are kept. A plain search with more than 10,000 matches counts them all but marks none.
+Use Selection for Find (⌘E) turns `.*` off, to find the selection as it is.
+
 `command-blocks = false` hides the marks around commands. `notify-after` (seconds, 10 by default,
 0 is off) sets how long a command must take to notify you, and `program-notifications = false`
 ignores programs' own notifications (at most

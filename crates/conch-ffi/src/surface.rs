@@ -25,7 +25,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_quartz_core::CAMetalLayer;
 
-use crate::ffi::CursorRect;
+use crate::ffi::{CursorRect, ScrollPosition};
 
 /// The terminal's font: the config's family, and its size unless changed for this terminal with
 /// ⌘+ / ⌘−. Shared with the render thread's font factory, which reads it when it builds fonts.
@@ -198,6 +198,32 @@ impl LinkTarget {
     /// A hyperlink's visible text; `None` for a URL written as text.
     pub fn shown(&self) -> Option<String> {
         self.0.shown.clone()
+    }
+}
+
+/// Where a search's matches are (see `conch_core::SearchMarks`).
+#[derive(Debug)]
+pub struct MarkList(conch_core::SearchMarks);
+
+impl MarkList {
+    /// Changes whenever the marks do.
+    pub fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    /// Rows in the scrollback and screen.
+    pub fn total(&self) -> u64 {
+        self.0.total_rows
+    }
+
+    /// The selected match's row, or -1.
+    pub fn selected(&self) -> i64 {
+        self.0.selected.map_or(-1, i64::from)
+    }
+
+    /// The rows with a match, ascending.
+    pub fn rows(&self) -> Vec<u32> {
+        self.0.rows.to_vec()
     }
 }
 
@@ -1007,11 +1033,16 @@ impl TerminalSurface {
         self.stats.rows.load(Ordering::Relaxed)
     }
 
-    /// Finds `text` on screen and in the scrollback (opening the search); empty finds nothing.
-    pub fn find(&self, text: String) {
+    /// Finds `text` on screen and in the scrollback (opening the search), as a regular
+    /// expression with `regex`; empty finds nothing.
+    pub fn find(&self, text: String, regex: bool) {
         if let Ok(running) = &self.running {
             // Fails only if the session has already stopped.
-            let _ = running.session.find(text);
+            let _ = if regex {
+                running.session.find_regex(text)
+            } else {
+                running.session.find(text)
+            };
         }
     }
 
@@ -1062,6 +1093,40 @@ impl TerminalSurface {
     /// Whether the search is still looking through the scrollback.
     pub fn is_searching(&self) -> bool {
         self.search_state().searching
+    }
+
+    /// Whether the regular expression can't be used.
+    pub fn is_search_invalid(&self) -> bool {
+        self.search_state().invalid
+    }
+
+    /// Whether the regular expression would take too much memory.
+    pub fn is_search_too_large(&self) -> bool {
+        self.search_state().too_large
+    }
+
+    /// Where the matches are, if that changed since generation `seen`.
+    pub fn search_marks(&self, seen: u64) -> Option<MarkList> {
+        let marks = self.running.as_ref().ok()?.session.search_marks();
+        (marks.generation != seen).then_some(MarkList(marks))
+    }
+
+    /// The viewport's place in the history, in rows, without waiting.
+    pub fn scroll_position(&self) -> ScrollPosition {
+        let bar = self.running.as_ref().map_or_else(
+            |_| conch_vt::Scrollbar::default(),
+            |running| running.session.scroll_position(),
+        );
+        ScrollPosition {
+            total: bar.total,
+            offset: bar.offset,
+            len: bar.len,
+        }
+    }
+
+    /// Scrolls so that `row` (counted from the oldest) is at the top.
+    pub fn scroll_to_row(&self, row: u64) {
+        self.scroll_view(ViewScroll::Row(row));
     }
 
     /// The title a program set (OSC 0 or 2), or empty if none (or the terminal didn't start).
