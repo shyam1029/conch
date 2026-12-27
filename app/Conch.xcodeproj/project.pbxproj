@@ -16,6 +16,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				KeyComposition.swift,
+				LinkRules.swift,
 				NotificationRules.swift,
 				SavedWindows.swift,
 				SecureInput.swift,

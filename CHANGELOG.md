@@ -16,6 +16,12 @@ All notable changes to Conch are listed here. The format follows
 - **Command blocks and notifications:** a separator, status bar and duration for each command
   (`command-blocks`); macOS notifications for long commands that finish out of sight
   (`notify-after`) and for programs that ask (OSC 9 / 777, `program-notifications`).
+- **Links:** ⌘-hover underlines URLs and hyperlinks (OSC 8) and shows where they go, ⌘-click
+  opens them, and the right-click menu has Copy Link. These ask first: anything but web, mail and
+  local file links, a hyperlink that shows one site and goes to another, and files that aren't
+  text, images, PDFs or media (folders are shown in Finder).
+- **Clipboard for programs:** OSC 52, iTerm2's Copy and the kitty clipboard protocol. Programs
+  may write (`clipboard-write`) and are asked about before reading (`clipboard-read`).
 
 ## [0.2.0] - 2026-12-26
 

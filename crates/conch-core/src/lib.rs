@@ -20,6 +20,7 @@
 //! # Ok::<(), conch_core::SessionError>(())
 //! ```
 
+mod clipboard;
 mod commands;
 mod error;
 mod finder;
@@ -30,6 +31,7 @@ mod session;
 mod shell;
 mod shell_integration;
 
+pub use clipboard::{ClipboardAccess, ClipboardRequest};
 pub use commands::{CommandSnapshot, FinishedCommand, Which, format_duration};
 pub use error::SessionError;
 pub use finder::{HighlightSink, SearchState};

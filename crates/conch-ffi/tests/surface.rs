@@ -481,3 +481,55 @@ fn commands_are_copied_selected_and_found_under_the_pointer() {
     ));
     surface.jump_to_prompt(-1);
 }
+
+#[test]
+fn links_and_clipboard_requests_reach_the_app() {
+    if !has_gpu() {
+        return;
+    }
+    let layer = CAMetalLayer::new();
+    let surface = TerminalSurface::start_with(
+        layer,
+        800,
+        480,
+        2.0,
+        sh(
+            "stty raw -echo; printf 'http://a.example/x\\033]52;c;aGVsbG8=\\007'; sleep 0.5; \
+            printf '\\033]52;c;?\\007'; dd bs=1 count=16 >/dev/null 2>&1; \
+            printf '\\033]52;c;Ynll\\007'; sleep 5",
+        ),
+    );
+    surface.resize(800, 480, 2.0);
+    // Just inside the first cell (8 pixels of padding).
+    let mut link = None;
+    assert!(eventually(|| {
+        link = surface.hover_link(12.0, 12.0);
+        link.is_some()
+    }));
+    assert_eq!(link.as_deref(), Some("http://a.example/x"));
+    let target = surface.link_at(12.0, 12.0).expect("a link");
+    assert_eq!(target.url(), "http://a.example/x");
+    assert_eq!(target.shown(), None, "written as text");
+    assert!(surface.link_at(12.0, 400.0).is_none());
+    surface.clear_link();
+    let mut written = None;
+    let mut write = || {
+        written = surface.take_clipboard_write();
+        written.clone()
+    };
+    assert!(eventually(|| write().is_some()));
+    assert_eq!(written.as_deref(), Some("hello"));
+
+    let mut request = None;
+    assert!(eventually(|| {
+        request = surface.clipboard_request();
+        request.is_some()
+    }));
+    let request = request.expect("a request");
+    assert!(request.ask() && request.program().is_empty() && !request.can_remember());
+    surface.allow_clipboard_read(request.id(), "secret".to_owned(), false);
+    // The program read the answer and went on.
+    assert!(eventually(
+        || surface.take_clipboard_write().as_deref() == Some("bye")
+    ));
+}

@@ -67,6 +67,18 @@
 # It applies to terminals opened afterwards.
 # shell-integration = "auto"
 
+# --- Clipboard ---
+
+# Whether programs may put text on the clipboard (OSC 52, as tmux and vim use it, also over
+# SSH; at most 1 MB): "allow" or "deny".
+# clipboard-write = "allow"
+
+# Whether programs may read the clipboard: "ask", "allow" or "deny". The clipboard can hold
+# passwords and other private things, and anything running in the terminal, a remote server
+# or even a file you print included, can ask for it. With "allow" it gets it without you
+# knowing; keep "ask" unless you trust everything you run.
+# clipboard-read = "ask"
+
 # --- Commands and notifications ---
 
 # Mark each command in the terminal (needs shell integration): a line above its prompt, a bar

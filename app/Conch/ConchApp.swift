@@ -46,7 +46,9 @@ struct ConchApp: App {
                 Button("Close") {
                     // By key window, not the responder chain: with a panel such as About in
                     // front, the chain would reach the terminal window behind it.
-                    guard let key = NSApp.keyWindow else { return }
+                    // A sheet is key while it's up: Close is for the window under it.
+                    guard let front = NSApp.keyWindow else { return }
+                    let key = front.sheetParent ?? front
                     if let terminal = key.windowController as? TerminalWindowController {
                         terminal.closePaneOrTab(nil)
                     } else {

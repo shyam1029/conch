@@ -107,6 +107,14 @@ final class TerminalView: NSView {
     private var scrollSideways: Bool?
     /// Whether a paste confirmation sheet is up (only one at a time).
     private var confirmingPaste = false
+    /// The clipboard prompt that's up: the request it asks about, and its sheet.
+    private var clipboardSheet: (id: UInt64, window: NSWindow)?
+    /// The link ⌘ was pressed on with the mouse, opened if the button is released on it.
+    private var pressedLink: String?
+    /// Whether a link is underlined under the pointer.
+    private var hoveringLink = false
+    /// Where the hovered link goes, shown while it's underlined.
+    private var linkLabel: LinkLabel?
     /// The last size sent, so unchanged sizes aren't sent again.
     private var lastSize: (width: UInt32, height: UInt32, scale: Double)?
 
@@ -236,6 +244,10 @@ final class TerminalView: NSView {
         stopAutoscroll()
         stopWatchingWindow()
         cancelComposition()
+        denyClipboardPrompt()
+        pressedLink = nil
+        hoveringLink = false
+        showTarget(nil)
         surface = nil
         lastSize = nil
         keyText = nil
@@ -346,6 +358,11 @@ final class TerminalView: NSView {
         // releases it (stopping the render thread) before the window closes.
         updateTitle()
         postNotifications()
+        if let written = surface?.takeClipboardWrite() {
+            put(onPasteboard: written.toString())
+        }
+        serveClipboardRequest()
+        updateLinkHover()
         if let code = surface?.pollExitCode() {
             end()
             onExit?(code)
@@ -522,6 +539,7 @@ extension TerminalView {
     /// A modifier key alone (Shift, Control, Option, ⌘) went down or up: reported only to a
     /// program that asked the kitty keyboard protocol for all keys.
     override func flagsChanged(with event: NSEvent) {
+        updateLinkHover()
         guard let surface, surface.kittyKeyboardFlags() & 8 != 0,
             let mask = Self.modifierKeyMasks[event.keyCode]
         else {
@@ -681,6 +699,7 @@ extension TerminalView: NSMenuItemValidation {
         switch surface.paste(text, !configConfirmPaste()) {
         case 1: confirmPaste(text)
         case 3: pasteRefused()
+        case 4: NSSound.beep()  // a clipboard prompt is being answered
         default: break
         }
     }
@@ -702,7 +721,7 @@ extension TerminalView: NSMenuItemValidation {
         put(onPasteboard: surface?.selectionText()?.toString())
     }
 
-    private func put(onPasteboard text: String?) {
+    fileprivate func put(onPasteboard text: String?) {
         guard let text, !text.isEmpty else { return }
         let pasteboard = NSPasteboard.general
         // The same text again (a repeated copy) leaves the pasteboard and clipboard managers be.
@@ -763,12 +782,262 @@ extension TerminalView: NSMenuItemValidation {
             guard let self else { return }
             confirmingPaste = false
             guard response == .alertFirstButtonReturn, let surface else { return }
-            if surface.paste(text, true) == 3 {
-                // After the confirmation sheet has gone.
-                DispatchQueue.main.async { self.pasteRefused() }
+            switch surface.paste(text, true) {
+            // After the confirmation sheet has gone.
+            case 3: DispatchQueue.main.async { self.pasteRefused() }
+            case 4: NSSound.beep()
+            default: break
             }
         }
     }
+}
+
+// MARK: - Programs and the clipboard
+
+extension TerminalView {
+    /// Answers a program's read of the clipboard: straight away if the settings or an earlier
+    /// answer allow it, otherwise by asking. Its output waits meanwhile (Rust refuses after 60
+    /// seconds, and the question then goes).
+    fileprivate func serveClipboardRequest() {
+        guard let surface, let window else { return }
+        if let sheet = clipboardSheet {
+            if surface.clipboardRequest()?.id() != sheet.id {
+                dismissClipboardSheet()
+            }
+            return
+        }
+        guard let request = surface.clipboardRequest() else { return }
+        let id = request.id()
+        guard request.ask() else {
+            allowClipboardRead(id, remember: false)
+            return
+        }
+        // One sheet at a time; this one waits its turn.
+        guard window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = ClipboardRules.title(program: request.program().toString())
+        alert.informativeText =
+            "It would get the text you last copied, which may be private. Deny unless you expect this."
+        let always = NSButton(
+            checkboxWithTitle: "Always allow for this program in this terminal", target: nil,
+            action: nil)
+        if request.canRemember() {
+            alert.accessoryView = always
+        }
+        let allow = alert.addButton(withTitle: "Allow")
+        let deny = alert.addButton(withTitle: "Deny")
+        // Return denies: typing when the question appears mustn't hand over the clipboard.
+        allow.keyEquivalent = ""
+        deny.keyEquivalent = "\r"
+        clipboardSheet = (id, alert.window)
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            if clipboardSheet?.id == id {
+                clipboardSheet = nil
+            }
+            if response == .alertFirstButtonReturn {
+                allowClipboardRead(id, remember: always.state == .on)
+            } else {
+                // Ignored if the request has already gone.
+                self.surface?.denyClipboardRead(id)
+            }
+        }
+    }
+
+    private func allowClipboardRead(_ id: UInt64, remember: Bool) {
+        let text = NSPasteboard.general.string(forType: .string) ?? ""
+        surface?.allowClipboardRead(id, text, remember)
+    }
+
+    /// Refuses the request being asked about and takes its sheet down, so it can't hold up
+    /// closing. Whether there was one.
+    @discardableResult
+    func denyClipboardPrompt() -> Bool {
+        guard let sheet = clipboardSheet else { return false }
+        surface?.denyClipboardRead(sheet.id)
+        dismissClipboardSheet()
+        return true
+    }
+
+    private func dismissClipboardSheet() {
+        guard let sheet = clipboardSheet?.window else { return }
+        clipboardSheet = nil
+        sheet.sheetParent?.endSheet(sheet, returnCode: .abort)
+    }
+}
+
+// MARK: - Links
+
+extension TerminalView {
+    /// This Mac's name, as `file://` links made here carry it.
+    private static let hostName: String = {
+        var name = [CChar](repeating: 0, count: 256)
+        return gethostname(&name, name.count - 1) == 0 ? String(cString: name) : ""
+    }()
+
+    /// The link under an event's position: where it goes and, for a hyperlink, what it shows.
+    private func link(at event: NSEvent) -> (url: String, shown: String?)? {
+        let position = pixelPosition(of: event)
+        return surface?.linkAt(position.x, position.y).map {
+            ($0.url().toString(), $0.shown()?.toString())
+        }
+    }
+
+    /// Underlines the link under the pointer while ⌘ is held, and shows the pointing hand. Reads
+    /// the current state, so whatever changed it (⌘, the mouse, scrolling, output) ends here.
+    fileprivate func updateLinkHover() {
+        guard let surface else { return }
+        var link: String?
+        if let window, window.isKeyWindow, window.attachedSheet == nil,
+            NSEvent.modifierFlags.contains(.command)
+        {
+            let point = window.mouseLocationOutsideOfEventStream
+            if window.contentView?.hitTest(point) === self {
+                let local = convert(point, from: nil)
+                let scale = window.backingScaleFactor
+                link = surface.hoverLink(
+                    Double(local.x * scale), Double((bounds.height - local.y) * scale))?.toString()
+            }
+        }
+        showTarget(link)
+        if link != nil {
+            NSCursor.pointingHand.set()
+            hoveringLink = true
+        } else if hoveringLink {
+            surface.clearLink()
+            NSCursor.arrow.set()
+            hoveringLink = false
+        }
+    }
+
+    /// Shows where the hovered link goes at the bottom left, as a browser does: what a
+    /// hyperlink shows needn't be it. `nil` takes it away.
+    private func showTarget(_ link: String?) {
+        guard let link else {
+            linkLabel?.removeFromSuperview()
+            linkLabel = nil
+            return
+        }
+        let label = linkLabel ?? LinkLabel(labelWithString: "")
+        if linkLabel == nil {
+            linkLabel = label
+            addSubview(label)
+        }
+        let rgb = configBackgroundRgb()
+        let channels = [16, 8, 0].map { CGFloat((rgb >> $0) & 0xFF) / 255 }
+        let dark = 0.299 * channels[0] + 0.587 * channels[1] + 0.114 * channels[2] < 0.5
+        label.drawsBackground = true
+        label.backgroundColor = NSColor(
+            srgbRed: channels[0], green: channels[1], blue: channels[2], alpha: 1)
+        label.textColor = dark ? .white : .black
+        label.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.stringValue = LinkRules.shown(link)
+        label.sizeToFit()
+        label.setFrameOrigin(.zero)
+        label.setFrameSize(
+            NSSize(width: min(label.frame.width, bounds.width), height: label.frame.height))
+    }
+
+    /// Opens a ⌘-clicked link, asking first unless it's one that's safe to open. A hyperlink
+    /// that shows one host and goes to another is always asked about.
+    private func open(link: String, shown: String?) {
+        guard let warning = LinkRules.mismatchWarning(shown: shown, target: link) else {
+            open(link: link)
+            return
+        }
+        confirmOpening(link, question: warning) { [weak self] in
+            // Already asked: a link that would be asked about anyway isn't asked twice.
+            if LinkRules.directURL(link, hostName: Self.hostName) != nil {
+                // After this sheet has gone, so a file can bring up its own.
+                Task { @MainActor in self?.open(link: link) }
+            } else if let url = URL(string: link) {
+                NSWorkspace.shared.open(url)
+            }
+        }
+    }
+
+    private func open(link: String) {
+        guard let url = LinkRules.directURL(link, hostName: Self.hostName) else {
+            confirmOpening(link) {
+                if let url = URL(string: link) {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            return
+        }
+        if url.isFileURL {
+            open(file: url)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Opens a file on this Mac, judged by what its symbolic links lead to.
+    private func open(file link: URL) {
+        let keys: Set<URLResourceKey> = [
+            .isDirectoryKey, .isRegularFileKey, .isPackageKey, .isExecutableKey, .isAliasFileKey,
+            .contentTypeKey,
+        ]
+        // Between this check and the open, another process on this Mac could swap the file;
+        // that takes something already running here, so it's accepted.
+        // `realpath` rather than `resolvingSymlinksInPath`, which leaves /tmp and /var as they are.
+        guard let resolved = realpath(link.path(percentEncoded: false), nil) else {
+            NSSound.beep()
+            return
+        }
+        let file = URL(fileURLWithPath: String(cString: resolved))
+        free(resolved)
+        guard let values = try? file.resourceValues(forKeys: keys) else {
+            NSSound.beep()
+            return
+        }
+        let action = LinkRules.fileAction(
+            LinkRules.FileFacts(
+                isDirectory: values.isDirectory == true,
+                isRegularFile: values.isRegularFile == true, isPackage: values.isPackage == true,
+                isExecutable: values.isExecutable == true, isAlias: values.isAliasFile == true,
+                type: values.contentType, pathExtension: file.pathExtension))
+        switch action {
+        case .open: NSWorkspace.shared.open(file)
+        case .reveal: NSWorkspace.shared.activateFileViewerSelecting([file])
+        case .ask:
+            confirmOpening(file.path(percentEncoded: false)) { NSWorkspace.shared.open(file) }
+        }
+    }
+
+    /// `question` with `shown` (a link or a file's path); `open` runs if they say so.
+    private func confirmOpening(
+        _ shown: String, question: String = "Open this link?",
+        open: @escaping @MainActor () -> Void
+    ) {
+        guard let window, window.attachedSheet == nil else {
+            NSSound.beep()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = question
+        alert.informativeText = LinkRules.shown(shown)
+        let openButton = alert.addButton(withTitle: "Open")
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        openButton.keyEquivalent = ""
+        cancelButton.keyEquivalent = "\r"
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn {
+                open()
+            }
+        }
+    }
+
+    /// The context menu's Copy Link.
+    @objc func copyLink(_ sender: Any?) {
+        put(onPasteboard: (sender as? NSMenuItem)?.representedObject as? String)
+    }
+}
+
+/// The hovered link's target: only shown, so the pointer goes through to the terminal.
+private final class LinkLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 // MARK: - Commands
@@ -824,12 +1093,30 @@ extension TerminalView {
         mouseArea = area
     }
 
-    override func mouseDown(with event: NSEvent) { mouse(event, action: 0, button: 1) }
+    // ⌘-click on a link is the terminal's, even while the program tracks the mouse (which can't
+    // see ⌘ anyway): neither the press nor its drag and release are reported or select.
+    override func mouseDown(with event: NSEvent) {
+        pressedLink = event.modifierFlags.contains(.command) ? link(at: event)?.url : nil
+        if pressedLink == nil {
+            mouse(event, action: 0, button: 1)
+        } else if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+    }
     override func mouseUp(with event: NSEvent) {
         stopAutoscroll()
-        mouse(event, action: 1, button: 1)
+        guard let pressed = pressedLink else {
+            mouse(event, action: 1, button: 1)
+            return
+        }
+        pressedLink = nil
+        // Not if the pointer left it (or it scrolled away) before the release.
+        if let released = link(at: event), released.url == pressed {
+            open(link: released.url, shown: released.shown)
+        }
     }
     override func mouseDragged(with event: NSEvent) {
+        guard pressedLink == nil else { return }
         mouse(event, action: 2, button: 1)
         updateAutoscroll(event)
     }
@@ -867,6 +1154,10 @@ extension TerminalView {
         _ = add("Paste", #selector(paste(_:)), "v", target: self)
         _ = add("Select All", #selector(selectAll(_:)), "a", target: self)
         let position = pixelPosition(of: event)
+        if let link = surface?.linkAt(position.x, position.y)?.url().toString() {
+            menu.addItem(.separator())
+            add("Copy Link", #selector(copyLink(_:)), "", target: self).representedObject = link
+        }
         let command = surface?.commandAt(position.x, position.y) ?? 0
         if command != 0 {
             menu.addItem(.separator())
@@ -890,7 +1181,10 @@ extension TerminalView {
     override func otherMouseDown(with event: NSEvent) { middleMouse(event, action: 0) }
     override func otherMouseUp(with event: NSEvent) { middleMouse(event, action: 1) }
     override func otherMouseDragged(with event: NSEvent) { middleMouse(event, action: 2) }
-    override func mouseMoved(with event: NSEvent) { mouse(event, action: 2, button: 0) }
+    override func mouseMoved(with event: NSEvent) {
+        mouse(event, action: 2, button: 0)
+        updateLinkHover()
+    }
 
     override func scrollWheel(with event: NSEvent) {
         guard let surface else {
@@ -989,7 +1283,7 @@ extension TerminalView {
     }
 
     /// The event's position in pixels from the view's top-left, as Rust measures.
-    private func pixelPosition(of event: NSEvent) -> (x: Double, y: Double) {
+    fileprivate func pixelPosition(of event: NSEvent) -> (x: Double, y: Double) {
         let point = convert(event.locationInWindow, from: nil)
         let scale = window?.backingScaleFactor ?? 2
         return (Double(point.x * scale), Double((bounds.height - point.y) * scale))

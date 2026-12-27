@@ -23,6 +23,11 @@ emulation library).
 - **Command blocks and notifications:** with shell integration, each command has a separator,
   a status bar (green, red if it failed) and its duration; a long command that finishes out of
   sight, or a program's notification (OSC 9 / 777), reaches Notification Centre.
+- **Links:** hold ⌘ over a URL or a program's hyperlink (OSC 8) to underline it and see where
+  it goes, ⌘-click to open it, or right-click for Copy Link. A hyperlink that shows one site and
+  goes to another asks first, as does any file but text, images, PDFs and media.
+- **Clipboard for programs:** tmux, vim and others can copy to your clipboard, also over SSH
+  (OSC 52, kitty's protocol); a program that wants to *read* it has to ask you first.
 - **Find** in the scrollback (⌘F), **Select All**, a right-click menu, copy-on-select.
 - **Input done right:** input methods (Japanese, Chinese, Korean…) drawn in place, the kitty
   keyboard protocol, Option as Alt, bracketed paste with a confirmation before multi-line pastes
@@ -73,6 +78,12 @@ Mistakes are reported where they are (line and column), and the rest of the file
 0 is off) sets how long a command must take to notify you, and `program-notifications = false`
 ignores programs' own notifications (at most
 three a minute from each terminal). Neither notifies about the terminal you're looking at.
+
+`clipboard-write = "deny"` stops programs putting text on the clipboard (up to 1 MB at a time).
+`clipboard-read` decides what happens when one asks to read it: `"ask"` (the default) asks you,
+`"deny"` refuses (after you deny one, or don't answer, that terminal's requests are refused
+unasked for 10 seconds), and `"allow"` hands it over silently, to anything running in the terminal,
+including remote programs and the contents of files you print.
 
 ### Shell integration
 

@@ -407,6 +407,182 @@ extension ProgramNotification: Vectorizable {
 }
 
 
+public class ClipboardPrompt: ClipboardPromptRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$ClipboardPrompt$_free(ptr)
+        }
+    }
+}
+public class ClipboardPromptRefMut: ClipboardPromptRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class ClipboardPromptRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension ClipboardPromptRef {
+    public func id() -> UInt64 {
+        __swift_bridge__$ClipboardPrompt$id(ptr)
+    }
+
+    public func program() -> RustString {
+        RustString(ptr: __swift_bridge__$ClipboardPrompt$program(ptr))
+    }
+
+    public func canRemember() -> Bool {
+        __swift_bridge__$ClipboardPrompt$can_remember(ptr)
+    }
+
+    public func ask() -> Bool {
+        __swift_bridge__$ClipboardPrompt$ask(ptr)
+    }
+}
+extension ClipboardPrompt: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_ClipboardPrompt$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_ClipboardPrompt$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: ClipboardPrompt) {
+        __swift_bridge__$Vec_ClipboardPrompt$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_ClipboardPrompt$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (ClipboardPrompt(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ClipboardPromptRef> {
+        let pointer = __swift_bridge__$Vec_ClipboardPrompt$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ClipboardPromptRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<ClipboardPromptRefMut> {
+        let pointer = __swift_bridge__$Vec_ClipboardPrompt$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return ClipboardPromptRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<ClipboardPromptRef> {
+        UnsafePointer<ClipboardPromptRef>(OpaquePointer(__swift_bridge__$Vec_ClipboardPrompt$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_ClipboardPrompt$len(vecPtr)
+    }
+}
+
+
+public class LinkTarget: LinkTargetRefMut {
+    var isOwned: Bool = true
+
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+
+    deinit {
+        if isOwned {
+            __swift_bridge__$LinkTarget$_free(ptr)
+        }
+    }
+}
+public class LinkTargetRefMut: LinkTargetRef {
+    public override init(ptr: UnsafeMutableRawPointer) {
+        super.init(ptr: ptr)
+    }
+}
+public class LinkTargetRef {
+    var ptr: UnsafeMutableRawPointer
+
+    public init(ptr: UnsafeMutableRawPointer) {
+        self.ptr = ptr
+    }
+}
+extension LinkTargetRef {
+    public func url() -> RustString {
+        RustString(ptr: __swift_bridge__$LinkTarget$url(ptr))
+    }
+
+    public func shown() -> Optional<RustString> {
+        { let val = __swift_bridge__$LinkTarget$shown(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+}
+extension LinkTarget: Vectorizable {
+    public static func vecOfSelfNew() -> UnsafeMutableRawPointer {
+        __swift_bridge__$Vec_LinkTarget$new()
+    }
+
+    public static func vecOfSelfFree(vecPtr: UnsafeMutableRawPointer) {
+        __swift_bridge__$Vec_LinkTarget$drop(vecPtr)
+    }
+
+    public static func vecOfSelfPush(vecPtr: UnsafeMutableRawPointer, value: LinkTarget) {
+        __swift_bridge__$Vec_LinkTarget$push(vecPtr, {value.isOwned = false; return value.ptr;}())
+    }
+
+    public static func vecOfSelfPop(vecPtr: UnsafeMutableRawPointer) -> Optional<Self> {
+        let pointer = __swift_bridge__$Vec_LinkTarget$pop(vecPtr)
+        if pointer == nil {
+            return nil
+        } else {
+            return (LinkTarget(ptr: pointer!) as! Self)
+        }
+    }
+
+    public static func vecOfSelfGet(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<LinkTargetRef> {
+        let pointer = __swift_bridge__$Vec_LinkTarget$get(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return LinkTargetRef(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfGetMut(vecPtr: UnsafeMutableRawPointer, index: UInt) -> Optional<LinkTargetRefMut> {
+        let pointer = __swift_bridge__$Vec_LinkTarget$get_mut(vecPtr, index)
+        if pointer == nil {
+            return nil
+        } else {
+            return LinkTargetRefMut(ptr: pointer!)
+        }
+    }
+
+    public static func vecOfSelfAsPtr(vecPtr: UnsafeMutableRawPointer) -> UnsafePointer<LinkTargetRef> {
+        UnsafePointer<LinkTargetRef>(OpaquePointer(__swift_bridge__$Vec_LinkTarget$as_ptr(vecPtr)))
+    }
+
+    public static func vecOfSelfLen(vecPtr: UnsafeMutableRawPointer) -> UInt {
+        __swift_bridge__$Vec_LinkTarget$len(vecPtr)
+    }
+}
+
+
 public class TerminalSurface: TerminalSurfaceRefMut {
     var isOwned: Bool = true
 
@@ -613,6 +789,34 @@ extension TerminalSurfaceRef {
 
     public func autoscroll(_ x_px: Double, _ y_px: Double, _ modifier_flags: UInt64) {
         __swift_bridge__$TerminalSurface$autoscroll(ptr, x_px, y_px, modifier_flags)
+    }
+
+    public func takeClipboardWrite() -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$take_clipboard_write(ptr); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func clipboardRequest() -> Optional<ClipboardPrompt> {
+        { let val = __swift_bridge__$TerminalSurface$clipboard_request(ptr); if val != nil { return ClipboardPrompt(ptr: val!) } else { return nil } }()
+    }
+
+    public func allowClipboardRead<GenericIntoRustString: IntoRustString>(_ id: UInt64, _ text: GenericIntoRustString, _ remember: Bool) {
+        __swift_bridge__$TerminalSurface$allow_clipboard_read(ptr, id, { let rustString = text.intoRustString(); rustString.isOwned = false; return rustString.ptr }(), remember)
+    }
+
+    public func denyClipboardRead(_ id: UInt64) {
+        __swift_bridge__$TerminalSurface$deny_clipboard_read(ptr, id)
+    }
+
+    public func linkAt(_ x_px: Double, _ y_px: Double) -> Optional<LinkTarget> {
+        { let val = __swift_bridge__$TerminalSurface$link_at(ptr, x_px, y_px); if val != nil { return LinkTarget(ptr: val!) } else { return nil } }()
+    }
+
+    public func hoverLink(_ x_px: Double, _ y_px: Double) -> Optional<RustString> {
+        { let val = __swift_bridge__$TerminalSurface$hover_link(ptr, x_px, y_px); if val != nil { return RustString(ptr: val!) } else { return nil } }()
+    }
+
+    public func clearLink() {
+        __swift_bridge__$TerminalSurface$clear_link(ptr)
     }
 
     public func mouseTracking() -> Bool {

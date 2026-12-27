@@ -74,6 +74,10 @@ pub struct Config {
     pub notify_after: f64,
     /// `program-notifications`: show the notifications programs ask for (OSC 9 / 777).
     pub program_notifications: bool,
+    /// `clipboard-write`: whether programs may put text on the clipboard.
+    pub clipboard_write: ClipboardWrite,
+    /// `clipboard-read`: whether programs may read the clipboard.
+    pub clipboard_read: ClipboardRead,
     /// `default-profile`: the profile new terminals use unless one is chosen.
     pub default_profile: Option<String>,
     /// `[profile.<name>]` sections, in the file's order.
@@ -129,6 +133,8 @@ impl Default for Config {
             command_blocks: true,
             notify_after: 10.0,
             program_notifications: true,
+            clipboard_write: ClipboardWrite::Allow,
+            clipboard_read: ClipboardRead::Ask,
             default_profile: None,
             profiles: Vec::new(),
         }
@@ -180,6 +186,26 @@ pub enum OptionAsAlt {
     Right,
     /// Both Option keys.
     Both,
+}
+
+/// What programs may do when they put text on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWrite {
+    /// They may.
+    Allow,
+    /// They're refused.
+    Deny,
+}
+
+/// What programs may do when they ask to read the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardRead {
+    /// Ask the person each time.
+    Ask,
+    /// Give it without asking.
+    Allow,
+    /// Refuse.
+    Deny,
 }
 
 /// A parsed file: the resulting config and everything worth telling the person about it.
@@ -238,7 +264,7 @@ pub enum Severity {
 
 impl Config {
     /// Every option name, as written in the file.
-    pub const KEYS: [&str; 20] = [
+    pub const KEYS: [&str; 22] = [
         "font-family",
         "font-size",
         "theme",
@@ -259,6 +285,8 @@ impl Config {
         "command-blocks",
         "notify-after",
         "program-notifications",
+        "clipboard-write",
+        "clipboard-read",
     ];
 
     /// Reads a config file's text. Invalid options keep their defaults and are reported; a file
@@ -397,6 +425,25 @@ impl Config {
             "command-blocks" => self.command_blocks = boolean(item)?,
             "notify-after" => self.notify_after = number(item, 0.0, 86_400.0)?,
             "program-notifications" => self.program_notifications = boolean(item)?,
+            "clipboard-write" => {
+                self.clipboard_write = choice(
+                    item,
+                    &[
+                        ("allow", ClipboardWrite::Allow),
+                        ("deny", ClipboardWrite::Deny),
+                    ],
+                )?;
+            }
+            "clipboard-read" => {
+                self.clipboard_read = choice(
+                    item,
+                    &[
+                        ("ask", ClipboardRead::Ask),
+                        ("allow", ClipboardRead::Allow),
+                        ("deny", ClipboardRead::Deny),
+                    ],
+                )?;
+            }
             "shell-integration" => {
                 self.shell_integration = choice(
                     item,
